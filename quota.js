@@ -430,6 +430,9 @@ export function normalizeConfig(raw) {
 }
 
 function pickEffectiveConfig(row) {
+  // Synthetic rows (built from the pool's key list) carry their config here.
+  const directEffective = row && row.effective && typeof row.effective === 'object' ? row.effective : null;
+  if (directEffective && Object.keys(directEffective).length > 0) return directEffective;
   const override = row && row.override && typeof row.override === 'object' ? row.override : null;
   if (override && Object.keys(override).length > 0) return override;
   const inherited = row && row.inherited && typeof row.inherited === 'object' ? row.inherited : null;
@@ -454,6 +457,32 @@ function readStaticString(value) {
  * plugin config is an override for matching providers, and a full fallback
  * only when discovery found nothing.
  */
+/**
+ * Turn the pool plugin's key list into additional discovery rows.
+ *
+ * A key added through the pool's settings page exists only in that plugin's config; it is
+ * not a llm-pi-ai provider. Writing a provider row for it would either be rejected by the
+ * host (no models) or create a route that bypasses the pool, so the quota card reads the
+ * pool's keys directly instead. The shape mirrors a pi-ai row so the normal discovery path
+ * applies unchanged.
+ */
+export function poolKeysToRows(poolKeys, baseURL) {
+  const providers = {}
+  for (const key of Array.isArray(poolKeys) ? poolKeys : []) {
+    if (!key || typeof key.id !== 'string' || key.id === '') continue
+    if (typeof key.credential !== 'string' || key.credential === '') continue
+    providers['ustc-' + key.id] = {
+      displayName: typeof key.label === 'string' && key.label !== '' ? key.label : key.id,
+      baseURL,
+      apiKeyEnv: key.credential,
+      // Marked so a caller can tell a pool-sourced entry from a profile declaration.
+      __poolKey: true,
+    }
+  }
+  if (Object.keys(providers).length === 0) return []
+  return [{ entry: { options: { name: PI_AI_PLUGIN, config: {} } }, effective: { providers } }]
+}
+
 export function discoverProvidersFromRows(rows, config) {
   const settings = config || normalizeConfig({});
   const found = new Map();

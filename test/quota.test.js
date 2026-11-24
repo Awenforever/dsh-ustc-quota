@@ -428,3 +428,26 @@ test('the dock definition keeps its readable-width floor', async () => {
   assert.match(source, /minWidth:\s*280/)
   assert.match(source, /id:\s*'ustc-quota'/)
 })
+
+test('a pool key becomes a discoverable provider', async () => {
+  const { poolKeysToRows, discoverProvidersFromRows, normalizeConfig } = await import('../quota.js')
+  const settings = normalizeConfig({})
+  const rows = poolKeysToRows([
+    { id: 'newbie', label: '新 Key', credential: 'USTC_POOL_NEWBIE_API_KEY' },
+    { id: 'broken', label: 'broken' },
+  ], 'https://api.llm.ustc.edu.cn/')
+  assert.equal(rows.length, 1)
+  const discovered = discoverProvidersFromRows(rows, settings)
+  assert.equal(discovered.providers.length, 1, 'only the key with a credential is discoverable')
+  assert.equal(discovered.providers[0].provider, 'ustc-newbie')
+  assert.equal(discovered.providers[0].keyRef, 'USTC_POOL_NEWBIE_API_KEY')
+  assert.equal(discovered.providers[0].label, '新 Key')
+})
+
+test('a pool key is ignored when the base URL is not USTC', async () => {
+  const { poolKeysToRows, discoverProvidersFromRows, normalizeConfig } = await import('../quota.js')
+  const rows = poolKeysToRows([{ id: 'x', label: 'x', credential: 'USTC_POOL_X_API_KEY' }], 'https://api.llm.ustc.edu.cn/')
+  const settings = normalizeConfig({ baseURLs: ['https://other.example'] })
+  const discovered = discoverProvidersFromRows(rows, settings)
+  assert.equal(discovered.providers.length, 0)
+})

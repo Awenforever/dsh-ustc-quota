@@ -8,10 +8,37 @@ window.__ModuleLoader__.load({
     const SESSION_SLOT = 'conversation.composer.dock';
     const SESSION_PROBE_ID = 'ustc-quota-session-probe';
     const ENDPOINT = 'plugins/dsh-ustc-quota/snapshot';
+    // Concurrency pressure lives in the pool plugin; the card colours its key labels
+    // with it when that plugin is installed and stays untouched when it is not.
+    const POOL_ENDPOINT = '/plugins/dsh-ustc-provider-manager/state';
+
+    /** Pressure → colour for the key label only; null means "leave the theme alone". */
+    function poolPressureColor(state) {
+      if (!state || typeof state !== 'object') return null;
+      if (state.enabled === false) return null;
+      const inflight = Number.isFinite(state.inflight) ? state.inflight : 0;
+      const cap = Number.isFinite(state.concurrency) && state.concurrency > 0 ? state.concurrency : 8;
+      // Nothing in flight means nothing to show: keep the theme colour so the card looks
+      // exactly like it did before the pool existed.
+      if (inflight === 0) return null;
+      const load = inflight / cap;
+      if (load < 0.5) return 'var(--dsw-alias-state-success-primary, #22c55e)';
+      if (inflight < cap) return 'var(--dsw-alias-state-warn-primary, #d97706)';
+      return 'var(--dsw-alias-state-error-primary, #ef4444)';
+    }
+
+    function poolPressureTitle(state, t) {
+      if (!state || typeof state !== 'object') return null;
+      const inflight = Number.isFinite(state.inflight) ? state.inflight : 0;
+      if (inflight === 0) return null;
+      const cap = Number.isFinite(state.concurrency) && state.concurrency > 0 ? state.concurrency : 8;
+      const label = typeof t === 'function' ? t('concurrencyPressure') : 'Concurrency';
+      return `${label} ${inflight}/${cap}`;
+    }
     const UPDATE_ENDPOINT = 'plugins/dsh-ustc-quota/update';
     const UPDATE_APPLY_ENDPOINT = 'plugins/dsh-ustc-quota/update/apply';
     const WINDOW_IDS = ['3h', '12h', '24h'];
-    const CLIENT_VERSION = '1.2.8';
+    const CLIENT_VERSION = '1.3.7';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -246,7 +273,9 @@ window.__ModuleLoader__.load({
       notConfigured: '未配置',
       unknownUsage: '用量未知',
       stale: '上次查询',
+      staleData: '数据可能已过期',
       limited: '已达限额',
+    concurrencyPressure: '并发',
       retry: '重试',
       unavailable: '额度服务不可用',
       invalidResponse: '响应格式错误',
@@ -284,6 +313,7 @@ window.__ModuleLoader__.load({
       tokenworksNotReady: 'TokenWorks is not signed in',
       tokenworksNotReadyHint: 'Sign in to TokenWorks to load school model quota',
       tokenworksRow: 'Tokens',
+      staleData: 'Data may be stale',
       default: 'default',
       currentKey: 'used by this conversation',
       nextReset: 'next reset',
@@ -320,6 +350,7 @@ window.__ModuleLoader__.load({
       unknownUsage: 'usage unknown',
       stale: 'last check',
       limited: 'limit reached',
+    concurrencyPressure: 'Concurrency',
       retry: 'Retry',
       unavailable: 'Quota service unavailable',
       invalidResponse: 'Invalid response',
@@ -897,7 +928,27 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function formatCountdown(iso, now) {
+    /**
+ * Countdown text owns its own timer. Keeping the tick here instead of in the card
+ * means a minute passing repaints one span, not five keys by three windows.
+ */
+function Countdown(props) {
+  const [now, setNow] = React.useState(() => Date.now());
+  React.useEffect(() => {
+    const tick = () => { if (!document.hidden) setNow(Date.now()); };
+    const id = setInterval(tick, 30000);
+    const onVisible = () => { if (!document.hidden) tick(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, []);
+  const text = formatCountdown(props.resetAt, now);
+  return h('span', { style: props.style }, text);
+}
+
+function formatCountdown(iso, now) {
       const ms = typeof iso === 'string' ? Date.parse(iso) : NaN;
       if (!Number.isFinite(ms)) return null;
       const diff = ms - now;
@@ -1070,10 +1121,10 @@ window.__ModuleLoader__.load({
       const activeRef = React.useRef(active);
       activeRef.current = active;
       const [snapshot, setSnapshot] = React.useState(null);
+      const [poolKeys, setPoolKeys] = React.useState(null);
       const [error, setError] = React.useState(null);
       const [loading, setLoading] = React.useState(true);
       const [refreshing, setRefreshing] = React.useState(false);
-      const [now, setNow] = React.useState(() => Date.now());
       const requestSeq = React.useRef(0);
       const cancelledRef = React.useRef(false);
       const rootRef = React.useRef(null);
@@ -1102,6 +1153,26 @@ window.__ModuleLoader__.load({
       React.useEffect(() => () => {
         if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
       }, []);
+
+      // Best effort: a missing or older pool plugin must not disturb the quota card.
+      const loadPool = React.useCallback(async () => {
+        try {
+          const response = await fetch(POOL_ENDPOINT, { cache: 'no-store', headers: { accept: 'application/json' } });
+          if (!response.ok) { setPoolKeys(null); return; }
+          const body = await response.json();
+          if (body && Array.isArray(body.keys)) setPoolKeys(body.keys);
+          else setPoolKeys(null);
+        } catch {
+          // Pool gone or unreachable: drop the colour instead of freezing the last value.
+          setPoolKeys(null);
+        }
+      }, []);
+
+      const pressureForProvider = React.useCallback((provider) => {
+        if (!Array.isArray(poolKeys) || typeof provider !== 'string') return null;
+        const id = provider.replace(/^ustc-/, '');
+        return poolKeys.find((entry) => entry && entry.id === id) ?? null;
+      }, [poolKeys]);
 
       const load = React.useCallback(async (force) => {
         const seq = ++requestSeq.current;
@@ -1209,6 +1280,11 @@ window.__ModuleLoader__.load({
         }
 
         async function run() {
+          // A hidden window still pays for setState: skip the request and the render.
+          if (typeof document !== 'undefined' && document.hidden) {
+            schedule(15000);
+            return;
+          }
           if (!activeRef.current) {
             // The card is mounted in the other seat right now: keep the last data,
             // skip the request, and try again on the next tick.
@@ -1217,12 +1293,14 @@ window.__ModuleLoader__.load({
           }
           const body = await load(false);
           if (disposed) return;
+          void loadPool();
           schedule(body && Number.isFinite(body.pollAfterMs) ? body.pollAfterMs : 15000);
         }
 
         async function boot() {
           const body = await load(true);
           if (disposed) return;
+          void loadPool();
           schedule(body && Number.isFinite(body.pollAfterMs) ? body.pollAfterMs : 15000);
         }
 
@@ -1238,15 +1316,10 @@ window.__ModuleLoader__.load({
         };
         document.addEventListener('visibilitychange', onVisibility);
 
-        const clock = setInterval(() => {
-          if (!document.hidden) setNow(Date.now());
-        }, 15000);
-
         return () => {
           disposed = true;
           cancelledRef.current = true;
           if (timer) clearTimeout(timer);
-          clearInterval(clock);
           document.removeEventListener('visibilitychange', onVisibility);
         };
       }, [load]);
@@ -1454,9 +1527,7 @@ window.__ModuleLoader__.load({
           if (primary.state === 'resetting') {
             resetText = t('resetting');
           } else if (primary.resetAt) {
-            const clock = formatClock(primary.resetAt);
-            const countdown = formatCountdown(primary.resetAt, now);
-            resetText = countdown ? `${clock} · ${countdown}` : clock;
+            resetText = formatClock(primary.resetAt);
           }
         }
         const title = candidates.length > 0
@@ -1467,7 +1538,12 @@ window.__ModuleLoader__.load({
           : label;
         return h('div', { style: wideLayout ? STYLE.legendCellWide : STYLE.legendCell, title },
           h('div', { style: STYLE.legendName }, label),
-          h('div', { style: wideLayout ? STYLE.legendResetInline : STYLE.legendReset }, resetText)
+          h('div', { style: wideLayout ? STYLE.legendResetInline : STYLE.legendReset },
+            resetText,
+            primary && primary.state !== 'resetting' && primary.resetAt
+              ? h('span', null, ' · ', h(Countdown, { resetAt: primary.resetAt }))
+              : null
+          )
         );
       }
 
@@ -1508,15 +1584,19 @@ window.__ModuleLoader__.load({
           ? (limit === null ? t('unknownUsage') : `—/${formatNumber(limit)}`)
           : `${formatNumber(used)}/${limit === null ? '—' : formatNumber(limit)}`;
         const isStale = window.state === 'stale';
-        const fillWidth = ratio === null || ratio <= 0
-          ? '0%'
-          : `max(6px, ${Math.min(100, Math.max(0, ratio * 100))}%)`;
+        const fill = ratio === null || ratio <= 0 ? 0 : Math.min(1, Math.max(0, ratio));
+        // transform keeps the change on the compositor; a sub-3% sliver keeps the pixel
+        // floor via width so it stays visible.
+        const sliver = fill > 0 && fill < 0.03;
+        const fillStyle = sliver
+          ? { width: '6px' }
+          : { width: '100%', transform: `scaleX(${fill})`, transformOrigin: 'left center' };
         const titleParts = [label, valueText];
         if (percent) titleParts.push(percent);
         if (remaining !== null) titleParts.push(`${t('remaining')} ${formatNumber(remaining)}`);
         if (window.resetAt) {
           const clock = formatClock(window.resetAt);
-          const countdown = formatCountdown(window.resetAt, now);
+          const countdown = formatCountdown(window.resetAt, Date.now());
           titleParts.push(`${t('resetAt')} ${clock}${countdown ? ` (${countdown})` : ''}`);
         }
         if (window.source) titleParts.push(sourceLabel(window.source));
@@ -1536,10 +1616,11 @@ window.__ModuleLoader__.load({
           style: {
             position: 'relative',
             height: '100%',
-            width: fillWidth,
+            ...fillStyle,
             background: usedColor,
             borderRadius: 999,
-            transition: 'width 200ms ease',
+            transition: sliver ? 'none' : 'transform 200ms ease',
+            willChange: sliver ? 'auto' : 'transform',
           },
         })
         );
@@ -1565,7 +1646,7 @@ window.__ModuleLoader__.load({
         );
       }
 
-      function keyRow(key, index, currentProvider) {
+      function keyRow(key, index, currentProvider, pressureOf) {
         const windows = Array.isArray(key.windows) ? key.windows : [];
         const byId = new Map(windows.map((window) => [window.id, window]));
         const limited = key.blocked === true || windows.some((window) =>
@@ -1576,6 +1657,9 @@ window.__ModuleLoader__.load({
         const displayLabel = key.provider === 'ustc-llm' && label === 'TokenWorks' ? t('tokenworksRow') : label;
         const keyError = key.ok === false ? errorText(key.error, key.errorDetail) : null;
         const issue = keyError || (limited ? t('limited') : null);
+        const poolState = typeof pressureOf === 'function' ? pressureOf(key.provider) : null;
+        const pressureColor = poolPressureColor(poolState);
+        const pressureTitle = poolPressureTitle(poolState, t);
         const isCurrent = typeof currentProvider === 'string'
           ? key.provider === currentProvider
           : key.default || key.provider === defaultProvider;
@@ -1590,7 +1674,13 @@ window.__ModuleLoader__.load({
           style: STYLE.key,
           title: [key.provider, label, keyError].filter(Boolean).join(' · '),
         },
-        h('span', { style: STYLE.keyLabel }, displayLabel),
+        h('span', {
+          style: pressureColor === null
+            ? STYLE.keyLabel
+            // A short transition keeps a 0→8→0 burst from flashing.
+            : { ...STYLE.keyLabel, color: pressureColor, transition: 'color 150ms linear' },
+          title: [...[key.provider, label, keyError].filter(Boolean), pressureTitle].filter(Boolean).join(' · '),
+        }, displayLabel),
         isCurrent
           ? h('span', {
             style: STYLE.star,
@@ -1724,7 +1814,15 @@ window.__ModuleLoader__.load({
         warnings.length > 0
           ? h('span', { style: STYLE.warn, title: warnings.join('\n'), 'aria-label': t('warnings') }, '!')
           : null,
-        error && snapshot ? h('span', { style: STYLE.warn, title: error }, '!') : null,
+        error && snapshot
+          ? h('span', {
+            style: STYLE.warn,
+            title: error,
+            // A bare "!" with no text is invisible to screen readers and easy to miss.
+            'aria-label': t('staleData') + ': ' + error,
+            role: 'status',
+          }, '!')
+          : null,
 
         h('span', { style: STYLE.meta }, updated ? `${t('updatedLabel')} ${updated}` : ''),
         h('button', {
@@ -1736,6 +1834,11 @@ window.__ModuleLoader__.load({
           style: { ...STYLE.refresh, opacity: refreshing ? 0.5 : 1 },
         }, '↻')
       );
+
+      const staleBanner = error && snapshot
+        ? h('div', { style: STYLE.hint, role: 'status' }, h('div', { style: STYLE.hintText },
+          t('staleData') + ' · ' + error + ' · ' + t('retry')))
+        : null;
 
       const restartBanner = restartNotice
         ? h('div', { style: STYLE.restartBanner, title: t('restartAfterUpdateHint') },
@@ -1764,7 +1867,7 @@ window.__ModuleLoader__.load({
               h('div', { key: 'corner' }),
               WINDOW_IDS.map((id) => h(React.Fragment, { key: id }, windowLegend(id))),
             ),
-            keys.map((key, index) => keyRow(key, index, activeProvider))
+            keys.map((key, index) => keyRow(key, index, activeProvider, pressureForProvider))
           ),
           failed.length > 0
             ? h('div', { style: STYLE.footerError },
@@ -2034,9 +2137,17 @@ window.__ModuleLoader__.load({
           let dispose = null;
           let disposed = false;
           let timer = 0;
+          let attempts = 0;
           const register = () => {
             const dock = typeof window === 'undefined' ? null : window.__dshPanelDock;
-            if (!dock) { timer = setTimeout(register, 250); return; }
+            if (!dock) {
+              // The dock plugin may not be installed at all. Retry briefly, then stop:
+              // re-arming every 250ms forever would wake the CPU four times a second.
+              attempts += 1;
+              if (attempts > 40) return;
+              timer = setTimeout(register, attempts <= 20 ? 250 : 2_000);
+              return;
+            }
             if (disposed) return;
             try {
               dispose = dock.define({

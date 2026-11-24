@@ -12,6 +12,7 @@ import { randomUUID } from 'node:crypto';
 import {
   WINDOW_IDS,
   discoverProvidersFromRows,
+  poolKeysToRows,
   mapTokenworksSnapshot,
   mergeQuota,
   normalizeConfig,
@@ -19,10 +20,44 @@ import {
 import { UpdateService } from './update.js';
 
 const ROUTE_PATH = '/plugins/dsh-ustc-quota/snapshot';
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+/**
+ * The host does not authenticate plugin routes, so this one does: a browser page on the
+ * loopback interface must not read the snapshot or trigger an update (DNS rebinding), and
+ * another machine must not borrow the loopback Host name.
+ */
+export function guardRequest(request) {
+  const raw = request && request.headers ? request.headers.host : ''
+  if (typeof raw !== 'string' || raw === '') return 'untrusted-host'
+  const host = (raw.startsWith('[') ? raw.slice(0, raw.indexOf(']') + 1) : raw.split(':')[0]).toLowerCase()
+  if (!LOOPBACK_HOSTS.has(host)) return 'untrusted-host'
+  const address = request.socket && typeof request.socket.remoteAddress === 'string' ? request.socket.remoteAddress : ''
+  const plain = address.startsWith('::ffff:') ? address.slice(7) : address
+  if (!(plain === '::1' || plain.startsWith('127.'))) return 'untrusted-peer'
+  const origin = request.headers.origin
+  if (origin === 'null') return 'null-origin'
+  if (typeof origin === 'string' && origin !== '') {
+    let originHost = ''
+    try {
+      // Keep IPv6 literals intact: host is "[::1]:9999", and splitting on ':' gives "[".
+      const rawHost = new URL(origin).host
+      originHost = (rawHost.startsWith('[') ? rawHost.slice(0, rawHost.indexOf(']') + 1) : rawHost.split(':')[0]).toLowerCase()
+    } catch { return 'bad-origin' }
+    if (!LOOPBACK_HOSTS.has(originHost)) return 'cross-origin'
+  }
+  return null
+}
+
+function rejectGuard(response, reason) {
+  const body = JSON.stringify({ ok: false, reason })
+  response.writeHead(403, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) })
+  response.end(body)
+}
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '1.2.8';
+const PLUGIN_VERSION = '1.3.7';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 30000;
@@ -36,30 +71,87 @@ export const inject = ['webServer'];
 
 export function apply(ctx, config) {
   const settings = normalizeConfig(config);
-  const reader = createReader(ctx, settings);
+  const poolKeySource = createPoolKeySource(ctx);
+  const reader = createReader(ctx, settings, poolKeySource);
   const updates = new UpdateService(ctx, { currentVersion: PLUGIN_VERSION });
   const updateTokens = new Map();
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: ROUTE_PATH,
-    handler: (request, response) => handleSnapshot(ctx, reader, request, response),
+    handler: (request, response) => {
+      const reason = guardRequest(request)
+      if (reason !== null) { rejectGuard(response, reason); return }
+      return handleSnapshot(ctx, reader, request, response)
+    },
   }), 'dsh-ustc-quota: snapshot route');
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: UPDATE_PATH,
-    handler: (request, response) => handleUpdateCheck(ctx, updates, updateTokens, request, response),
+    handler: (request, response) => {
+      const reason = guardRequest(request)
+      if (reason !== null) { rejectGuard(response, reason); return }
+      return handleUpdateCheck(ctx, updates, updateTokens, request, response)
+    },
   }), 'dsh-ustc-quota: update check route');
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: UPDATE_APPLY_PATH,
-    handler: (request, response) => handleUpdateApply(ctx, updates, updateTokens, request, response),
+    handler: (request, response) => {
+      const reason = guardRequest(request)
+      if (reason !== null) { rejectGuard(response, reason); return }
+      return handleUpdateApply(ctx, updates, updateTokens, request, response)
+    },
   }), 'dsh-ustc-quota: update apply route');
 }
 
-function createReader(ctx, settings) {
+/**
+ * The pool plugin keeps the keys a user added through its settings page. Read them so
+ * a key that exists only there still gets quota data. Best effort: no pool, no problem.
+ */
+function createPoolKeySource(ctx) {
+  let origin = null
+  const resolveOrigin = () => {
+    if (origin !== null) return origin
+    const web = ctx.get('webServer')
+    const port = web && (web.port ?? web.listenPort ?? web.server?.address?.()?.port)
+    if (!Number.isFinite(port)) { origin = ''; return origin }
+    if (typeof web.getOrigin === 'function') {
+      try {
+        const value = web.getOrigin()
+        if (typeof value === 'string' && value !== '') { origin = value.replace(/\/$/, ''); return origin }
+      } catch { /* fall through */ }
+    }
+    const protocol = typeof web.protocol === 'string' ? web.protocol.replace(/:$/, '') : 'http'
+    const rawHost = typeof web.host === 'string' && web.host !== '' && web.host !== '0.0.0.0' ? web.host : '127.0.0.1'
+    const host = rawHost.includes(':') && !rawHost.startsWith('[') ? '[' + rawHost + ']' : rawHost
+    origin = protocol + '://' + host + ':' + port
+    return origin
+  }
+  return async function poolKeys() {
+    const base = resolveOrigin()
+    if (base === '') return []
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 4_000)
+    try {
+      const response = await fetch(base + '/plugins/dsh-ustc-provider-manager/keys', {
+        headers: { accept: 'application/json' },
+        signal: controller.signal,
+      })
+      if (!response.ok) return []
+      const body = await response.json()
+      return body && Array.isArray(body.keys) ? body.keys : []
+    } catch {
+      return []
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+}
+
+export function createReader(ctx, settings, poolKeySource = null) {
   const cache = new Map();
   const tokenworksInFlight = new Map();
   let discovery = null;
@@ -72,8 +164,20 @@ function createReader(ctx, settings) {
       const lang = language === 'en' ? 'en' : 'zh';
       const current = tokenworksInFlight.get(lang);
       if (current) return current;
-      const promise = buildTokenworksSnapshot(tokenworks, lang)
-        .finally(() => tokenworksInFlight.delete(lang));
+      // The tokenworks feed only describes its own provider. Returning it alone made the
+      // pool see zero of its keys and lose every wall, so merge it with our own result.
+      const promise = (async () => {
+        const [native, own] = await Promise.all([
+          buildTokenworksSnapshot(tokenworks, lang).catch((error) => ({ keys: [], errors: [{ reason: String(error && error.message || error) }] })),
+          buildSnapshot(force).catch((error) => ({ keys: [], errors: [{ reason: String(error && error.message || error) }] })),
+        ])
+        const nativeKeys = Array.isArray(native && native.keys) ? native.keys : []
+        const ownKeys = Array.isArray(own && own.keys) ? own.keys : []
+        const seen = new Set(nativeKeys.map((entry) => entry && entry.provider))
+        return Object.assign({}, native, {
+          keys: nativeKeys.concat(ownKeys.filter((entry) => entry && !seen.has(entry.provider))),
+        })
+      })().finally(() => tokenworksInFlight.delete(lang));
       tokenworksInFlight.set(lang, promise);
       return promise;
     }
@@ -86,7 +190,7 @@ function createReader(ctx, settings) {
 
   async function buildSnapshot(force) {
     const now = Date.now();
-    const discovered = getDiscovery(force, now);
+    const discovered = await getDiscovery(force, now);
     const defaultProvider = readDefaultProvider(ctx);
 
     const keys = await Promise.all(discovered.providers.map((provider) =>
@@ -115,7 +219,7 @@ function createReader(ctx, settings) {
     };
   }
 
-  function getDiscovery(force, now) {
+  async function getDiscovery(force, now) {
     if (!force && discovery !== null && now - discoveryAt < DISCOVERY_TTL_MS) {
       return discovery;
     }
@@ -133,7 +237,17 @@ function createReader(ctx, settings) {
       warnings.push('configEditor 不可用，使用兜底 provider');
     }
 
-    const result = discoverProvidersFromRows(rows, settings);
+    let poolRows = [];
+    if (poolKeySource !== null && typeof poolKeySource === 'function') {
+      try {
+        const poolKeys = await poolKeySource();
+        poolRows = poolKeysToRows(poolKeys, settings.baseURLs[0]);
+      } catch {
+        warnings.push('读取号池 Key 失败，只显示 profile 中声明的 provider');
+      }
+    }
+
+    const result = discoverProvidersFromRows([...rows, ...poolRows], settings);
     discovery = {
       ...result,
       warnings: [...new Set([...warnings, ...result.warnings])],
@@ -288,7 +402,14 @@ async function resolveKey(ctx, provider) {
   if (!credentials || typeof credentials.resolve !== 'function') {
     throw quotaError('no-key');
   }
-  const resolved = await credentials.resolve(provider.keyRef);
+  // A hung credential store used to leave the snapshot pending forever: the module-level
+  // inFlight then never cleared and every later poll aborted at 25s, per request, until
+  // a restart. Bound the wait instead.
+  const resolved = await withTimeout(
+    Promise.resolve(credentials.resolve(provider.keyRef)),
+    KEY_RESOLVE_TIMEOUT_MS,
+    () => quotaError('key-resolve-timeout'),
+  );
   const value = resolved && typeof resolved.value === 'string' ? resolved.value.trim() : '';
   if (value === '') throw quotaError('no-key');
   return value;
@@ -333,6 +454,17 @@ async function fetchJson(url, key, timeoutMs) {
     throw quotaError('invalid-response');
   }
 }
+
+function withTimeout(promise, ms, makeError) {
+  let timer = null
+  const timeout = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(makeError()), ms)
+    if (timer && typeof timer.unref === 'function') timer.unref()
+  })
+  return Promise.race([promise, timeout]).finally(() => { if (timer !== null) clearTimeout(timer) })
+}
+
+const KEY_RESOLVE_TIMEOUT_MS = 5000
 
 function quotaError(code) {
   const error = new Error(code);
