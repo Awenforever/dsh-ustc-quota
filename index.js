@@ -57,7 +57,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '1.3.7';
+const PLUGIN_VERSION = '1.3.8';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 30000;
@@ -166,17 +166,32 @@ export function createReader(ctx, settings, poolKeySource = null) {
       if (current) return current;
       // The tokenworks feed only describes its own provider. Returning it alone made the
       // pool see zero of its keys and lose every wall, so merge it with our own result.
+      // Its snapshot() has no timeout of its own: bound it, or one hung call keeps the
+      // cached promise pending forever and every later poll aborts.
       const promise = (async () => {
-        const [native, own] = await Promise.all([
-          buildTokenworksSnapshot(tokenworks, lang).catch((error) => ({ keys: [], errors: [{ reason: String(error && error.message || error) }] })),
-          buildSnapshot(force).catch((error) => ({ keys: [], errors: [{ reason: String(error && error.message || error) }] })),
+        const [nativeRaw, ownRaw] = await Promise.all([
+          withTimeout(Promise.resolve(buildTokenworksSnapshot(tokenworks, lang)), TOKENWORKS_TIMEOUT_MS,
+            () => quotaError('tokenworks-timeout'))
+            .catch((error) => ({ keys: [], warnings: ['tokenworks-error'], source: 'tokenworks', pollAfterMs: 5000, errors: [{ reason: String(error && error.code || 'tokenworks-error') }] })),
+          buildSnapshot(force).catch((error) => ({ keys: [], warnings: ['discovery-error'], errors: [{ reason: String(error && error.message || error) }] })),
         ])
-        const nativeKeys = Array.isArray(native && native.keys) ? native.keys : []
-        const ownKeys = Array.isArray(own && own.keys) ? own.keys : []
-        const seen = new Set(nativeKeys.map((entry) => entry && entry.provider))
-        return Object.assign({}, native, {
-          keys: nativeKeys.concat(ownKeys.filter((entry) => entry && !seen.has(entry.provider))),
-        })
+        const native = nativeRaw && typeof nativeRaw === 'object' ? nativeRaw : { keys: [] }
+        const own = ownRaw && typeof ownRaw === 'object' ? ownRaw : { keys: [] }
+        const nativeKeys = Array.isArray(native.keys) ? native.keys : []
+        const ownKeys = Array.isArray(own.keys) ? own.keys : []
+        // Merge by provider, preferring the row that actually has data: a failing
+        // tokenworks row must not shadow a healthy row for the same provider.
+        const byProvider = new Map()
+        const healthy = (entry) => entry && entry.ok === true
+        for (const entry of nativeKeys) {
+          if (entry && typeof entry.provider === 'string') byProvider.set(entry.provider, entry)
+        }
+        for (const entry of ownKeys) {
+          if (!entry || typeof entry.provider !== 'string') continue
+          const existing = byProvider.get(entry.provider)
+          if (existing === undefined || (!healthy(existing) && healthy(entry))) byProvider.set(entry.provider, entry)
+        }
+        return Object.assign({}, native, { keys: [...byProvider.values()] })
       })().finally(() => tokenworksInFlight.delete(lang));
       tokenworksInFlight.set(lang, promise);
       return promise;
@@ -465,6 +480,7 @@ function withTimeout(promise, ms, makeError) {
 }
 
 const KEY_RESOLVE_TIMEOUT_MS = 5000
+const TOKENWORKS_TIMEOUT_MS = 8000
 
 function quotaError(code) {
   const error = new Error(code);
