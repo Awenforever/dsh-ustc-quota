@@ -132,3 +132,4 @@ test('a tokenworks error still yields a row', async () => {
   assert.ok(row, 'a failing tokenworks must still produce its row: ' + JSON.stringify(result.keys))
   assert.equal(row.ok, false, 'the row must report the failure')
 })
+
