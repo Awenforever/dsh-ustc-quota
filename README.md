@@ -34,10 +34,10 @@ github:Awenforever/dsh-ustc-quota
 > **升级前必读：DSH Desktop 0.2.1-rc.3–0.2.1-rc.5 的 client-modules 增量扫描缓存问题需要完整重启。** 在这些旧版本上从旧版本升级本插件后，必须完全退出并重新打开 DSH；仅刷新页面可能不够。若升级后启动崩溃，请使用 DSH 崩溃对话框里的 **重启** 或 **退出**。  
 > **DSH 0.2.2-rc.1 及以上已支持插件热更新。** 从 v1.1.17 起，只有“宿主已安装的包版本比页面正在运行的 client 版本更新”时才提示重启；更新成功后第一次启动不会再误报。全新安装本来就不需要完整重启。
 
-固定版本（推荐，避免默认分支后续变动）：
+固定版本（推荐，避免默认分支后续变动）—— 把 `vX.Y.Z` 换成 Release 页上的标签：
 
 ```text
-github:Awenforever/dsh-ustc-quota
+github:Awenforever/dsh-ustc-quota#vX.Y.Z
 ```
 
 也可以直接从 npm 安装（这样 DSH 的插件页能用官方渠道检查新版本，并直接更新）：
