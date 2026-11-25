@@ -46,3 +46,23 @@ test('the snapshot route answers even without a tokenworks provider', async () =
   const reader = createReader(ctx, settings, null)
   assert.ok(reader && typeof reader === 'object', 'reader must be constructible')
 })
+
+test('a sibling calling over the bind address is local, a LAN client is not', async () => {
+  const { guardRequest } = await import('../index.js')
+  const os = await import('node:os')
+  const own = []
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const entry of list || []) if (entry && entry.family === 'IPv4' && !entry.internal) own.push(entry.address)
+  }
+  if (own.length === 0) return
+  const lan = own[0]
+  // DSH listens on exactly one address: on a LAN/tailnet bind there is no loopback
+  // listener, so the sibling must be able to call us over the bind address.
+  assert.equal(guardRequest({ headers: { host: lan + ':5555' }, socket: { remoteAddress: lan } }), null,
+    'a call from one of our own addresses over the bind host must be allowed')
+  // A remote client is refused; which reason fires first is an implementation detail.
+  assert.notEqual(guardRequest({ headers: { host: lan + ':5555' }, socket: { remoteAddress: '203.0.113.9' } }), null,
+    'a remote LAN client must still be refused')
+  assert.equal(guardRequest({ headers: { host: 'evil.example:5555' }, socket: { remoteAddress: lan } }), 'untrusted-host')
+})
+

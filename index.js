@@ -7,6 +7,7 @@
  * the Client half. Keys never leave this process.
  */
 
+import { networkInterfaces } from 'node:os'
 import { randomUUID } from 'node:crypto';
 
 import {
@@ -31,10 +32,14 @@ export function guardRequest(request) {
   const raw = request && request.headers ? request.headers.host : ''
   if (typeof raw !== 'string' || raw === '') return 'untrusted-host'
   const host = (raw.startsWith('[') ? raw.slice(0, raw.indexOf(']') + 1) : raw.split(':')[0]).toLowerCase()
-  if (!LOOPBACK_HOSTS.has(host)) return 'untrusted-host'
+  // The socket peer decides whether the caller is local. Accepting the machine's own
+  // addresses lets this plugin serve its sibling over the bind address (DSH listens on
+  // exactly one address, so a LAN-bound host has no loopback listener at all) while still
+  // refusing a remote LAN client, whose source address is a different machine's.
   const address = request.socket && typeof request.socket.remoteAddress === 'string' ? request.socket.remoteAddress : ''
-  const plain = address.startsWith('::ffff:') ? address.slice(7) : address
-  if (!(plain === '::1' || plain.startsWith('127.'))) return 'untrusted-peer'
+  const local = isLocalPeer(address)
+  if (!LOOPBACK_HOSTS.has(host) && !(local && ownAddresses().has(host))) return 'untrusted-host'
+  if (!local) return 'untrusted-peer'
   const origin = request.headers.origin
   if (origin === 'null') return 'null-origin'
   if (typeof origin === 'string' && origin !== '') {
@@ -44,7 +49,7 @@ export function guardRequest(request) {
       const rawHost = new URL(origin).host
       originHost = (rawHost.startsWith('[') ? rawHost.slice(0, rawHost.indexOf(']') + 1) : rawHost.split(':')[0]).toLowerCase()
     } catch { return 'bad-origin' }
-    if (!LOOPBACK_HOSTS.has(originHost)) return 'cross-origin'
+    if (!LOOPBACK_HOSTS.has(originHost) && !ownAddresses().has(originHost)) return 'cross-origin'
   }
   return null
 }
@@ -57,7 +62,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '1.3.12';
+const PLUGIN_VERSION = '1.3.13';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 30000;
@@ -111,37 +116,62 @@ export function apply(ctx, config) {
  * The pool plugin keeps the keys a user added through its settings page. Read them so
  * a key that exists only there still gets quota data. Best effort: no pool, no problem.
  */
+/**
+ * Addresses that belong to this machine. A self-call over the bind address arrives with one
+ * of these as the socket source, while a remote client arrives with its own address.
+ */
+function ownAddresses() {
+  const set = new Set()
+  try {
+    for (const list of Object.values(networkInterfaces())) {
+      for (const entry of list || []) {
+        if (entry && typeof entry.address === 'string') set.add(entry.address)
+      }
+    }
+  } catch { /* fall through */ }
+  return set
+}
+
+function isLocalPeer(address) {
+  const plain = String(address || '').startsWith('::ffff:') ? String(address).slice(7) : String(address || '')
+  if (plain === '::1' || plain.startsWith('127.')) return true
+  return ownAddresses().has(plain)
+}
+
 function createPoolKeySource(ctx) {
-  let origin = null
-  const resolveOrigin = () => {
-    if (origin !== null) return origin
+  const resolveOrigins = () => {
     const web = ctx.get('webServer')
     const port = web && (web.port ?? web.listenPort ?? web.server?.address?.()?.port)
-    if (!Number.isFinite(port)) { origin = ''; return origin }
-    // The pool's admin routes are loopback-guarded, so a LAN/tailnet bind origin would be
-    // refused with 403 and this card would lose every key that exists only in the pool.
-    const protocol0 = typeof web.protocol === 'string' ? web.protocol.replace(/:$/, '') : 'http'
-    origin = protocol0 + '://127.0.0.1:' + port
-    return origin
+    if (!Number.isFinite(port)) return []
+    // DSH listens on ONE address. With a LAN/tailnet bind, 127.0.0.1 is refused outright,
+    // so the bind origin must be a candidate too — the pool accepts a local peer.
+    const protocol = typeof web.protocol === 'string' ? web.protocol.replace(/:$/, '') : 'http'
+    const list = [protocol + '://127.0.0.1:' + port, protocol + '://[::1]:' + port]
+    if (typeof web.getOrigin === 'function') {
+      try {
+        const value = web.getOrigin()
+        if (typeof value === 'string' && value !== '') list.push(value.replace(/\/$/, ''))
+      } catch { /* ignore */ }
+    }
+    return list
   }
   return async function poolKeys() {
-    const base = resolveOrigin()
-    if (base === '') return []
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 4_000)
-    try {
-      const response = await fetch(base + '/plugins/dsh-ustc-provider-manager/keys', {
-        headers: { accept: 'application/json' },
-        signal: controller.signal,
-      })
-      if (!response.ok) return []
-      const body = await response.json()
-      return body && Array.isArray(body.keys) ? body.keys : []
-    } catch {
-      return []
-    } finally {
-      clearTimeout(timer)
+    for (const base of resolveOrigins()) {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 4_000)
+      try {
+        const response = await fetch(base + '/plugins/dsh-ustc-provider-manager/keys', {
+          headers: { accept: 'application/json' },
+          signal: controller.signal,
+        })
+        if (!response.ok) continue
+        const body = await response.json()
+        if (body && Array.isArray(body.keys)) return body.keys
+      } catch { /* try the next origin */ } finally {
+        clearTimeout(timer)
+      }
     }
+    return []
   }
 }
 
