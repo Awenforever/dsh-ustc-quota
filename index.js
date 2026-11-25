@@ -67,7 +67,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '1.3.17';
+const PLUGIN_VERSION = '1.3.18';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 30000;
@@ -322,7 +322,10 @@ export function createReader(ctx, settings, poolKeySource = null) {
       ...result,
       warnings: [...new Set([...warnings, ...result.warnings])],
     };
-    discoveryAt = now;
+    // Do not cache "nothing found" while a service is still starting: that answer would
+    // keep the pool's walls off for a whole TTL after the services become ready.
+    const degraded = result.providers.length === 0 && warnings.length > 0
+    discoveryAt = degraded ? 0 : now;
     return discovery;
   }
 
