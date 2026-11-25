@@ -83,3 +83,11 @@ test('an IPv6 bind address is recognised as local, with or without brackets', as
   assert.notEqual(guardRequest({ headers: { host: '[' + addr + ']:5555' }, socket: { remoteAddress: '2001:db8::9' } }), null,
     'a remote IPv6 client must still be refused')
 })
+
+test('a docked card does not paint its own surface', async () => {
+  const source = (await import('node:fs')).readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  // dsh-panel-dock frames every card and flattens our surface; painting it anyway is a
+  // wasted layer that drifts from the other cards.
+  assert.match(source, /surface: \{/, 'the fallback surface must exist')
+  assert.match(source, /__dshPanelDock\)\) \? \{\} : STYLE\.surface/, 'the docked path must skip the surface')
+})

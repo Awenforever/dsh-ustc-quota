@@ -38,7 +38,7 @@ window.__ModuleLoader__.load({
     const UPDATE_ENDPOINT = 'plugins/dsh-ustc-quota/update';
     const UPDATE_APPLY_ENDPOINT = 'plugins/dsh-ustc-quota/update/apply';
     const WINDOW_IDS = ['3h', '12h', '24h'];
-    const CLIENT_VERSION = '1.3.14';
+    const CLIENT_VERSION = '1.3.15';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -383,11 +383,6 @@ window.__ModuleLoader__.load({
         boxSizing: 'border-box',
         // No flex/order/margin here: the card is content, and whoever hosts it owns
         // placement and spacing. The dockless fallback re-adds the footer layout.
-        padding: '10px 9px 8px',
-        border: '1px solid var(--dsw-alias-border-l1)',
-        borderRadius: 12,
-        background: 'var(--dsw-alias-bg-layer-1)',
-        boxShadow: '0 3px 12px rgba(0, 0, 0, 0.16)',
         display: 'flex',
         flexDirection: 'column',
         gap: 5,
@@ -395,6 +390,21 @@ window.__ModuleLoader__.load({
         lineHeight: 1.3,
         color: 'var(--dsw-alias-label-secondary)',
         fontVariantNumeric: 'tabular-nums',
+      },
+      /**
+       * Surface for the dockless fallback only.
+       *
+       * dsh-panel-dock wraps every registered card in its own frame (background, 1px
+       * border, 12px radius, shadow) and flattens our direct child's surface properties
+       * with !important, so painting our own is a wasted layer that can also drift from
+       * the other cards. The fallback still needs it because nothing frames it.
+       */
+      surface: {
+        padding: '10px 9px 8px',
+        border: '1px solid var(--dsw-alias-border-l1)',
+        borderRadius: 12,
+        background: 'var(--dsw-alias-bg-layer-1)',
+        boxShadow: '0 3px 12px rgba(0, 0, 0, 0.16)',
       },
       rootDocked: {
         // The docked card is a tinted plate on the conversation's white margin, while the
@@ -1968,7 +1978,12 @@ function formatCountdown(iso, now) {
       return h('div', Object.assign({}, dockProps, {
         // The dock owns geometry: it passes flex sizing through props.style and the
         // card must apply it last, otherwise it would size itself.
-        style: Object.assign({}, placement === 'right' ? Object.assign({}, STYLE.root, STYLE.rootDocked) : STYLE.root, styleProp || {}),
+        // A docked card is framed by the dock; only the standalone fallback paints a surface.
+        style: Object.assign({},
+          STYLE.root,
+          (typeof window !== 'undefined' && Boolean(window.__dshPanelDock)) ? {} : STYLE.surface,
+          placement === 'right' ? STYLE.rootDocked : {},
+          styleProp || {}),
         ref: rootRef,
         role: 'group',
         'aria-label': t('title'),
