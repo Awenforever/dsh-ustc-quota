@@ -1,0 +1,4 @@
+test/
+scripts/preflight-release.mjs
+*.tgz
+*.bak-*
