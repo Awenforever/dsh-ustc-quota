@@ -41,6 +41,10 @@ export function guardRequest(request) {
   const bareHost = bareAddress(host)
   if (!LOOPBACK_HOSTS.has(host) && !(local && ownAddresses().has(bareHost))) return 'untrusted-host'
   if (!local) return 'untrusted-peer'
+  // A remote page can make a no-cors GET from the local browser process: that request has
+  // a local peer and no Origin. Sec-Fetch-Site still says who started it.
+  const site = String(request.headers['sec-fetch-site'] || '').toLowerCase()
+  if (site === 'cross-site') return 'cross-origin'
   const origin = request.headers.origin
   if (origin === 'null') return 'null-origin'
   if (typeof origin === 'string' && origin !== '') {
@@ -63,7 +67,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '1.3.16';
+const PLUGIN_VERSION = '1.3.17';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 30000;
