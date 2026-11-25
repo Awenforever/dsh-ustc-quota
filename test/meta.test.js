@@ -66,3 +66,20 @@ test('a sibling calling over the bind address is local, a LAN client is not', as
   assert.equal(guardRequest({ headers: { host: 'evil.example:5555' }, socket: { remoteAddress: lan } }), 'untrusted-host')
 })
 
+
+test('an IPv6 bind address is recognised as local, with or without brackets', async () => {
+  const { guardRequest } = await import('../index.js')
+  const os = await import('node:os')
+  const v6 = []
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const entry of list || []) if (entry && entry.family === 'IPv6') v6.push(entry.address)
+  }
+  if (v6.length === 0) return
+  const addr = v6[0]
+  // A Host header keeps the brackets; the interface list stores the bare form. Comparing
+  // them directly made every call over an IPv6 bind fail as untrusted-host.
+  assert.equal(guardRequest({ headers: { host: '[' + addr + ']:5555' }, socket: { remoteAddress: addr } }), null,
+    'a sibling calling over the IPv6 bind address must be allowed')
+  assert.notEqual(guardRequest({ headers: { host: '[' + addr + ']:5555' }, socket: { remoteAddress: '2001:db8::9' } }), null,
+    'a remote IPv6 client must still be refused')
+})

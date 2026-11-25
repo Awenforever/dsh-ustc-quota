@@ -38,7 +38,8 @@ export function guardRequest(request) {
   // refusing a remote LAN client, whose source address is a different machine's.
   const address = request.socket && typeof request.socket.remoteAddress === 'string' ? request.socket.remoteAddress : ''
   const local = isLocalPeer(address)
-  if (!LOOPBACK_HOSTS.has(host) && !(local && ownAddresses().has(host))) return 'untrusted-host'
+  const bareHost = bareAddress(host)
+  if (!LOOPBACK_HOSTS.has(host) && !(local && ownAddresses().has(bareHost))) return 'untrusted-host'
   if (!local) return 'untrusted-peer'
   const origin = request.headers.origin
   if (origin === 'null') return 'null-origin'
@@ -49,7 +50,7 @@ export function guardRequest(request) {
       const rawHost = new URL(origin).host
       originHost = (rawHost.startsWith('[') ? rawHost.slice(0, rawHost.indexOf(']') + 1) : rawHost.split(':')[0]).toLowerCase()
     } catch { return 'bad-origin' }
-    if (!LOOPBACK_HOSTS.has(originHost) && !ownAddresses().has(originHost)) return 'cross-origin'
+    if (!LOOPBACK_HOSTS.has(originHost) && !ownAddresses().has(bareAddress(originHost))) return 'cross-origin'
   }
   return null
 }
@@ -62,7 +63,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '1.3.13';
+const PLUGIN_VERSION = '1.3.14';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 30000;
@@ -132,10 +133,18 @@ function ownAddresses() {
   return set
 }
 
+/** A host or address without brackets, lower-cased: "[fd7a::1]" and "fd7a::1" must match. */
+function bareAddress(text) {
+  if (typeof text !== 'string') return ''
+  let value = text.trim().toLowerCase()
+  if (value.startsWith('[') && value.endsWith(']')) value = value.slice(1, -1)
+  return value
+}
+
 function isLocalPeer(address) {
   const plain = String(address || '').startsWith('::ffff:') ? String(address).slice(7) : String(address || '')
   if (plain === '::1' || plain.startsWith('127.')) return true
-  return ownAddresses().has(plain)
+  return ownAddresses().has(bareAddress(plain))
 }
 
 function createPoolKeySource(ctx) {
