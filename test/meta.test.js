@@ -210,3 +210,18 @@ test('the README never pins an install version other than this package', async (
   const wrong = pinned.filter((version) => version !== pkg.version)
   assert.deepEqual(wrong, [], 'install instructions pin a version other than ' + pkg.version + ': ' + wrong.join(', '))
 })
+
+test('the release gate passes on a clean tree', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const { fileURLToPath } = await import('node:url')
+  const path = await import('node:path')
+  const root = fileURLToPath(new URL('..', import.meta.url))
+  const out = execFileSync(process.execPath, [path.join(root, 'scripts', 'preflight-release.mjs')], { cwd: root, encoding: 'utf8' })
+  const report = JSON.parse(out)
+  const pkg = JSON.parse((await import('node:fs')).readFileSync(path.join(root, 'package.json'), 'utf8'))
+  assert.equal(report.version, pkg.version)
+  // Every runtime module must be in the package, not merely listed.
+  for (const file of ['index.js', 'quota.js', 'update.js', 'client.js']) {
+    assert.ok(report.files.includes(file), 'the package must contain ' + file)
+  }
+})

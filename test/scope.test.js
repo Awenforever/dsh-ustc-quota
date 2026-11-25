@@ -12,7 +12,7 @@ import path from 'node:path'
 // the top of a plugin's setup function (apply / createReader) must never be referenced by
 // a module-level function. A whole-language free-variable check floods on object keys and
 // regex literals; this narrowed check has no false positives and catches the real bug.
-const ROOT = path.resolve(path.dirname(path.dirname(fileURLToPath(import.meta.url))), '..', 'ustc-quota-plugin')
+const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 
 const SETUP_FUNCTIONS = ['apply', 'createReader']
 
