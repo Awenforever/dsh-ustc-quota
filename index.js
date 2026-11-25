@@ -63,7 +63,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '1.3.15';
+const PLUGIN_VERSION = '1.3.16';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 30000;
@@ -388,6 +388,9 @@ async function readProvider(ctx, settings, provider, cache, force, now, defaultP
   const result = {
     provider: provider.provider,
     label: provider.label,
+    // Which credential this row describes. A leftover provider row and a freshly added key
+    // can share a label but not a ref; the pool must not apply one key's numbers to another.
+    keyRef: typeof provider.keyRef === 'string' ? provider.keyRef : null,
     default: provider.provider === defaultProvider,
     ok: true,
     stale: merged.stale,
@@ -425,6 +428,7 @@ function failure(provider, cache, now, code, defaultProvider) {
   const result = {
     provider: provider.provider,
     label: provider.label,
+    keyRef: typeof provider.keyRef === 'string' ? provider.keyRef : null,
     default: provider.provider === defaultProvider,
     ok: false,
     stale: last !== null,
