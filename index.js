@@ -67,7 +67,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '1.3.21';
+const PLUGIN_VERSION = '1.3.22';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -188,6 +188,18 @@ function createPoolKeySource(ctx) {
   }
 }
 
+/**
+ * Monotonic milliseconds for anything that measures elapsed time (cache ages).
+ *
+ * Module scope on purpose: readProvider is module-level and used to call a closure
+ * variable by mistake, which turned every snapshot into a 500.
+ */
+function monoNow() {
+  return (typeof performance !== 'undefined' && performance && typeof performance.now === 'function')
+    ? performance.now()
+    : Date.now()
+}
+
 export function createReader(ctx, settings, poolKeySource = null) {
   const cache = new Map();
   const tokenworksInFlight = new Map();
@@ -195,8 +207,6 @@ export function createReader(ctx, settings, poolKeySource = null) {
   // Whether the snapshot currently being built was requested with force=1: two forced
   // callers should share one build, not queue two.
   let inFlightForced = false;
-  // Monotonic milliseconds for anything that measures elapsed time (cache ages).
-  const monoNow = () => (typeof performance !== 'undefined' && performance && typeof performance.now === 'function' ? performance.now() : Date.now());
   let discovery = null;
   let discoveryAt = 0;
   let inFlight = null;
