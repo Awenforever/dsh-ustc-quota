@@ -67,7 +67,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '1.3.22';
+const PLUGIN_VERSION = '1.3.23';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -354,13 +354,28 @@ export function createReader(ctx, settings, poolKeySource = null) {
     }
 
     let poolRows = [];
+    // Credentials the pool reports as disabled: a profile provider row using the same ref
+    // must stop being polled, or a switched-off key keeps hitting the upstream every few
+    // seconds and still shows up in the card.
+    const disabledRefs = new Set();
     if (poolKeySource !== null && typeof poolKeySource === 'function') {
       try {
         const poolKeys = await poolKeySource();
         poolRows = poolKeysToRows(poolKeys, settings.baseURLs[0]);
+        for (const key of Array.isArray(poolKeys) ? poolKeys : []) {
+          if (key && key.enabled === false && typeof key.credential === 'string') disabledRefs.add(key.credential)
+        }
       } catch {
         warnings.push('读取号池 Key 失败，只显示 profile 中声明的 provider');
       }
+    }
+    if (disabledRefs.size > 0) {
+      rows = (Array.isArray(rows) ? rows : []).filter((row) => {
+        const providers = row && row.effective && row.effective.providers
+        if (!providers || typeof providers !== 'object') return true
+        return !Object.values(providers).some((value) => value && typeof value.apiKeyEnv === 'string' && disabledRefs.has(value.apiKeyEnv))
+      })
+      if (rows.length === 0) warnings.push('号池中有 Key 已停用，相关 provider 行已跳过')
     }
 
     const result = discoverProvidersFromRows([...rows, ...poolRows], settings);
