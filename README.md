@@ -195,7 +195,9 @@ tokenworksUsage.snapshot({language})
 - Key 只在 Host 内使用：DSH 通过 `credentials` 解析，TokenWorks 通过官方 `tokenworksUsage` 读取，二者都不会把 Key 发到浏览器；
 - 快照只包含 provider id、显示名、额度数值、重置时间、安全错误码；
 - 不转发 `key`、`key_alias`、`user_email`、`user_alias`、`platform_user_id`、`keys`、`teams`；
-- Web host 上路由先过 `ctx.connection.requestRejection`；官方 Desktop / TokenWorks 窗口从 `dsh-app://` 加载，fetch 不一定携带浏览器 session，因此和 dsh-market 一样在 Desktop host 上跳过这道 fence（只读、无 Key 数据，路由仍只绑定 `127.0.0.1` Web server）。
+- Web host 上路由先过 `ctx.connection.requestRejection`；官方 Desktop / TokenWorks 窗口从 `dsh-app://` 加载，fetch 不一定携带浏览器 session，因此和 dsh-market 一样在 Desktop host 上跳过这道 fence。
+- 路由的访问判定基于 **socket 对端地址**，不是 Host 头：来自本机任一网卡地址的请求被视为本地（这样与号池插件在同一台机器上可以互相取数，即使 Web server 只绑定了一个非 loopback 地址），来自其它机器的请求一律 403。
+- 远端（LAN/tailnet 上的另一台机器）打开额度卡片仍是 403——只读页面也不对外网开放。号池的管理接口是例外：它接受 adminToken 放行的远程调用。
 
 ## 已知边界
 
