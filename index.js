@@ -57,7 +57,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '1.3.8';
+const PLUGIN_VERSION = '1.3.9';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 30000;
@@ -189,7 +189,9 @@ export function createReader(ctx, settings, poolKeySource = null) {
         for (const entry of ownKeys) {
           if (!entry || typeof entry.provider !== 'string') continue
           const existing = byProvider.get(entry.provider)
-          if (existing === undefined || (!healthy(existing) && healthy(entry))) byProvider.set(entry.provider, entry)
+          // Our own row wins a tie: it describes the account the pool actually dispatches
+          // to, while a tokenworks row describes that host's own account.
+          if (existing === undefined || healthy(entry) || !healthy(existing)) byProvider.set(entry.provider, entry)
         }
         return Object.assign({}, native, { keys: [...byProvider.values()] })
       })().finally(() => tokenworksInFlight.delete(lang));
