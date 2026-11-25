@@ -133,3 +133,35 @@ test('a tokenworks error still yields a row', async () => {
   assert.equal(row.ok, false, 'the row must report the failure')
 })
 
+
+test('the snapshot cache answers a second poll inside the TTL', async () => {
+  const { createReader } = await import('../index.js')
+  // The cache branch once lost its body, so every snapshot went upstream. A test that
+  // counts the calls is the only way to notice. requestTimeoutMs is required: without it
+  // AbortSignal.timeout throws before fetch is ever reached.
+  const rows = [{ entry: { options: { name: '@deepseek-ai/dsh-llm-pi-ai', config: {} } },
+    override: { providers: { 'ustc-cache': { displayName: 'cache', baseURL: 'https://api.llm.ustc.edu.cn/', apiKeyEnv: 'USTC_CACHE_API_KEY' } } } }]
+  const store = { async resolve() { return { value: 'sk-x' } }, async describe() { return { configured: true } } }
+  const editor = { configuration() { return rows } }
+  const ctx = { get(name) { return name === 'credentials' ? store : (name === 'configEditor' ? editor : undefined) }, webServer: { port: 1, getOrigin: () => 'http://127.0.0.1:1' } }
+  const settings = { baseURLs: ['https://api.llm.ustc.edu.cn'], includeUser: false, includeKeys: true, cacheTtlMs: 60_000, errorCacheTtlMs: 60_000, requestTimeoutMs: 5_000 }
+  let calls = 0
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async () => {
+    calls += 1
+    return new Response(JSON.stringify({ data: { key_info: [{ key_alias: 'k', used: 1, limit: 10, reset_at: new Date(Date.now() + 3_600_000).toISOString() }] } }),
+      { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+  try {
+    const reader = createReader(ctx, settings, null)
+    const first = await reader.snapshot(false, 'zh')
+    assert.equal(first.keys.length, 1)
+    assert.equal(first.keys[0].ok, true, 'the row must be a successful read: ' + JSON.stringify(first.keys[0]))
+    const afterFirst = calls
+    assert.ok(afterFirst > 0, 'the first snapshot must reach the upstream')
+    await reader.snapshot(false, 'zh')
+    assert.equal(calls, afterFirst, 'a second snapshot inside the TTL must not call upstream again')
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
