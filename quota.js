@@ -471,6 +471,8 @@ export function poolKeysToRows(poolKeys, baseURL) {
   for (const key of Array.isArray(poolKeys) ? poolKeys : []) {
     if (!key || typeof key.id !== 'string' || key.id === '') continue
     if (typeof key.credential !== 'string' || key.credential === '') continue
+    // A disabled key must not be polled upstream every few seconds nor shown as live.
+    if (key.enabled === false) continue
     providers['ustc-' + key.id] = {
       displayName: typeof key.label === 'string' && key.label !== '' ? key.label : key.id,
       baseURL,

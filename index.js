@@ -67,10 +67,10 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '1.3.20';
+const PLUGIN_VERSION = '1.3.21';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
-const DISCOVERY_TTL_MS = 30000;
+const DISCOVERY_TTL_MS = 10_000;
 const LAST_SUCCESS_TTL_MS = 5 * 60 * 1000;
 const JSON_HEADERS = Object.freeze({
   'content-type': 'application/json; charset=utf-8',
@@ -192,6 +192,11 @@ export function createReader(ctx, settings, poolKeySource = null) {
   const cache = new Map();
   const tokenworksInFlight = new Map();
   let lastObservedNow = 0;
+  // Whether the snapshot currently being built was requested with force=1: two forced
+  // callers should share one build, not queue two.
+  let inFlightForced = false;
+  // Monotonic milliseconds for anything that measures elapsed time (cache ages).
+  const monoNow = () => (typeof performance !== 'undefined' && performance && typeof performance.now === 'function' ? performance.now() : Date.now());
   let discovery = null;
   let discoveryAt = 0;
   let inFlight = null;
@@ -242,9 +247,21 @@ export function createReader(ctx, settings, poolKeySource = null) {
         const ownWarnings = Array.isArray(own && own.warnings) ? own.warnings : []
         const nativeWarnings = Array.isArray(native && native.warnings) ? native.warnings : []
         const warnings = [...new Set([...nativeWarnings, ...ownWarnings])]
+        const keys = [...byProvider.values()]
+        // Inheriting the native poll cadence would slow our own recovery: a window that is
+        // resetting needs a 5s revisit, and an error needs the shorter error cadence.
+        const pollAfterMs = keys.some((entry) => entry && entry.ok === false)
+          ? Math.min(...keys.filter((entry) => entry && entry.ok === false).map(() => 5_000), Number.isFinite(native.pollAfterMs) ? native.pollAfterMs : 5_000)
+          : (own && Number.isFinite(own.pollAfterMs) ? own.pollAfterMs : (Number.isFinite(native.pollAfterMs) ? native.pollAfterMs : 15_000))
+        const errors = [...(Array.isArray(native && native.errors) ? native.errors : []),
+          ...(Array.isArray(own && own.errors) ? own.errors : [])]
         return Object.assign({}, native, {
-          keys: [...byProvider.values()],
+          keys,
           warnings,
+          errors,
+          pollAfterMs,
+          // Both sources contributed, so neither name alone is honest.
+          source: 'merged',
           defaultProvider: (own && own.defaultProvider) || (native && native.defaultProvider) || null,
           generatedAt: (own && own.generatedAt) || (native && native.generatedAt) || null,
         })
@@ -258,6 +275,7 @@ export function createReader(ctx, settings, poolKeySource = null) {
       // fresh data: if that build began without a force (or before the services were up),
       // wait for it and rebuild rather than handing back its degraded answer.
       const joined = inFlight
+      if (force && inFlightForced) return joined
       if (!force) return joined
       return joined.catch(() => null).then(() => {
         if (inFlight) return inFlight
@@ -266,7 +284,8 @@ export function createReader(ctx, settings, poolKeySource = null) {
         return retry
       })
     }
-    const promise = buildSnapshot(force).finally(() => { inFlight = null; });
+    inFlightForced = force
+    const promise = buildSnapshot(force).finally(() => { inFlight = null; inFlightForced = false; });
     inFlight = promise;
     return promise;
   }
@@ -365,7 +384,9 @@ async function buildTokenworksSnapshot(service, language) {
   return {
     version: 1,
     generatedAt: fetchedAt || new Date().toISOString(),
-    pollAfterMs: !ready ? 30000 : failed ? 5000 : 15000,
+    // The row is cached for errorCacheTtlMs when it failed; a shorter announced cadence
+    // would promise a recovery rate the cache cannot deliver (a poll would hit the cache).
+    pollAfterMs: !ready ? 30000 : failed ? Math.max(5000, settings.errorCacheTtlMs) : 15000,
     source: 'tokenworks',
     warnings: mapped.warnings,
     defaultProvider: 'ustc-llm',
@@ -380,9 +401,10 @@ async function readProvider(ctx, settings, provider, cache, force, now, defaultP
 
   // A negative age means the clock moved backwards; that entry may predate a window
   // reset, so it must not be served as current.
-  const cachedAge = cached !== null ? now - cached.at : 0;
+  // Age on a monotonic clock: a wall-clock rollback must not extend an entry's life
+  // (a cached "blocked" row would then be re-sent until the clock caught up).
+  const cachedAge = cached !== null && Number.isFinite(cached.atMono) ? monoNow() - cached.atMono : Infinity
   if (!force && cached !== null && cachedAge >= 0 && cachedAge < ttl) {
-    return { ...cached.value, default: provider.provider === defaultProvider };
   }
 
   let key;
@@ -437,6 +459,8 @@ async function readProvider(ctx, settings, provider, cache, force, now, defaultP
 
   cache.set(provider.provider, {
     at: now,
+    // Monotonic stamp for the TTL; the wall stamp is for display only.
+    atMono: monoNow(),
     value: result,
     lastSuccess,
     lastSuccessAt: lastSuccess ? lastSuccess.at : null,
@@ -467,6 +491,9 @@ function failure(provider, cache, now, code, defaultProvider) {
 
   cache.set(provider.provider, {
     at: now,
+    // Same monotonic stamp as the success path: an error entry must expire on elapsed
+    // time, not on the wall clock.
+    atMono: monoNow(),
     value: result,
     lastSuccess: cached ? cached.lastSuccess : null,
     lastSuccessAt: cached ? cached.lastSuccessAt : null,
