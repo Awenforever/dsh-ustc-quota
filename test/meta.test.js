@@ -165,3 +165,34 @@ test('the snapshot cache answers a second poll inside the TTL', async () => {
     globalThis.fetch = realFetch
   }
 })
+
+test('a disabled pool key is not polled and does not break the snapshot', async () => {
+  const { createReader } = await import('../index.js')
+  // The filter for disabled keys called a helper that was not exported, so one disabled
+  // key turned every snapshot into a 500. The fixture must use the REAL row shape.
+  const rows = [{ entry: { options: { name: '@deepseek-ai/dsh-llm-pi-ai', config: {} } },
+    override: { providers: {
+      'ustc-live': { displayName: 'live', baseURL: 'https://api.llm.ustc.edu.cn/', apiKeyEnv: 'USTC_LIVE_API_KEY' },
+      'ustc-off': { displayName: 'off', baseURL: 'https://api.llm.ustc.edu.cn/', apiKeyEnv: 'USTC_OFF_API_KEY' },
+    } } }]
+  const store = { async resolve() { return { value: 'sk-x' } }, async describe() { return { configured: true } } }
+  const editor = { configuration() { return rows } }
+  const poolKeySource = async () => ([
+    { id: 'live', label: 'live', credential: 'USTC_LIVE_API_KEY', enabled: true },
+    { id: 'off', label: 'off', credential: 'USTC_OFF_API_KEY', enabled: false },
+  ])
+  const ctx = { get(name) { return name === 'credentials' ? store : (name === 'configEditor' ? editor : undefined) }, webServer: { port: 1, getOrigin: () => 'http://127.0.0.1:1' } }
+  const settings = { baseURLs: ['https://api.llm.ustc.edu.cn'], includeUser: false, includeKeys: true, cacheTtlMs: 60_000, errorCacheTtlMs: 60_000, requestTimeoutMs: 5_000 }
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async () => new Response(JSON.stringify({ data: { key_info: [{ key_alias: 'k', used: 1, limit: 10, reset_at: new Date(Date.now() + 3_600_000).toISOString() }] } }),
+    { status: 200, headers: { 'content-type': 'application/json' } })
+  try {
+    const reader = createReader(ctx, settings, poolKeySource)
+    const snapshot = await reader.snapshot(false, 'zh')
+    const providers = snapshot.keys.map((entry) => entry.provider)
+    assert.ok(providers.includes('ustc-live'), 'the enabled key must still be reported: ' + JSON.stringify(providers))
+    assert.equal(providers.includes('ustc-off'), false, 'a disabled key must not be polled or shown: ' + JSON.stringify(providers))
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})

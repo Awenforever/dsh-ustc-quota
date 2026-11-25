@@ -55,7 +55,7 @@ window.__ModuleLoader__.load({
         return 0;
       }
     }
-    const CLIENT_VERSION = '1.3.26';
+    const CLIENT_VERSION = '1.3.27';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;

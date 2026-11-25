@@ -429,7 +429,7 @@ export function normalizeConfig(raw) {
   };
 }
 
-function pickEffectiveConfig(row) {
+export function pickEffectiveConfig(row) {
   // Synthetic rows (built from the pool's key list) carry their config here.
   const directEffective = row && row.effective && typeof row.effective === 'object' ? row.effective : null;
   if (directEffective && Object.keys(directEffective).length > 0) return directEffective;
