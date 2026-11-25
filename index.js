@@ -57,7 +57,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '1.3.11';
+const PLUGIN_VERSION = '1.3.12';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 30000;
@@ -122,11 +122,6 @@ function createPoolKeySource(ctx) {
     // refused with 403 and this card would lose every key that exists only in the pool.
     const protocol0 = typeof web.protocol === 'string' ? web.protocol.replace(/:$/, '') : 'http'
     origin = protocol0 + '://127.0.0.1:' + port
-    return origin
-    const protocol = typeof web.protocol === 'string' ? web.protocol.replace(/:$/, '') : 'http'
-    const rawHost = typeof web.host === 'string' && web.host !== '' && web.host !== '0.0.0.0' ? web.host : '127.0.0.1'
-    const host = rawHost.includes(':') && !rawHost.startsWith('[') ? '[' + rawHost + ']' : rawHost
-    origin = protocol + '://' + host + ':' + port
     return origin
   }
   return async function poolKeys() {
