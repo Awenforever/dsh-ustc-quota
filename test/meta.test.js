@@ -91,3 +91,25 @@ test('a docked card does not paint its own surface', async () => {
   assert.match(source, /surface: \{/, 'the fallback surface must exist')
   assert.match(source, /__dshPanelDock\)\) \? \{\} : STYLE\.surface/, 'the docked path must skip the surface')
 })
+
+test('the snapshot names the credential each row describes', async () => {
+  const { createReader } = await import('../index.js')
+  // Two rows can share a label but not a credential; the pool needs the ref to tell
+  // them apart. This locks the field in both the success and the failure shape.
+  const settings = { baseURLs: ['https://api.llm.ustc.edu.cn'], includeUser: false, includeKeys: true }
+  const store = {
+    async resolve(ref) { return ref === 'USTC_A_API_KEY' ? { value: 'sk-a' } : undefined },
+    async describe() { return { configured: true } },
+  }
+  const ctx = {
+    get(name) { return name === 'credentials' ? store : undefined },
+    webServer: { port: 1, getOrigin: () => 'http://127.0.0.1:1' },
+  }
+  const reader = createReader(ctx, settings, null)
+  assert.ok(reader && typeof reader === 'object')
+  const source = (await import('node:fs')).readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+  // Both the success and the failure row must carry it: a missing ref on the failure
+  // path would let a stale number be applied to the wrong key.
+  assert.ok((source.match(/keyRef: typeof provider\.keyRef === 'string' \? provider\.keyRef : null/g) || []).length >= 2,
+    'both row shapes must name the credential')
+})

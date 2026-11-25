@@ -38,6 +38,23 @@ window.__ModuleLoader__.load({
     const UPDATE_ENDPOINT = 'plugins/dsh-ustc-quota/update';
     const UPDATE_APPLY_ENDPOINT = 'plugins/dsh-ustc-quota/update/apply';
     const WINDOW_IDS = ['3h', '12h', '24h'];
+    // Canvas text metrics: measuring the column widths must never touch the DOM.
+    // A hidden span + getBoundingClientRect() per value forces a synchronous layout
+    // of the whole conversation DOM (tens of thousands of nodes) on every render.
+    let quotaMeasureCtx = null;
+    const MEASURE_FONT_FALLBACK = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+    function measureTextPx(text, sizePx, weight, family) {
+      try {
+        if (quotaMeasureCtx === null) {
+          quotaMeasureCtx = typeof document === 'undefined' ? false : document.createElement('canvas').getContext('2d');
+        }
+        if (!quotaMeasureCtx) return 0;
+        quotaMeasureCtx.font = String(weight) + ' ' + String(sizePx) + 'px ' + (family || MEASURE_FONT_FALLBACK);
+        return quotaMeasureCtx.measureText(String(text)).width;
+      } catch {
+        return 0;
+      }
+    }
     const CLIENT_VERSION = '1.3.17';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
@@ -1124,11 +1141,21 @@ function formatCountdown(iso, now) {
       const position = placement;
       const active = activeProp !== false;
       const [cardHovered, setCardHovered] = React.useState(false);
+      const [fontFamily, setFontFamily] = React.useState('');
+      const snapshotSignatureRef = React.useRef('');
       const [narrow, setNarrow] = React.useState(false);
       // The one-line layout needs ~340px of card width; below that keep the compact card.
       const wideLayout = placement === 'right' && !narrow;
       const [markHovered, setMarkHovered] = React.useState(false);
       const activeRef = React.useRef(active);
+      React.useLayoutEffect(() => {
+        const root = rootRef.current;
+        if (!root) return;
+        try {
+          const family = getComputedStyle(root).fontFamily;
+          if (family) setFontFamily(family);
+        } catch { /* keep the fallback family */ }
+      }, []);
       activeRef.current = active;
       const [snapshot, setSnapshot] = React.useState(null);
       const [poolKeys, setPoolKeys] = React.useState(null);
@@ -1203,7 +1230,13 @@ function formatCountdown(iso, now) {
           if (seq !== requestSeq.current || cancelledRef.current) return null;
           reloadForHostVersion(body.pluginVersion);
           setRestartNotice(needsRestartForStaleClient(body));
-          setSnapshot(body);
+          // Polling returns the same snapshot most of the time; re-rendering the strip
+          // for identical data only costs layout work.
+          const signature = JSON.stringify(body);
+          if (snapshotSignatureRef.current !== signature) {
+            snapshotSignatureRef.current = signature;
+            setSnapshot(body);
+          }
           setError(null);
           setLoading(false);
           return body;
@@ -1282,6 +1315,7 @@ function formatCountdown(iso, now) {
         cancelledRef.current = false;
         let disposed = false;
         let timer = null;
+        let failures = 0;
 
         function schedule(ms) {
           if (disposed) return;
@@ -1304,7 +1338,13 @@ function formatCountdown(iso, now) {
           const body = await load(false);
           if (disposed) return;
           void loadPool();
-          schedule(body && Number.isFinite(body.pollAfterMs) ? body.pollAfterMs : 15000);
+          if (body) {
+            failures = 0;
+            schedule(Number.isFinite(body.pollAfterMs) ? body.pollAfterMs : 15000);
+          } else {
+            failures = Math.min(failures + 1, 4);
+            schedule(Math.min(60000, 5000 * Math.pow(2, failures)));
+          }
         }
 
         async function boot() {
@@ -1717,7 +1757,6 @@ function formatCountdown(iso, now) {
       // The key column is measured, not guessed: a short estimate would clip the row
       // name, and the name is the only thing that identifies the row.
       const estimatedKeyWidth = keyColumnWidthFor(keys, activeProvider, defaultProvider);
-      let measuredKeyWidth = 0;
       // Align the bars by sizing the value column to the longest value on screen.
       let valueChars = 3;
       for (const key of keys) {
@@ -1732,45 +1771,35 @@ function formatCountdown(iso, now) {
       }
       // Width per window column: each column only needs to fit its own widest value,
       // so 3h/12h do not inherit the 24h column's wider numbers.
-      const valueWidths = new Map();
-      try {
-        const rootNode = rootRef.current;
-        if (rootNode && rootNode.isConnected) {
-          const probe = document.createElement('span');
-          probe.style.position = 'absolute';
-          probe.style.visibility = 'hidden';
-          probe.style.pointerEvents = 'none';
-          probe.style.whiteSpace = 'nowrap';
-          probe.style.fontSize = '10px';
-          probe.style.fontWeight = '650';
-          rootNode.appendChild(probe);
-          for (const windowId of WINDOW_IDS) {
-            let widest = 0;
-            for (const key of keys) {
-              const window = (key.windows || []).find((item) => item.id === windowId);
-              if (!window) continue;
-              const usedValue = typeof window.used === 'number' && Number.isFinite(window.used) ? window.used : null;
-              const limitValue = typeof window.limit === 'number' && Number.isFinite(window.limit) ? window.limit : null;
-              const text = usedValue === null
-                ? '—'
-                : `${formatNumber(usedValue)}/${limitValue === null ? '—' : formatNumber(limitValue)}`;
-              probe.textContent = window.state === 'stale' ? `≈ ${text}` : text;
-              widest = Math.max(widest, probe.getBoundingClientRect().width);
-            }
-            if (widest > 0) valueWidths.set(windowId, Math.ceil(widest));
-          }
-          // Same probe, key font: the label width has to be real, not estimated.
-          probe.style.fontSize = '10.5px';
-          probe.style.fontWeight = '650';
+      // Column widths are measured with Canvas text metrics (no DOM probe, no forced
+      // layout). Cached per [keys, fontFamily]: polling, hover and update-check state
+      // changes reuse the previous measurement.
+      const valueWidths = React.useMemo(() => {
+        const widths = new Map();
+        for (const windowId of WINDOW_IDS) {
+          let widest = 0;
           for (const key of keys) {
-            probe.textContent = keyDisplayLabel(key);
-            measuredKeyWidth = Math.max(measuredKeyWidth, probe.getBoundingClientRect().width);
+            const window = (key.windows || []).find((item) => item.id === windowId);
+            if (!window) continue;
+            const usedValue = typeof window.used === 'number' && Number.isFinite(window.used) ? window.used : null;
+            const limitValue = typeof window.limit === 'number' && Number.isFinite(window.limit) ? window.limit : null;
+            const text = usedValue === null
+              ? '—'
+              : `${formatNumber(usedValue)}/${limitValue === null ? '—' : formatNumber(limitValue)}`;
+            const label = window.state === 'stale' ? `≈ ${text}` : text;
+            widest = Math.max(widest, measureTextPx(label, 10, 650, fontFamily));
           }
-          rootNode.removeChild(probe);
+          if (widest > 0) widths.set(windowId, Math.ceil(widest + 1));
         }
-      } catch {
-        // measurement is best-effort; the ch fallback below still aligns the columns
-      }
+        return widths;
+      }, [keys, fontFamily]);
+      const measuredKeyWidth = React.useMemo(() => {
+        let widest = 0;
+        for (const key of keys) {
+          widest = Math.max(widest, measureTextPx(keyDisplayLabel(key), 10.5, 650, fontFamily));
+        }
+        return widest > 0 ? Math.ceil(widest + 1) : 0;
+      }, [keys, fontFamily]);
       // Stale windows render an '≈ ' prefix, so the value column needs those chars too.
       const keyStarPad = keys.some((key) => keyIsCurrent(key, activeProvider, defaultProvider)) ? 7 : 0;
       const keyDotPad = keys.some((key) => keyNeedsAttention(key)) ? 14 : 0;
