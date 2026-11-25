@@ -57,7 +57,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '1.3.9';
+const PLUGIN_VERSION = '1.3.10';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 30000;
@@ -159,8 +159,14 @@ export function createReader(ctx, settings, poolKeySource = null) {
   let inFlight = null;
 
   async function snapshot(force, language) {
-    const tokenworks = ctx.get('tokenworksUsage');
-    if (tokenworks && typeof tokenworks.snapshot === 'function') {
+    // A host service whose getter throws (or a service torn down mid-reload) must degrade
+    // to "no tokenworks", not turn every snapshot into a 500.
+    let tokenworks = null
+    try {
+      const candidate = ctx.get('tokenworksUsage')
+      if (candidate && typeof candidate.snapshot === 'function') tokenworks = candidate
+    } catch { tokenworks = null }
+    if (tokenworks !== null) {
       const lang = language === 'en' ? 'en' : 'zh';
       const current = tokenworksInFlight.get(lang);
       if (current) return current;
@@ -193,7 +199,17 @@ export function createReader(ctx, settings, poolKeySource = null) {
           // to, while a tokenworks row describes that host's own account.
           if (existing === undefined || healthy(entry) || !healthy(existing)) byProvider.set(entry.provider, entry)
         }
-        return Object.assign({}, native, { keys: [...byProvider.values()] })
+        // Our own warnings and default row must survive the merge: taking the native
+        // object wholesale would drop them exactly when our discovery had a problem.
+        const ownWarnings = Array.isArray(own && own.warnings) ? own.warnings : []
+        const nativeWarnings = Array.isArray(native && native.warnings) ? native.warnings : []
+        const warnings = [...new Set([...nativeWarnings, ...ownWarnings])]
+        return Object.assign({}, native, {
+          keys: [...byProvider.values()],
+          warnings,
+          defaultProvider: (own && own.defaultProvider) || (native && native.defaultProvider) || null,
+          generatedAt: (own && own.generatedAt) || (native && native.generatedAt) || null,
+        })
       })().finally(() => tokenworksInFlight.delete(lang));
       tokenworksInFlight.set(lang, promise);
       return promise;
