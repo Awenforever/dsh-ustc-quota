@@ -67,7 +67,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '1.3.19';
+const PLUGIN_VERSION = '1.3.20';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 30000;
@@ -191,6 +191,7 @@ function createPoolKeySource(ctx) {
 export function createReader(ctx, settings, poolKeySource = null) {
   const cache = new Map();
   const tokenworksInFlight = new Map();
+  let lastObservedNow = 0;
   let discovery = null;
   let discoveryAt = 0;
   let inFlight = null;
@@ -271,7 +272,10 @@ export function createReader(ctx, settings, poolKeySource = null) {
   }
 
   async function buildSnapshot(force) {
-    const now = Date.now();
+    // A backwards wall clock must not resurrect expired cache entries or hide a window
+    // that has already reset. Clamp to the highest instant this process has observed.
+    const now = Math.max(Date.now(), lastObservedNow);
+    lastObservedNow = now;
     const discovered = await getDiscovery(force, now);
     const defaultProvider = readDefaultProvider(ctx);
 
@@ -302,7 +306,8 @@ export function createReader(ctx, settings, poolKeySource = null) {
   }
 
   async function getDiscovery(force, now) {
-    if (!force && discovery !== null && now - discoveryAt < DISCOVERY_TTL_MS) {
+    const discoveryAge = discovery !== null ? now - discoveryAt : 0
+    if (!force && discovery !== null && discoveryAge >= 0 && discoveryAge < DISCOVERY_TTL_MS) {
       return discovery;
     }
 
@@ -373,7 +378,10 @@ async function readProvider(ctx, settings, provider, cache, force, now, defaultP
   const cachedIsError = cached !== null && cached.value && cached.value.ok === false;
   const ttl = cachedIsError ? settings.errorCacheTtlMs : settings.cacheTtlMs;
 
-  if (!force && cached !== null && now - cached.at < ttl) {
+  // A negative age means the clock moved backwards; that entry may predate a window
+  // reset, so it must not be served as current.
+  const cachedAge = cached !== null ? now - cached.at : 0;
+  if (!force && cached !== null && cachedAge >= 0 && cachedAge < ttl) {
     return { ...cached.value, default: provider.provider === defaultProvider };
   }
 
