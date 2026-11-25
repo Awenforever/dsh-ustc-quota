@@ -67,7 +67,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '1.3.25';
+const PLUGIN_VERSION = '1.3.26';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -371,7 +371,8 @@ export function createReader(ctx, settings, poolKeySource = null) {
     }
     if (disabledRefs.size > 0) {
       rows = (Array.isArray(rows) ? rows : []).filter((row) => {
-        const providers = row && row.effective && row.effective.providers
+        // Profile rows carry their config in entry.options / override, not in effective.
+        const providers = pickEffectiveConfig(row).providers
         if (!providers || typeof providers !== 'object') return true
         return !Object.values(providers).some((value) => value && typeof value.apiKeyEnv === 'string' && disabledRefs.has(value.apiKeyEnv))
       })
@@ -430,6 +431,7 @@ async function readProvider(ctx, settings, provider, cache, force, now, defaultP
   // (a cached "blocked" row would then be re-sent until the clock caught up).
   const cachedAge = cached !== null && Number.isFinite(cached.atMono) ? monoNow() - cached.atMono : Infinity
   if (!force && cached !== null && cachedAge >= 0 && cachedAge < ttl) {
+    return { ...cached.value, default: provider.provider === defaultProvider }
   }
 
   let key;
