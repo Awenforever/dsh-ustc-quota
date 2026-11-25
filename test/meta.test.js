@@ -196,3 +196,17 @@ test('a disabled pool key is not polled and does not break the snapshot', async 
     globalThis.fetch = realFetch
   }
 })
+
+test('the README never pins an install version other than this package', async () => {
+  // Twice the install instructions named an older release than the tarball, which sent
+  // users to a build that still had fixed bugs. Changelog lines are history, not
+  // instructions, so only install-shaped references are checked.
+  const fsMod = await import('node:fs')
+  const readme = fsMod.readFileSync(new URL('../README.md', import.meta.url), 'utf8')
+  const pkg = JSON.parse(fsMod.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  const pinned = []
+  for (const match of readme.matchAll(/(?:dsh-ustc-quota|github:Awenforever\/dsh-ustc-quota)[@#]v?([0-9]+\.[0-9]+\.[0-9]+)/g)) pinned.push(match[1])
+  for (const match of readme.matchAll(/npm i(?:nstall)? -g dsh-ustc-quota@([0-9]+\.[0-9]+\.[0-9]+)/g)) pinned.push(match[1])
+  const wrong = pinned.filter((version) => version !== pkg.version)
+  assert.deepEqual(wrong, [], 'install instructions pin a version other than ' + pkg.version + ': ' + wrong.join(', '))
+})
