@@ -67,7 +67,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '1.3.23';
+const PLUGIN_VERSION = '1.3.24';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -229,7 +229,7 @@ export function createReader(ctx, settings, poolKeySource = null) {
       // cached promise pending forever and every later poll aborts.
       const promise = (async () => {
         const [nativeRaw, ownRaw] = await Promise.all([
-          withTimeout(Promise.resolve(buildTokenworksSnapshot(tokenworks, lang)), TOKENWORKS_TIMEOUT_MS,
+          withTimeout(Promise.resolve(buildTokenworksSnapshot(tokenworks, lang, settings)), TOKENWORKS_TIMEOUT_MS,
             () => quotaError('tokenworks-timeout'))
             .catch((error) => ({ keys: [], warnings: ['tokenworks-error'], source: 'tokenworks', pollAfterMs: 5000, errors: [{ reason: String(error && error.code || 'tokenworks-error') }] })),
           buildSnapshot(force).catch((error) => ({ keys: [], warnings: ['discovery-error'], errors: [{ reason: String(error && error.message || error) }] })),
@@ -393,7 +393,7 @@ export function createReader(ctx, settings, poolKeySource = null) {
   return { snapshot };
 }
 
-async function buildTokenworksSnapshot(service, language) {
+async function buildTokenworksSnapshot(service, language, settings) {
   let raw;
   try {
     raw = await service.snapshot(JSON.stringify({ language }));

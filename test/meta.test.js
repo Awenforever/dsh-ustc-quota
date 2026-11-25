@@ -114,21 +114,21 @@ test('the snapshot names the credential each row describes', async () => {
     'both row shapes must name the credential')
 })
 
-test('shared helpers stay at module scope', async () => {
-  // readProvider is a module-level function; a helper defined inside createReader is not
-  // visible to it. That mistake returned 500 from every snapshot twice, so the shape is
-  // asserted directly rather than through a hard-to-reach code path.
-  const source = (await import('node:fs')).readFileSync(new URL('../index.js', import.meta.url), 'utf8')
-  const readerAt = source.indexOf('export function createReader')
-  assert.ok(readerAt > 0, 'createReader must exist')
-  // A module-level declaration starts at column 0; one nested in createReader is indented.
-  // That distinction is the whole bug, so it is what the test checks.
-  for (const helper of ['function monoNow(', 'function readProvider(', 'function failure(']) {
-    const line = source.split('\n').find((candidate) => candidate.includes(helper.slice(0, -1) + '(') && candidate.includes('function'))
-    if (line === undefined) continue
-    assert.equal(line, line.trimStart(), helper + ') must be a module-level declaration, not nested')
+test('a tokenworks error still yields a row', async () => {
+  const { createReader } = await import('../index.js')
+  // This path used to throw ReferenceError (a module-level function read a closure
+  // variable), and the catch turned it into a missing row instead of an error row.
+  const settings = { baseURLs: ['https://api.llm.ustc.edu.cn'], includeUser: false, includeKeys: true, cacheTtlMs: 5000, errorCacheTtlMs: 20000 }
+  const tokenworks = {
+    async snapshot() { return { ready: true, state: 'error', error: { message: 'login expired' }, windows: [] } },
   }
-  // And nothing inside createReader may be the only definition of a name used below it.
-  const closureOnly = /^\s{2}const (monoNow|lastObservedNow) =/m.test(source.split('export function createReader')[1].split('function ')[0])
-  assert.equal(closureOnly, false, 'no shared helper may live only inside createReader')
+  const ctx = {
+    get(name) { return name === 'tokenworksUsage' ? tokenworks : undefined },
+    webServer: { port: 1, getOrigin: () => 'http://127.0.0.1:1' },
+  }
+  const reader = createReader(ctx, settings, null)
+  const result = await reader.snapshot(false, 'zh')
+  const row = (result.keys || []).find((entry) => entry && entry.provider === 'ustc-llm')
+  assert.ok(row, 'a failing tokenworks must still produce its row: ' + JSON.stringify(result.keys))
+  assert.equal(row.ok, false, 'the row must report the failure')
 })
