@@ -57,7 +57,12 @@ jobs:
       - name: Syntax and unit tests
         run: |
           for file in index.js client.js quota.js update.js; do node --check "$file"; done
-          node --test test/quota.test.js test/update.test.js
+          node --test test/
 
+
+      # The same release gate CI runs: a drifting version constant or a README that pins
+      # another release must fail the publish, not reach npm.
+      - name: Release gate
+        run: node scripts/preflight-release.mjs
       - name: Publish
         run: npm publish --access public --provenance

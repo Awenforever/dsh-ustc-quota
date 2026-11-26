@@ -68,7 +68,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '1.3.34';
+const PLUGIN_VERSION = '1.3.35';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -204,6 +204,8 @@ function monoNow() {
 export function createReader(ctx, settings, poolKeySource = null) {
   const cache = new Map();
   const tokenworksInFlight = new Map();
+  // Whether the build currently in flight for a language was requested with force.
+  const tokenworksForced = new Map();
   let lastObservedNow = 0;
   // Whether the snapshot currently being built was requested with force=1: two forced
   // callers should share one build, not queue two.
@@ -223,7 +225,9 @@ export function createReader(ctx, settings, poolKeySource = null) {
     if (tokenworks !== null) {
       const lang = language === 'en' ? 'en' : 'zh';
       const current = tokenworksInFlight.get(lang);
-      if (current) return current;
+      // A plain poll joins the build in flight; a forced caller must not, or it would be
+      // handed a snapshot taken before the change it is asking about.
+      if (current && (!force || tokenworksForced.get(lang) === true)) return current
       // The tokenworks feed only describes its own provider. Returning it alone made the
       // pool see zero of its keys and lose every wall, so merge it with our own result.
       // Its snapshot() has no timeout of its own: bound it, or one hung call keeps the
@@ -276,8 +280,14 @@ export function createReader(ctx, settings, poolKeySource = null) {
           defaultProvider: (own && own.defaultProvider) || (native && native.defaultProvider) || null,
           generatedAt: (own && own.generatedAt) || (native && native.generatedAt) || null,
         })
-      })().finally(() => tokenworksInFlight.delete(lang));
+      })().finally(() => {
+      if (tokenworksInFlight.get(lang) === promise) {
+        tokenworksInFlight.delete(lang)
+        tokenworksForced.delete(lang)
+      }
+    });
       tokenworksInFlight.set(lang, promise);
+      tokenworksForced.set(lang, force);
       return promise;
     }
 
@@ -371,13 +381,29 @@ export function createReader(ctx, settings, poolKeySource = null) {
       }
     }
     if (disabledRefs.size > 0) {
-      rows = (Array.isArray(rows) ? rows : []).filter((row) => {
+      let dropped = 0
+      rows = (Array.isArray(rows) ? rows : []).map((row) => {
         // Profile rows carry their config in entry.options / override, not in effective.
         const providers = pickEffectiveConfig(row).providers
-        if (!providers || typeof providers !== 'object') return true
-        return !Object.values(providers).some((value) => value && typeof value.apiKeyEnv === 'string' && disabledRefs.has(value.apiKeyEnv))
+        if (!providers || typeof providers !== 'object') return row
+        const kept = {}
+        for (const [id, value] of Object.entries(providers)) {
+          const ref = value && typeof value.apiKeyEnv === 'string' ? value.apiKeyEnv : null
+          if (ref !== null && disabledRefs.has(ref)) { dropped += 1; continue }
+          kept[id] = value
+        }
+        if (Object.keys(kept).length === Object.keys(providers).length) return row
+        // Only this row changed; copy it and replace the provider table.
+        const copy = Object.assign({}, row)
+        copy.entry = row.entry ? Object.assign({}, row.entry) : row.entry
+        if (copy.entry && copy.entry.options) {
+          copy.entry.options = Object.assign({}, copy.entry.options)
+          copy.entry.options.config = Object.assign({}, pickEffectiveConfig(row), { providers: kept })
+        }
+        if (row.override) copy.override = Object.assign({}, row.override, { providers: kept })
+        return copy
       })
-      if (rows.length === 0) warnings.push('号池中有 Key 已停用，相关 provider 行已跳过')
+      if (dropped > 0) warnings.push('号池中有 ' + dropped + ' 个 provider 已停用，只跳过这些条目')
     }
 
     const result = discoverProvidersFromRows([...rows, ...poolRows], settings);

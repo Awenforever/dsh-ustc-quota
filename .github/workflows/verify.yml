@@ -26,7 +26,9 @@ jobs:
           for file in index.js client.js quota.js update.js; do node --check "$file"; done
 
       - name: Unit tests
-        run: node --test test/quota.test.js test/update.test.js
+        run: node --test test/
 
-      - name: Pack contents
-        run: npm pack --dry-run
+      # Single release gate: version agreement, README install pins, runtime closure,
+      # real package contents. It runs here so a drifting version constant cannot ship.
+      - name: Release gate
+        run: node scripts/preflight-release.mjs
