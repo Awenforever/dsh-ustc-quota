@@ -225,3 +225,19 @@ test('the release gate passes on a clean tree', async () => {
     assert.ok(report.files.includes(file), 'the package must contain ' + file)
   }
 })
+
+test('the release gate runs in CI', async () => {
+  // The gate existed but CI only ran two test files, so a drifting version constant could
+  // ship. A gate that is not executed is not a gate: assert the workflow text itself.
+  const fsMod = await import('node:fs')
+  const { fileURLToPath } = await import('node:url')
+  const path = await import('node:path')
+  const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
+  for (const name of ['verify.yml', 'publish.yml']) {
+    const file = path.join(root, '.github', 'workflows', name)
+    const text = fsMod.readFileSync(file, 'utf8')
+    assert.ok(text.includes('node --test test/'), name + ' must run the whole test directory')
+    assert.ok(text.includes('preflight-release.mjs'), name + ' must run the release gate')
+    assert.equal(text.includes('test/quota.test.js test/update.test.js'), false, name + ' must not run only the CI subset')
+  }
+})
