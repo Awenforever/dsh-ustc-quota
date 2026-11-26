@@ -40,7 +40,7 @@ github:Awenforever/dsh-ustc-quota
 github:Awenforever/dsh-ustc-quota#vX.Y.Z
 ```
 
-也可以直接从 npm 安装（这样 DSH 的插件页能用官方渠道检查新版本，并直接更新）：
+npm 上的 `dsh-ustc-quota` **长期停在 1.1.59**，不含 1.3.x 的任何修复；除非你确认 npm 上已有与本文一致的新版本，否则不要用它：
 
 ```text
 dsh-ustc-quota
@@ -62,7 +62,7 @@ target = github:Awenforever/dsh-ustc-quota
 TokenWorks 是 USTC 基于 DSH 的发行版，自带 **插件** 页面和 `@deepseek-ai/dsh-plugin-manager`：
 
 1. 在左侧栏打开 **插件** → 点右上角 **+ 添加插件**；
-2. 填入 `dsh-ustc-quota`（npm）或 `github:Awenforever/dsh-ustc-quota`（GitHub）；
+2. 填入 `github:Awenforever/dsh-ustc-quota#vX.Y.Z`（推荐，换成 Release 标签）；只有在 npm 上确认到同版本时再用 `dsh-ustc-quota`；
 3. **全新安装**后只需让插件页加载/刷新一次；**从旧版本升级**则必须完全退出并重新打开词元工坊。TokenWorks 的插件页「更新」只应用 Host bundle，页面刷新不能清掉 DSH client-module 缓存；若刷新后插件仍未恢复，请完全退出并重开词元工坊；
 4. 用学校统一身份登录后，卡片会自动出现。
 
@@ -212,7 +212,7 @@ tokenworksUsage.snapshot({language})
 - 从 v1.1.14 起，客户端读取 `window.__DSH_BOOT__.release.version`：DSH **0.2.2-rc.1 及以上**不再显示升级强制重启警告，也不再显示更新后的重启 banner，由 DSH 热重载插件；旧版 0.2.1-rc.3–0.2.1-rc.5 保持原提示。
 - 从 v1.1.15 起，分屏视图中的星号跟随当前焦点 pane：每个 `conversation.composer.dock` 注册隐藏 session marker，按 `focusin` / `pointerdown` 和 pane 的 `data-focused` 解析；共享 split 容器不会误切。`dsh-multiview` 0.1.4 已验证；其他分屏插件采用同一通用逻辑，best-effort。
 - 从 v1.1.15 起，深色主题完全跟随 DSH token：卡片、弹窗、边框、文字和状态色不写死浅色值，警告/重启底色用 `color-mix` 从 DSH state token 派生；不需要手动开关。
-- 从 v1.1.16 起，更新检查优先走 DSH 官方通道：先问宿主 `pluginManager.listVersions`（只对 npm 安装的副本有效），没结果再回退 GitHub Release；安装动作也优先用 `pluginManager.updateBundle`，宿主拒绝时回退到 release tarball 的 `installBundle`，两者都不可用时才显示可复制的安装 spec。插件版本已发布到 npm（`dsh-ustc-quota`），每个版本由 GitHub Actions 用 OIDC 可信发布自动上传。
+- 从 v1.1.16 起，更新检查优先走 DSH 官方通道：先问宿主 `pluginManager.listVersions`（只对 npm 安装的副本有效），没结果再回退 GitHub Release；安装动作也优先用 `pluginManager.updateBundle`，宿主拒绝时回退到 release tarball 的 `installBundle`，两者都不可用时才显示可复制的安装 spec。GitHub Release 是权威发布渠道；npm 上的 `dsh-ustc-quota` 目前停在 1.1.59，未随 1.3.x 更新（发布流水线断了，待修）。
 - 从 v1.1.17 起，升级后的重启 banner 只在“宿主安装的版本比页面已加载的 client 版本更新”时出现：更新后第一次启动不会再误报“请完全退出并重开”（旧载体 0.2.1-rc.5 上尤其明显），降级时也不会误报。
 - 从 v1.1.18 起，更新检查改为 registry 优先、GitHub 回退：GitHub 不可达（或被防火墙阻断）时不再整体失败，只要 `listVersions` 能给出更新就照常提示；两条通道都不可用才报检查失败。
 - 从 v1.1.19 起，卡片标题前增加 TokenWorks 品牌符号：按官方 logo（五个圆角方块组成 T）重绘为 24 viewBox 单色线性图标，颜色继承 `currentColor`，深浅主题自动适配；固定 15px 宽，不因图标宽度让标题起点漂移。
