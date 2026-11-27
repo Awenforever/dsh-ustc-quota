@@ -241,3 +241,35 @@ test('the release gate runs in CI', async () => {
     assert.equal(text.includes('test/quota.test.js test/update.test.js'), false, name + ' must not run only the CI subset')
   }
 })
+
+test('the pool supplies keys even when the profile declares only the edge provider', async () => {
+  // Edge mode leaves exactly one provider row (ustc-lb) pointing at the plugin, so per-ref
+  // discovery finds nothing. The pool's own /keys list is then the only source of quota
+  // rows; without it the card would claim there are no keys at all.
+  const { createReader } = await import('../index.js')
+  const rows = [{ entry: { options: { name: '@deepseek-ai/dsh-llm-pi-ai', config: {} } },
+    override: { providers: {
+      'ustc-lb': { displayName: 'USTC 号池', baseURL: 'http://127.0.0.1:1/plugins/dsh-ustc-provider-manager/v1', apiKeyEnv: 'USTC_POOL_LB_EDGE_TOKEN' },
+    } } }]
+  const store = { async resolve() { return { value: 'sk-x' } }, async describe() { return { configured: true } } }
+  const editor = { configuration() { return rows } }
+  const poolKeySource = async () => ([
+    { id: 'k1', label: 'k1', credential: 'USTC_POOL_K1_API_KEY', enabled: true },
+    { id: 'k2', label: 'k2', credential: 'USTC_POOL_K2_API_KEY', enabled: true },
+  ])
+  const ctx = { get(name) { return name === 'credentials' ? store : (name === 'configEditor' ? editor : undefined) }, webServer: { port: 1, getOrigin: () => 'http://127.0.0.1:1' } }
+  const settings = { baseURLs: ['https://api.llm.ustc.edu.cn'], includeUser: false, includeKeys: true, cacheTtlMs: 60_000, errorCacheTtlMs: 60_000, requestTimeoutMs: 5_000 }
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async () => new Response(JSON.stringify({ data: { key_info: [{ key_alias: 'k', used: 1, limit: 10, reset_at: new Date(Date.now() + 3_600_000).toISOString() }] } }),
+    { status: 200, headers: { 'content-type': 'application/json' } })
+  try {
+    const reader = createReader(ctx, settings, poolKeySource)
+    const snapshot = await reader.snapshot(false, 'zh')
+    const providers = snapshot.keys.map((entry) => entry.provider)
+    assert.ok(providers.includes('ustc-k1'), 'a pool key must produce a row even with only the edge provider: ' + JSON.stringify(providers))
+    assert.ok(providers.includes('ustc-k2'), 'every pool key must produce a row: ' + JSON.stringify(providers))
+    assert.equal(providers.includes('ustc-lb'), false, 'the edge row itself is not a key and must not be shown')
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
