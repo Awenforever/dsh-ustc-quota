@@ -40,7 +40,7 @@ github:Awenforever/dsh-ustc-quota
 github:Awenforever/dsh-ustc-quota#vX.Y.Z
 ```
 
-npm 上的 `dsh-ustc-quota` **长期停在 1.1.59**，不含 1.3.x 的任何修复；除非你确认 npm 上已有与本文一致的新版本，否则不要用它：
+npm 上的 `dsh-ustc-quota` 自 **1.3.36** 起与本仓库同步（此前的 1.1.59 不含 1.3.x 的任何修复）。从 npm 安装还能走 DSH 官方更新通道：
 
 ```text
 dsh-ustc-quota
@@ -62,7 +62,7 @@ target = github:Awenforever/dsh-ustc-quota
 TokenWorks 是 USTC 基于 DSH 的发行版，自带 **插件** 页面和 `@deepseek-ai/dsh-plugin-manager`：
 
 1. 在左侧栏打开 **插件** → 点右上角 **+ 添加插件**；
-2. 填入 `github:Awenforever/dsh-ustc-quota#vX.Y.Z`（推荐，换成 Release 标签）；只有在 npm 上确认到同版本时再用 `dsh-ustc-quota`；
+2. 填入 `dsh-ustc-quota`（走 npm，可自动更新）或 `github:Awenforever/dsh-ustc-quota#vX.Y.Z`（锁定某个 Release 标签）；
 3. **全新安装**后只需让插件页加载/刷新一次；**从旧版本升级**则必须完全退出并重新打开词元工坊。TokenWorks 的插件页「更新」只应用 Host bundle，页面刷新不能清掉 DSH client-module 缓存；若刷新后插件仍未恢复，请完全退出并重开词元工坊；
 4. 用学校统一身份登录后，卡片会自动出现。
 
