@@ -46,7 +46,8 @@
     "README.md",
     "pool-config.js",
     "pool-api.js",
-    "pool-store.js"
+    "pool-store.js",
+    "retire.js"
   ],
   "dsh": {
     "bundle": {

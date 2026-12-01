@@ -1,0 +1,96 @@
+// One-shot retirement of the standalone pool plugin.
+//
+// Every historical session that still selects "ustc-lb" must be migrated before the row and
+// the plugin disappear, otherwise its next turn fails; the caller migrates first, then calls
+// this module to strip the remaining references.
+
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+
+export const MANAGER_PACKAGE = 'dsh-ustc-provider-manager'
+
+function stamp() {
+  const now = new Date()
+  const pad = (value) => String(value).padStart(2, '0')
+  return now.getFullYear() + pad(now.getMonth() + 1) + pad(now.getDate()) + '-' + pad(now.getHours()) + pad(now.getMinutes()) + pad(now.getSeconds())
+}
+
+/** Remove the manager from a profile manifest, returning the new text (or null when absent). */
+export function stripManifest(text) {
+  const parsed = JSON.parse(text)
+  const profile = parsed && parsed.dsh && parsed.dsh.profile ? parsed.dsh.profile : null
+  if (profile === null) return null
+  let changed = false
+  if (Array.isArray(profile.bundles)) {
+    const next = profile.bundles.filter((name) => name !== MANAGER_PACKAGE)
+    if (next.length !== profile.bundles.length) { profile.bundles = next; changed = true }
+  }
+  if (profile.dependencies && typeof profile.dependencies === 'object' && profile.dependencies[MANAGER_PACKAGE] !== undefined) {
+    const next = Object.assign({}, profile.dependencies)
+    delete next[MANAGER_PACKAGE]
+    profile.dependencies = next
+    changed = true
+  }
+  return changed ? JSON.stringify(parsed, null, 2) + '\n' : null
+}
+
+/** Remove the manager's entry (and its indented block) from a patch document. */
+export function stripPatchEntry(text) {
+  const pattern = /^- id: ustc-provider-manager\r?\n(?:[ \t]+.*\r?\n)*/m
+  return pattern.test(text) ? text.replace(pattern, '') : null
+}
+
+/** Find the profile that runs dsh-ustc-quota. */
+export function findProfile(root = join(homedir(), '.dsh', 'profiles')) {
+  let names = []
+  try { names = readdirSync(root) } catch { return null }
+  for (const name of names) {
+    const manifest = join(root, name, 'package.json')
+    try {
+      const parsed = JSON.parse(readFileSync(manifest, 'utf8'))
+      const bundles = parsed && parsed.dsh && parsed.dsh.profile ? parsed.dsh.profile.bundles : null
+      if (Array.isArray(bundles) && bundles.includes('dsh-ustc-quota')) return join(root, name)
+    } catch { /* not a profile */ }
+  }
+  return null
+}
+
+export function retireManager(profileDir) {
+  const result = { profile: profileDir, manifest: false, patch: false, nodeModules: false, backups: [] }
+  if (typeof profileDir !== 'string' || !existsSync(profileDir)) return result
+  const backupDir = join(profileDir, 'backups', 'retire-manager-' + stamp())
+  mkdirSync(backupDir, { recursive: true })
+  const manifestPath = join(profileDir, 'package.json')
+  const patchPath = join(profileDir, 'cordis.patch.yml')
+  try {
+    const text = readFileSync(manifestPath, 'utf8')
+    const next = stripManifest(text)
+    if (next !== null) {
+      const backup = join(backupDir, 'package.json')
+      writeFileSync(backup, text, 'utf8')
+      result.backups.push(backup)
+      writeFileSync(manifestPath, next, 'utf8')
+      result.manifest = true
+    }
+  } catch { /* leave the manifest alone on any error */ }
+  try {
+    const text = readFileSync(patchPath, 'utf8')
+    const next = stripPatchEntry(text)
+    if (next !== null) {
+      const backup = join(backupDir, 'cordis.patch.yml')
+      writeFileSync(backup, text, 'utf8')
+      result.backups.push(backup)
+      writeFileSync(patchPath, next, 'utf8')
+      result.patch = true
+    }
+  } catch { /* leave the patch alone on any error */ }
+  try {
+    const dir = join(profileDir, 'node_modules', MANAGER_PACKAGE)
+    if (existsSync(dir) && statSync(dir).isDirectory()) {
+      renameSync(dir, join(backupDir, 'dsh-ustc-provider-manager'))
+      result.nodeModules = true
+    }
+  } catch { /* keep the copy if it cannot be moved */ }
+  return result
+}

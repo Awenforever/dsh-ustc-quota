@@ -23,6 +23,7 @@ import { UpdateService } from './update.js';
 import { keysFromConfig, removeProviderRow, syncKeyRow } from './pool-config.js';
 import { readKeys as readStoredKeys } from './pool-store.js';
 import { registerPoolApi } from './pool-api.js';
+import { findProfile, retireManager } from './retire.js';
 
 const ROUTE_PATH = '/plugins/dsh-ustc-quota/snapshot'
 const POOL_CALL_PATH = '/plugins/dsh-ustc-quota/pool/last'
@@ -363,6 +364,20 @@ export function apply(ctx, config) {
       })()
     },
   }), 'dsh-ustc-quota: pool probe')
+  // Final retirement of the standalone pool plugin. Sessions must be migrated first; this
+  // only strips the references and parks the old package under backups/.
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: '/plugins/dsh-ustc-quota/pool/retire-legacy',
+    handler: (request, response) => {
+      void (async () => {
+        const profile = findProfile()
+        const result = profile === null ? { profile: null, reason: 'profile-not-found' } : retireManager(profile)
+        response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+        response.end(JSON.stringify({ ok: profile !== null, ...result }))
+      })()
+    },
+  }), 'dsh-ustc-quota: retire legacy pool')
   // One-shot clean-up of rows the pool no longer owns (renamed keys, the retired edge pool).
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
