@@ -215,3 +215,30 @@ export function keysFromConfig(config) {
   }
   return keys
 }
+
+/** Remove one provider row by id, whatever credential ref it carries. */
+export async function removeProviderRow(ctx, providerId) {
+  const editor = ctx.get('configEditor')
+  if (!editor || typeof editor.configuration !== 'function' || typeof editor.edit !== 'function') {
+    return { ok: false, reason: 'no-config-editor' }
+  }
+  let target = null
+  try {
+    target = (Array.isArray(editor.configuration()) ? editor.configuration() : []).find((row) =>
+      row && row.entry && row.entry.options && row.entry.options.name === PI_AI_PLUGIN) ?? null
+  } catch { return { ok: false, reason: 'no-pi-ai-row' } }
+  const entry = target && target.entry ? target.entry : null
+  if (entry === null) return { ok: false, reason: 'no-pi-ai-entry' }
+  try {
+    await editor.edit(entry, (current) => {
+      const next = Object.assign({}, current)
+      const providers = Object.assign({}, next.providers && typeof next.providers === 'object' ? next.providers : {})
+      delete providers[providerId]
+      next.providers = providers
+      return next
+    })
+    return { ok: true }
+  } catch (error) {
+    return { ok: false, reason: String(error && error.message || error).slice(0, 160) }
+  }
+}

@@ -3,6 +3,7 @@
 // The pool is no longer a proxy: a key is "using it" means the conversation selected the
 // native provider row this module writes. These routes only maintain that list.
 
+import { readKeys as readStoredKeys, writeKeys as writeStoredKeys } from './pool-store.js'
 import {
   PI_AI_PLUGIN,
   RESERVED_KEY_IDS,
@@ -49,26 +50,14 @@ export function idForLabel(label) {
   return RESERVED_KEY_IDS.has(id) ? '' : id
 }
 
-/** Write the configured key list inside the plugin's own config row. */
+/** Persist the key list to the plugin's own store. */
 export async function persistKeys(ctx, mutate) {
-  const entry = ctx.fiber && ctx.fiber.entry
-  const editor = ctx.get('configEditor')
-  if (entry === undefined || entry === null || editor === undefined || typeof editor.edit !== 'function') {
-    return { ok: false, reason: 'no-config-editor' }
-  }
-  let saved = null
-  try {
-    await editor.edit(entry, (current) => {
-      const base = Array.isArray(current.keys) ? current.keys : []
-      const next = mutate(base.map((key) => Object.assign({}, key)))
-      if (!Array.isArray(next)) throw new Error('mutation did not return a key list')
-      saved = next
-      return Object.assign({}, current, { keys: next })
-    })
-  } catch (error) {
-    return { ok: false, reason: String(error && error.message || error).slice(0, 160) }
-  }
-  return { ok: true, keys: saved }
+  const base = readStoredKeys()
+  const next = mutate(base.map((key) => Object.assign({}, key)))
+  if (!Array.isArray(next)) return { ok: false, reason: 'mutation did not return a key list' }
+  const written = writeStoredKeys(next)
+  if (written.ok !== true) return { ok: false, reason: written.reason }
+  return { ok: true, keys: next }
 }
 
 export function registerPoolApi(ctx, options) {

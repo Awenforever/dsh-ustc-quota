@@ -20,7 +20,8 @@ import {
   normalizeConfig,
 } from './quota.js';
 import { UpdateService } from './update.js';
-import { keysFromConfig, syncKeyRow } from './pool-config.js';
+import { keysFromConfig, removeProviderRow, syncKeyRow } from './pool-config.js';
+import { readKeys as readStoredKeys } from './pool-store.js';
 import { registerPoolApi } from './pool-api.js';
 
 const ROUTE_PATH = '/plugins/dsh-ustc-quota/snapshot'
@@ -33,25 +34,34 @@ let poolLastCall = null
 
 /** Pick the key for one model call: sticky first, then the least-loaded healthy one. */
 export function pickPoolKey(keys, sessionId) {
-  const entries = (Array.isArray(keys) ? keys : []).filter((entry) =>
+  const all = (Array.isArray(keys) ? keys : []).filter((entry) =>
     entry && typeof entry.provider === 'string' && entry.provider.startsWith('ustc-') && entry.blocked !== true)
-  if (entries.length === 0) return null
+  if (all.length === 0) return null
+  // A key with no quota data is not "empty": treating an unmeasured key as 0% load moves
+  // traffic onto a key nobody has verified. Measured keys win; unmeasured ones are the
+  // fallback only when nothing has data yet.
   const worstOf = (entry) => {
-    let worst = 0
+    let worst = null
     for (const window of Array.isArray(entry.windows) ? entry.windows : []) {
-      if (window && typeof window.ratio === 'number' && window.ratio > worst) worst = window.ratio
+      if (window && typeof window.ratio === 'number' && (worst === null || window.ratio > worst)) worst = window.ratio
     }
     return worst
   }
+  const measured = all.filter((entry) => worstOf(entry) !== null)
+  const entries = measured.length > 0 ? measured : all
   const stickyProvider = typeof sessionId === 'string' ? poolSticky.get(sessionId) : undefined
   if (typeof stickyProvider === 'string') {
     const held = entries.find((entry) => entry.provider === stickyProvider)
     // Keep the conversation on its key until the wall is near: cache affinity matters more
     // than spreading perfectly.
-    if (held && worstOf(held) < 0.9) return { provider: held.provider, reason: 'sticky' }
+    const heldWorst = held === undefined ? null : worstOf(held)
+    if (held && heldWorst !== null && heldWorst < 0.9) return { provider: held.provider, reason: 'sticky' }
   }
   let best = entries[0]
-  for (const entry of entries) if (worstOf(entry) < worstOf(best)) best = entry
+  for (const entry of entries) {
+    const score = worstOf(entry) ?? 0
+    if (score < (worstOf(best) ?? 0)) best = entry
+  }
   if (typeof sessionId === 'string') poolSticky.set(sessionId, best.provider)
   return { provider: best.provider, reason: stickyProvider === undefined ? 'new' : 'migrate' }
 };
@@ -101,7 +111,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '1.3.46';
+const PLUGIN_VERSION = '1.3.50';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -115,7 +125,11 @@ export const inject = ['webServer'];
 
 export function apply(ctx, config) {
   const settings = normalizeConfig(config);
-  const ownKeys = () => (config && Array.isArray(config.keys) ? config.keys : [])
+  const ownKeys = () => {
+    const stored = readStoredKeys()
+    if (Array.isArray(stored) && stored.length > 0) return stored
+    return config && Array.isArray(config.keys) ? config.keys : []
+  }
   const poolKeySource = createPoolKeySource(ctx, ownKeys);
   const reader = createReader(ctx, settings, poolKeySource);
   const updates = new UpdateService(ctx, { currentVersion: PLUGIN_VERSION });
@@ -153,9 +167,15 @@ export function apply(ctx, config) {
         ? entry.options.config
         : (target.override || {})
       const changed = composed.provider !== pick.provider
-      lastRotation = { pick: pick.provider, defaultProvider: composed.provider, reason: pick.reason, changed, at: Date.now() }
-      if (!changed) return
-      await editor.edit(entry, (current) => Object.assign({}, current, { provider: pick.provider }))
+      let error = null
+      if (changed) {
+        try {
+          await editor.edit(entry, (current) => Object.assign({}, current, { provider: pick.provider }))
+        } catch (failure) {
+          error = String(failure && (failure.message || failure)).slice(0, 160)
+        }
+      }
+      lastRotation = { pick: pick.provider, defaultProvider: composed.provider, reason: pick.reason, changed, error, at: Date.now() }
     } catch { /* rotation must never break the host */ }
   }
   ctx.effect(() => {
@@ -172,6 +192,45 @@ export function apply(ctx, config) {
       response.end(body)
     },
   }), 'dsh-ustc-quota: pool rows')
+  // One-shot clean-up of rows the pool no longer owns (renamed keys, the retired edge pool).
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: '/plugins/dsh-ustc-quota/pool/cleanup',
+    handler: (request, response) => {
+      void (async () => {
+        const keep = new Set(ownKeys().map((key) => 'ustc-' + String(key.id)))
+        const editor = ctx.get('configEditor')
+        let rows = []
+        try { rows = editor && typeof editor.configuration === 'function' ? editor.configuration() : [] } catch { rows = [] }
+        const removed = []
+        for (const row of Array.isArray(rows) ? rows : []) {
+          if (!row || !row.entry || !row.entry.options || row.entry.options.name !== '@deepseek-ai/dsh-llm-pi-ai') continue
+          const providers = row.entry.options.config && row.entry.options.config.providers
+          if (!providers || typeof providers !== 'object') continue
+          for (const providerId of Object.keys(providers)) {
+            if (!providerId.startsWith('ustc-') || keep.has(providerId)) continue
+            const result = await removeProviderRow(ctx, providerId)
+            removed.push({ providerId, ...result })
+          }
+        }
+        const body = JSON.stringify({ ok: true, removed })
+        response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+        response.end(body)
+      })()
+    },
+  }), 'dsh-ustc-quota: pool cleanup')
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: '/plugins/dsh-ustc-quota/pool/rotate',
+    handler: (request, response) => {
+      void (async () => {
+        await rotateDefault()
+        const body = JSON.stringify({ ok: true, rotation: lastRotation })
+        response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+        response.end(body)
+      })()
+    },
+  }), 'dsh-ustc-quota: pool rotate')
   const updateTokens = new Map();
 
   ctx.effect(() => ctx.webServer.register({

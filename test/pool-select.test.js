@@ -35,6 +35,13 @@ test('blocked keys are never chosen', () => {
   assert.equal(pickPoolKey(keys, 'session-4').provider, 'ustc-b')
 })
 
+test('a key with no quota data does not outrank a measured one', () => {
+  const keys = [key('ustc-a', []), key('ustc-b', [0.4, 0.4])]
+  assert.equal(pickPoolKey(keys, 'session-7').provider, 'ustc-b')
+  // With nothing measured, an unmeasured key is still usable.
+  assert.equal(pickPoolKey([key('ustc-a', []), key('ustc-b', [])], 'session-8').provider.startsWith('ustc-'), true)
+})
+
 test('no usable key yields null', () => {
   assert.equal(pickPoolKey([], 'session-5'), null)
   assert.equal(pickPoolKey([key('ustc-a', [0, 0], true)], 'session-6'), null)

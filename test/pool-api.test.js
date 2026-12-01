@@ -1,6 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { idForLabel, persistKeys } from '../pool-api.js'
+import { readKeys } from '../pool-store.js'
+
+process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'ustc-quota-test-'))
 
 test('a label becomes a stable, non-reserved key id', () => {
   assert.equal(idForLabel('wmw'), 'wmw')
@@ -10,22 +16,13 @@ test('a label becomes a stable, non-reserved key id', () => {
   assert.equal(idForLabel('王某某'), idForLabel('王某某'))
 })
 
-test('persisting a key mutates the plugin config inside the editor', async () => {
-  const entry = { id: 'dsh-ustc-quota' }
-  let saved = null
-  const ctx = {
-    fiber: { entry },
-    get: (name) => (name === 'configEditor' ? {
-      edit: async (target, mutate) => { saved = mutate({ keys: [{ id: 'old', label: 'old', credential: 'USTC_OLD_API_KEY' }] }) },
-    } : null),
-  }
-  const result = await persistKeys(ctx, (keys) => keys.concat([{ id: 'new', label: 'new', credential: 'USTC_POOL_NEW_API_KEY' }]))
+test('persisting a key survives a fresh read', async () => {
+  const result = await persistKeys({}, (keys) => keys.concat([{ id: 'new', label: 'new', credential: 'USTC_POOL_NEW_API_KEY' }]))
   assert.equal(result.ok, true)
-  assert.deepEqual(saved.keys.map((key) => key.id), ['old', 'new'])
+  assert.deepEqual(readKeys().map((key) => key.id), ['new'])
 })
 
-test('a missing editor is reported, not thrown', async () => {
-  const result = await persistKeys({ fiber: {}, get: () => null }, (keys) => keys)
-  assert.equal(result.ok, false)
-  assert.equal(result.reason, 'no-config-editor')
+test('a second write replaces the first without leaving duplicates', async () => {
+  await persistKeys({}, (keys) => keys.concat([{ id: 'second', label: 'second', credential: 'USTC_POOL_SECOND_API_KEY' }]))
+  assert.deepEqual(readKeys().map((key) => key.id), ['new', 'second'])
 })
