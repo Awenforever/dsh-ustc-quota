@@ -163,7 +163,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '2.0.3';
+const PLUGIN_VERSION = '2.0.4';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -500,8 +500,12 @@ export function apply(ctx, config) {
           if (!row || !row.entry || !row.entry.options || row.entry.options.name !== '@deepseek-ai/dsh-llm-pi-ai') continue
           const providers = row.entry.options.config && row.entry.options.config.providers
           if (!providers || typeof providers !== 'object') continue
-          for (const providerId of Object.keys(providers)) {
+          for (const [providerId, definition] of Object.entries(providers)) {
             if (!providerId.startsWith('ustc-') || keep.has(providerId)) continue
+            // Only rows the pool itself wrote may be removed; a user-declared ustc-<name>
+            // row is theirs, and deleting it would break their own conversations.
+            const ref = definition && typeof definition.apiKeyEnv === 'string' ? definition.apiKeyEnv : ''
+            if (!ref.startsWith('USTC_POOL_')) { removed.push({ providerId, ok: false, reason: 'not-pool-owned' }); continue }
             const result = await removeProviderRow(ctx, providerId)
             removed.push({ providerId, ...result })
           }
