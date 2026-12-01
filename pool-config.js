@@ -92,8 +92,18 @@ export function desiredProviderRow(existing, action) {
   }
   const base = existing && typeof existing === 'object' ? existing : {}
   const EFFORTS = { low: 'low', medium: 'medium', high: 'high' }
-  const declared = Array.isArray(base.models) && base.models.length > 0
-    ? base.models
+  // Existing rows are kept, but the pool's own catalogue is merged in: a row written by an
+  // older pool version advertises model ids the current default may no longer resolve, and a
+  // provider that cannot resolve the conversation's model fails the call outright.
+  const declaredById = new Map()
+  for (const model of Array.isArray(base.models) ? base.models : []) {
+    if (model && typeof model.id === 'string') declaredById.set(model.id, model)
+  }
+  for (const model of CATALOG) {
+    if (!declaredById.has(model.id)) declaredById.set(model.id, { id: model.id, name: model.name })
+  }
+  const declared = declaredById.size > 0
+    ? [...declaredById.values()]
     : CATALOG.map((model) => ({ id: model.id, name: model.name }))
   // A row written by an older version carries only id/name, and pi-ai falls back to its own
   // defaults for the rest — which is why effort was not selectable. Fill every field, keeping

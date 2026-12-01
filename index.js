@@ -23,7 +23,38 @@ import { UpdateService } from './update.js';
 import { keysFromConfig, syncKeyRow } from './pool-config.js';
 import { registerPoolApi } from './pool-api.js';
 
-const ROUTE_PATH = '/plugins/dsh-ustc-quota/snapshot';
+const ROUTE_PATH = '/plugins/dsh-ustc-quota/snapshot'
+const POOL_CALL_PATH = '/plugins/dsh-ustc-quota/pool/last'
+const POOL_ROWS_PATH = '/plugins/dsh-ustc-quota/pool/rows'
+
+/** session -> key provider, so a conversation stays on the same key until it must move. */
+const poolSticky = new Map()
+let poolLastCall = null
+
+/** Pick the key for one model call: sticky first, then the least-loaded healthy one. */
+export function pickPoolKey(keys, sessionId) {
+  const entries = (Array.isArray(keys) ? keys : []).filter((entry) =>
+    entry && typeof entry.provider === 'string' && entry.provider.startsWith('ustc-') && entry.blocked !== true)
+  if (entries.length === 0) return null
+  const worstOf = (entry) => {
+    let worst = 0
+    for (const window of Array.isArray(entry.windows) ? entry.windows : []) {
+      if (window && typeof window.ratio === 'number' && window.ratio > worst) worst = window.ratio
+    }
+    return worst
+  }
+  const stickyProvider = typeof sessionId === 'string' ? poolSticky.get(sessionId) : undefined
+  if (typeof stickyProvider === 'string') {
+    const held = entries.find((entry) => entry.provider === stickyProvider)
+    // Keep the conversation on its key until the wall is near: cache affinity matters more
+    // than spreading perfectly.
+    if (held && worstOf(held) < 0.9) return { provider: held.provider, reason: 'sticky' }
+  }
+  let best = entries[0]
+  for (const entry of entries) if (worstOf(entry) < worstOf(best)) best = entry
+  if (typeof sessionId === 'string') poolSticky.set(sessionId, best.provider)
+  return { provider: best.provider, reason: stickyProvider === undefined ? 'new' : 'migrate' }
+};
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
 
 /**
@@ -70,7 +101,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '1.3.37';
+const PLUGIN_VERSION = '1.3.44';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -90,9 +121,12 @@ export function apply(ctx, config) {
   const updates = new UpdateService(ctx, { currentVersion: PLUGIN_VERSION });
   // Every configured key gets its native provider row, so the host lists it like any other
   // provider and a conversation can simply select it.
+  const poolRowResults = []
   ctx.effect(() => {
     for (const key of keysFromConfig({ keys: ownKeys() })) {
-      void syncKeyRow(ctx, { id: key.id, label: key.label, ref: key.credential })
+      void syncKeyRow(ctx, { id: key.id, label: key.label, ref: key.credential }).then((result) => {
+        poolRowResults.push({ id: key.id, credential: key.credential, ...result, at: Date.now() })
+      })
     }
   }, 'dsh-ustc-quota: pool provider rows')
   registerPoolApi(ctx, {
@@ -100,6 +134,47 @@ export function apply(ctx, config) {
     readKeys: ownKeys,
     onChange: () => {},
   })
+  // The host waterfall runs before every model call and carries the session id, so this is
+  // where a conversation is pointed at its key. Doing it here means even the FIRST message of
+  // a brand-new conversation is already served by the chosen key, which a client-side picker
+  // could only do one turn late.
+  ctx.on('llm/stream', async (options, next) => {
+    try {
+      if (options && typeof options.provider === 'string' && options.provider.startsWith('ustc-')) {
+        const snapshot = await reader.snapshot(false, 'zh')
+        const pick = pickPoolKey(snapshot && snapshot.keys, options.sessionId)
+        const from = options.provider
+        if (pick !== null && pick.provider !== from) options.provider = pick.provider
+        poolLastCall = {
+          from,
+          provider: options.provider,
+          model: options.model,
+          reason: pick === null ? 'no-key' : pick.reason,
+          sessionId: typeof options.sessionId === 'string' ? options.sessionId : null,
+          at: Date.now(),
+        }
+      }
+    } catch { /* selection must never break a model call */ }
+    return next()
+  })
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: POOL_CALL_PATH,
+    handler: (request, response) => {
+      const body = JSON.stringify({ ok: true, last: poolLastCall, sticky: poolSticky.size, rows: poolRowResults })
+      response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+      response.end(body)
+    },
+  }), 'dsh-ustc-quota: pool last call')
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: POOL_ROWS_PATH,
+    handler: (request, response) => {
+      const body = JSON.stringify({ ok: true, rows: poolRowResults, configured: ownKeys().length })
+      response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+      response.end(body)
+    },
+  }), 'dsh-ustc-quota: pool rows')
   const updateTokens = new Map();
 
   ctx.effect(() => ctx.webServer.register({

@@ -124,29 +124,34 @@ export function registerPoolApi(ctx, options) {
     const editor = ctx.get('configEditor')
     let rows = []
     try { rows = editor && typeof editor.configuration === 'function' ? editor.configuration() : [] } catch { rows = [] }
-    const candidates = new Set()
+    const candidates = new Map()
     for (const row of Array.isArray(rows) ? rows : []) {
       const name = row && row.entry && row.entry.options ? row.entry.options.name : null
       if (name !== PI_AI_PLUGIN) continue
       const providers = row.entry.options.config && row.entry.options.config.providers
       if (!providers || typeof providers !== 'object') continue
-      for (const definition of Object.values(providers)) {
+      for (const [providerId, definition] of Object.entries(providers)) {
         const ref = definition && typeof definition.apiKeyEnv === 'string' ? definition.apiKeyEnv.trim() : ''
-        if (ref !== '' && ref !== 'USTC_POOL_LB_EDGE_TOKEN') candidates.add(ref)
+        // The provider id is the source of truth: a row named ustc-wmw owns the key "wmw",
+        // whoever wrote it. Deriving the id from the credential ref turned USTC_API_KEY into
+        // "api_key" and produced a second provider row for the same key.
+        if (ref === '' || ref === 'USTC_POOL_LB_EDGE_TOKEN') continue
+        const bare = providerId.startsWith('ustc-') ? providerId.slice(5) : ''
+        if (bare === '' || bare === 'lb') continue
+        candidates.set(bare, { ref, label: definition && typeof definition.displayName === 'string' ? definition.displayName : bare })
       }
     }
     const adopted = []
-    for (const ref of candidates) {
-      if (seen.has(ref)) continue
+    for (const [bare, entry] of candidates) {
+      if (seen.has(entry.ref)) continue
       let resolved = null
       if (store && typeof store.resolve === 'function') {
-        try { resolved = await store.resolve(ref) } catch { resolved = null }
+        try { resolved = await store.resolve(entry.ref) } catch { resolved = null }
       }
       if (!resolved || typeof resolved.value !== 'string' || resolved.value === '') continue
-      const label = ref.replace(/^USTC_/, '').replace(/_API_KEY$/, '').toLowerCase() || ref
-      const id = idForLabel(label)
+      const id = idForLabel(bare)
       if (id === '') continue
-      adopted.push({ id, label, credential: ref })
+      adopted.push({ id, label: normalizeLabel(entry.label || bare), credential: entry.ref })
     }
     if (adopted.length > 0) {
       const persisted = await persistKeys(ctx, (keys) => keys.concat(adopted))
