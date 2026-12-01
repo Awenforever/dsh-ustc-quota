@@ -101,7 +101,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '1.3.45';
+const PLUGIN_VERSION = '1.3.46';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -134,48 +134,40 @@ export function apply(ctx, config) {
     readKeys: ownKeys,
     onChange: () => {},
   })
-  // The host waterfall runs before every model call and carries the session id, so this is
-  // where a conversation is pointed at its key. Doing it here means even the FIRST message of
-  // a brand-new conversation is already served by the chosen key, which a client-side picker
-  // could only do one turn late.
-  ctx.on('llm/stream', async (options, next) => {
+  // New conversations inherit the agent default model, so that default is the only lever
+  // the pool has over a conversation's FIRST call. Keep it on the least loaded key.
+  let lastRotation = null
+  const rotateDefault = async () => {
     try {
-      if (options && typeof options.provider === 'string' && options.provider.startsWith('ustc-')) {
-        const snapshot = await reader.snapshot(false, 'zh')
-        const pick = pickPoolKey(snapshot && snapshot.keys, options.sessionId)
-        const from = options.provider
-        // The host hands the waterfall a frozen options object, so the call is redirected by
-        // passing a patched copy down the chain, never by mutating the original.
-        const provider = pick === null ? from : pick.provider
-        poolLastCall = {
-          from,
-          provider,
-          model: options.model,
-          reason: pick === null ? 'no-key' : pick.reason,
-          sessionId: typeof options.sessionId === 'string' ? options.sessionId : null,
-          at: Date.now(),
-        }
-        if (provider !== from) return next(Object.assign({}, options, { provider }))
-      }
-    } catch (error) {
-      poolLastCall = { error: String(error && (error.message || error)).slice(0, 120), at: Date.now() }
-    }
-    return next()
-  })
-  ctx.effect(() => ctx.webServer.register({
-    kind: 'exact',
-    path: POOL_CALL_PATH,
-    handler: (request, response) => {
-      const body = JSON.stringify({ ok: true, last: poolLastCall, sticky: poolSticky.size, rows: poolRowResults })
-      response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-      response.end(body)
-    },
-  }), 'dsh-ustc-quota: pool last call')
+      const snapshot = await reader.snapshot(false, 'zh')
+      const pick = pickPoolKey(snapshot && snapshot.keys, null)
+      if (pick === null) return
+      const editor = ctx.get('configEditor')
+      if (!editor || typeof editor.configuration !== 'function' || typeof editor.edit !== 'function') return
+      const rows = editor.configuration()
+      const target = (Array.isArray(rows) ? rows : []).find((row) => row && row.entry && row.entry.options
+        && row.entry.options.name === '@deepseek-ai/dsh-agent-default-model')
+      const entry = target && target.entry ? target.entry : null
+      if (entry === null) return
+      const composed = entry.options && entry.options.config && Object.keys(entry.options.config).length > 0
+        ? entry.options.config
+        : (target.override || {})
+      const changed = composed.provider !== pick.provider
+      lastRotation = { pick: pick.provider, defaultProvider: composed.provider, reason: pick.reason, changed, at: Date.now() }
+      if (!changed) return
+      await editor.edit(entry, (current) => Object.assign({}, current, { provider: pick.provider }))
+    } catch { /* rotation must never break the host */ }
+  }
+  ctx.effect(() => {
+    void rotateDefault()
+    const timer = setInterval(() => { void rotateDefault() }, 5 * 60 * 1000)
+    return () => clearInterval(timer)
+  }, 'dsh-ustc-quota: default model rotation')
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: POOL_ROWS_PATH,
     handler: (request, response) => {
-      const body = JSON.stringify({ ok: true, rows: poolRowResults, configured: ownKeys().length })
+      const body = JSON.stringify({ ok: true, rows: poolRowResults, configured: ownKeys().length, rotation: lastRotation })
       response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
       response.end(body)
     },
