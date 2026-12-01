@@ -101,7 +101,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '1.3.44';
+const PLUGIN_VERSION = '1.3.45';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -144,17 +144,22 @@ export function apply(ctx, config) {
         const snapshot = await reader.snapshot(false, 'zh')
         const pick = pickPoolKey(snapshot && snapshot.keys, options.sessionId)
         const from = options.provider
-        if (pick !== null && pick.provider !== from) options.provider = pick.provider
+        // The host hands the waterfall a frozen options object, so the call is redirected by
+        // passing a patched copy down the chain, never by mutating the original.
+        const provider = pick === null ? from : pick.provider
         poolLastCall = {
           from,
-          provider: options.provider,
+          provider,
           model: options.model,
           reason: pick === null ? 'no-key' : pick.reason,
           sessionId: typeof options.sessionId === 'string' ? options.sessionId : null,
           at: Date.now(),
         }
+        if (provider !== from) return next(Object.assign({}, options, { provider }))
       }
-    } catch { /* selection must never break a model call */ }
+    } catch (error) {
+      poolLastCall = { error: String(error && (error.message || error)).slice(0, 120), at: Date.now() }
+    }
     return next()
   })
   ctx.effect(() => ctx.webServer.register({
