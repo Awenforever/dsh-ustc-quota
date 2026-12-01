@@ -2,13 +2,28 @@
 
 [GitHub](https://github.com/Awenforever/dsh-ustc-quota) · MIT
 
-在 **DeepSeek Harness（DSH）** 和 **中国科大「词元工坊」TokenWorks** 的左侧栏里，显示 USTC 模型额度的 **3h / 12h / 24h** 进度、已用额度、上限、百分比和重置时间。
+在 **DeepSeek Harness（DSH）** 和 **中国科大「词元工坊」TokenWorks** 的左侧栏里，显示 USTC 模型额度的 **3h / 12h / 24h** 进度、已用额度、上限、百分比和重置时间；从 **2.0.0** 起，它同时是 USTC 多账号的**号池**：
 
-卡片位于会话列表与账户/设置行之间；侧边栏收起时自动隐藏。
+- 每把 Key 是一个**原生 provider 行**（`ustc-<id>`），流量照常走 DSH 自己的模型调用，**没有代理、没有转发、没有请求重编码**。
+- 新会话自动落到当前**最闲的 Key**（默认模型轮转），已有会话在当前 Key 接近撞墙（≥90%）时自动迁移到下一把。
+- 卡片里当前会话用的那把 Key 带 `*`，与模型选择器里选中的 provider 一致。
+- 2.0.0 之前由独立的 `dsh-ustc-provider-manager` 插件承担号池；该插件已归档，功能并入本插件。
 
-- DSH：按 `baseURL` 自动发现所有指向 USTC 网关的 `@deepseek-ai/dsh-llm-pi-ai` provider（provider id/显示名随便取，不需要以 `ustc-` 开头；`/v1` 会自动归一到站点根），每把 key 一行。
-- TokenWorks：直接使用词元工坊内置的 `tokenworksUsage` Host 服务，不读取 Key，不额外请求学校网关；未登录时提示先登录。
-- 只读展示：不拦截模型请求、不换 Key、不改 provider。
+## 号池怎么工作
+
+1. **Key 列表**保存在 `~/.dsh/dsh-ustc-quota.keys.json`（插件自有，重启不丢）；每把 Key 在 `llm-pi-ai` 里对应一行 `ustc-<id>`，带完整模型表（含 `deepseek-flash`）。
+2. **选 key**：按快照里的三窗口用量算“最闲的一把”，跳过打不通/被墙的 Key；没有任何可用 Key 时不抢占。
+3. **生效**：新会话继承 `agent-default-model`，插件把默认 provider 轮转到最闲的 Key；已有会话通过宿主 `selectModel` 切换（客户端探针每 60 秒检查一次，超过 90% 才动）。
+4. **粘性**：同一会话尽量留在同一把 Key（缓存友好），只有接近撞墙或该 Key 不可用时才迁移。
+
+## 支持的 Key 管理
+
+- `GET  /plugins/dsh-ustc-quota/keys`：当前 Key 列表
+- `POST /plugins/dsh-ustc-quota/key`：新增（`{"label":"wmw","secret":"sk-..."}`）
+- `POST /plugins/dsh-ustc-quota/key/import`：从现有 `ustc-*` provider 行导入
+- `POST /plugins/dsh-ustc-quota/key/delete`：删除（`{"id":"wmw"}`）
+- `GET  /plugins/dsh-ustc-quota/pool/sessions` / `POST /pool/migrate`：查看/迁移仍在旧 provider 上的会话
+- `GET  /plugins/dsh-ustc-quota/pool/probe`：无界面验收（建一个临时会话跑一轮真实消息）
 
 ## 支持的环境
 

@@ -111,7 +111,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '1.3.50';
+const PLUGIN_VERSION = '2.0.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -136,6 +136,21 @@ export function apply(ctx, config) {
   // Every configured key gets its native provider row, so the host lists it like any other
   // provider and a conversation can simply select it.
   const poolRowResults = []
+  // Observation only: the waterfall hands us the frozen options and the next() chain, so we
+  // record and pass through. Rewriting here is impossible (the host's fallback keeps the
+  // original options), which is why selection happens through selectModel instead.
+  let lastCall = null
+  ctx.on('llm/stream', (options, next) => {
+    try {
+      lastCall = {
+        provider: options && typeof options.provider === 'string' ? options.provider : null,
+        model: options && typeof options.model === 'string' ? options.model : null,
+        sessionId: options && typeof options.sessionId === 'string' ? options.sessionId : null,
+        at: Date.now(),
+      }
+    } catch { /* never break a call */ }
+    return next()
+  })
   ctx.effect(() => {
     for (const key of keysFromConfig({ keys: ownKeys() })) {
       void syncKeyRow(ctx, { id: key.id, label: key.label, ref: key.credential }).then((result) => {
@@ -192,6 +207,162 @@ export function apply(ctx, config) {
       response.end(body)
     },
   }), 'dsh-ustc-quota: pool rows')
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: '/plugins/dsh-ustc-quota/pool/last',
+    handler: (request, response) => {
+      const body = JSON.stringify({ ok: true, last: lastCall })
+      response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+      response.end(body)
+    },
+  }), 'dsh-ustc-quota: pool last call')
+  // Migrate conversations that still point at the retired edge provider onto a real key.
+  // This must run BEFORE that provider row is withdrawn, otherwise their next turn has no
+  // adapter and fails outright.
+  const agentSelection = (sessionId) => {
+    try {
+      const agents = ctx.get('agents')
+      const agent = agents && typeof agents.get === 'function' ? agents.get(sessionId) : null
+      const model = agent && agent.model ? agent.model : null
+      if (!model || typeof model.current !== 'function') return null
+      const current = model.current()
+      if (current === null || typeof current !== 'object' || typeof current.provider !== 'string') return null
+      return {
+        provider: current.provider,
+        model: typeof current.model === 'string' ? current.model : null,
+        reasoningEffort: typeof current.reasoningEffort === 'string' ? current.reasoningEffort : null,
+      }
+    } catch { return null }
+  }
+  const readSelection = (projections) => {
+    if (projections === null || typeof projections !== 'object') return null
+    // summaryFor returns { kind, asOfSeq, values } and the projection values live inside it.
+    const bag = projections.values && typeof projections.values === 'object' ? projections.values : projections
+    const raw = bag.modelSelection !== undefined ? bag.modelSelection : bag['modelSelection']
+    if (raw === null || raw === undefined) return null
+    const source = raw && typeof raw === 'object' && raw.value !== undefined && raw.ok !== undefined ? raw.value : raw
+    // The projection's wire view is { lastUsed, next }; the internal fold is { lastUsed, pending }.
+    const chosen = source && typeof source === 'object'
+      ? (source.next ?? source.pending ?? source.lastUsed ?? source)
+      : source
+    if (chosen === null || typeof chosen !== 'object' || typeof chosen.provider !== 'string') return null
+    return { provider: chosen.provider, model: typeof chosen.model === 'string' ? chosen.model : null, reasoningEffort: typeof chosen.reasoningEffort === 'string' ? chosen.reasoningEffort : null }
+  }
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: '/plugins/dsh-ustc-quota/pool/sessions',
+    handler: (request, response) => {
+      void (async () => {
+        const controller = ctx.get('sessionController')
+        if (!controller || typeof controller.list !== 'function') {
+          response.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+          response.end(JSON.stringify({ ok: false, reason: 'no-session-controller' }))
+          return
+        }
+        const listed = await controller.list(undefined)
+        const envelope = listed && typeof listed === 'object' && (listed.ok !== undefined || listed.value !== undefined)
+          ? (listed.ok === false ? null : listed.value)
+          : listed
+        const items = envelope && Array.isArray(envelope.sessions) ? envelope.sessions
+          : envelope && Array.isArray(envelope.items) ? envelope.items
+            : Array.isArray(envelope) ? envelope : []
+        const body = JSON.stringify({
+          ok: true,
+          rawKeys: listed && typeof listed === 'object' ? Object.keys(listed).slice(0, 12) : typeof listed,
+          count: items.length,
+          sessions: items.slice(0, 50).map((item) => {
+            const proj = item && item.projections
+            return {
+              id: item && item.sessionId ? item.sessionId : null,
+              blank: item && item.blank === true,
+              selection: agentSelection(item && item.sessionId ? item.sessionId : null) || readSelection(proj),
+              projType: proj === null || proj === undefined ? String(proj) : (proj instanceof Map ? 'Map' : Object.prototype.toString.call(proj)),
+              projKeys: proj instanceof Map ? [...proj.keys()].slice(0, 8) : (proj && typeof proj === 'object' ? Object.keys(proj).slice(0, 8) : []),
+              projSample: (() => { try { return JSON.stringify(proj instanceof Map ? [...proj.values()] : proj).slice(0, 240) } catch { return 'unserializable' } })(),
+            }
+          }),
+        })
+        response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+        response.end(body)
+      })()
+    },
+  }), 'dsh-ustc-quota: pool sessions')
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: '/plugins/dsh-ustc-quota/pool/migrate',
+    handler: (request, response) => {
+      void (async () => {
+        const controller = ctx.get('sessionController')
+        const migrated = []
+        const failed = []
+        try {
+          if (!controller || typeof controller.list !== 'function' || typeof controller.selectModel !== 'function') {
+            throw new Error('no-session-controller')
+          }
+          const snapshot = await reader.snapshot(false, 'zh')
+          const pick = pickPoolKey(snapshot && snapshot.keys, null)
+          if (pick === null) throw new Error('no-usable-key')
+          const listed = await controller.list(undefined)
+          const items = (listed && Array.isArray(listed.sessions) ? listed.sessions : Array.isArray(listed) ? listed : [])
+          for (const item of items) {
+            const selection = agentSelection(item && item.sessionId ? item.sessionId : null) || readSelection(item && item.projections)
+            if (selection === null || selection.provider !== 'ustc-lb') continue
+            const sessionId = item && item.sessionId ? item.sessionId : null
+            if (sessionId === null) continue
+            try {
+              await controller.selectModel({
+                sessionId,
+                provider: pick.provider,
+                model: selection.model || 'deepseek-flash',
+                ...(selection.reasoningEffort === null ? {} : { reasoningEffort: selection.reasoningEffort }),
+              })
+              migrated.push({ sessionId, provider: pick.provider })
+            } catch (error) {
+              failed.push({ sessionId, reason: String(error && (error.message || error)).slice(0, 120) })
+            }
+          }
+        } catch (error) {
+          failed.push({ reason: String(error && (error.message || error)).slice(0, 160) })
+        }
+        const body = JSON.stringify({ ok: failed.length === 0, migrated, failed })
+        response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+        response.end(body)
+      })()
+    },
+  }), 'dsh-ustc-quota: pool migrate')
+  // Headless end-to-end probe: create a throwaway conversation and run one real turn, so the
+  // pool can be verified without driving the UI.
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: '/plugins/dsh-ustc-quota/pool/probe',
+    handler: (request, response) => {
+      void (async () => {
+        const result = { ok: false }
+        try {
+          const controller = ctx.get('sessionController')
+          if (!controller || typeof controller.create !== 'function' || typeof controller.prompt !== 'function') {
+            throw new Error('no-session-controller')
+          }
+          const created = await controller.create({ cwd: 'D:\\valentines\\workspace' })
+          const sessionId = created && created.sessionId ? created.sessionId : null
+          if (sessionId === null) throw new Error('create-returned-no-session')
+          result.sessionId = sessionId
+          const accepted = await controller.prompt({
+            requestId: 'lb-probe-' + Date.now(),
+            sessionId,
+            mode: 'queue',
+            content: [{ type: 'text', text: '自动验收：请只回复 OK' }],
+          }, new AbortController().signal)
+          result.accepted = accepted !== null && accepted !== undefined
+          result.ok = true
+        } catch (error) {
+          result.reason = String(error && (error.message || error)).slice(0, 160)
+        }
+        response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+        response.end(JSON.stringify(result))
+      })()
+    },
+  }), 'dsh-ustc-quota: pool probe')
   // One-shot clean-up of rows the pool no longer owns (renamed keys, the retired edge pool).
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
@@ -231,6 +402,26 @@ export function apply(ctx, config) {
       })()
     },
   }), 'dsh-ustc-quota: pool rotate')
+  // Compatibility bridge: conversations created while the retired edge pool was the default
+  // still select "ustc-lb". Until they are migrated, that id must resolve to a working row,
+  // otherwise their next turn dies with a missing adapter.
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: '/plugins/dsh-ustc-quota/pool/compat',
+    handler: (request, response) => {
+      void (async () => {
+        const keys = keysFromConfig({ keys: ownKeys() })
+        const key = keys[0]
+        let result = { ok: false, reason: 'no-key' }
+        if (key !== undefined) {
+          result = await syncKeyRow(ctx, { id: key.id, label: key.label, ref: key.credential, rowId: 'ustc-lb' })
+        }
+        const body = JSON.stringify({ ok: true, row: result })
+        response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+        response.end(body)
+      })()
+    },
+  }), 'dsh-ustc-quota: legacy row bridge')
   const updateTokens = new Map();
 
   ctx.effect(() => ctx.webServer.register({
@@ -299,45 +490,14 @@ function isLocalPeer(address) {
 }
 
 function createPoolKeySource(ctx, readOwnKeys) {
-  const resolveOrigins = () => {
-    const web = ctx.get('webServer')
-    const port = web && (web.port ?? web.listenPort ?? web.server?.address?.()?.port)
-    if (!Number.isFinite(port)) return []
-    // DSH listens on ONE address. With a LAN/tailnet bind, 127.0.0.1 is refused outright,
-    // so the bind origin must be a candidate too — the pool accepts a local peer.
-    const protocol = typeof web.protocol === 'string' ? web.protocol.replace(/:$/, '') : 'http'
-    const list = [protocol + '://127.0.0.1:' + port, protocol + '://[::1]:' + port]
-    if (typeof web.getOrigin === 'function') {
-      try {
-        const value = web.getOrigin()
-        if (typeof value === 'string' && value !== '') list.push(value.replace(/\/$/, ''))
-      } catch { /* ignore */ }
-    }
-    return list
-  }
+  // The pool owns its key list; there is no second plugin to ask any more.
   return async function poolKeys() {
-    // The plugin owns its key list now; the provider-manager is only a migration fallback
-    // until the old plugin is removed from the host.
     try {
       const own = typeof readOwnKeys === 'function' ? readOwnKeys() : []
-      if (Array.isArray(own) && own.length > 0) return own
-    } catch { /* fall through to the legacy source */ }
-    for (const base of resolveOrigins()) {
-      const controller = new AbortController()
-      const timer = setTimeout(() => controller.abort(), 4_000)
-      try {
-        const response = await fetch(base + '/plugins/dsh-ustc-provider-manager/keys', {
-          headers: { accept: 'application/json' },
-          signal: controller.signal,
-        })
-        if (!response.ok) continue
-        const body = await response.json()
-        if (body && Array.isArray(body.keys)) return body.keys
-      } catch { /* try the next origin */ } finally {
-        clearTimeout(timer)
-      }
+      return Array.isArray(own) ? own : []
+    } catch {
+      return []
     }
-    return []
   }
 }
 
