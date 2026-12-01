@@ -91,7 +91,7 @@ export function desiredProviderRow(existing, action) {
     return { remove: false, skip: 'provider-route-owned-by-user', row: null }
   }
   const base = existing && typeof existing === 'object' ? existing : {}
-  const EFFORTS = { low: 'low', medium: 'medium', high: 'high' }
+  const EFFORTS = { off: 'none', low: 'low', high: 'high', max: 'max' }
   // Existing rows are kept, but the pool's own catalogue is merged in: a row written by an
   // older pool version advertises model ids the current default may no longer resolve, and a
   // provider that cannot resolve the conversation's model fails the call outright.

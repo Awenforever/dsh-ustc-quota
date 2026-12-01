@@ -33,6 +33,16 @@ export function stripManifest(text) {
     profile.dependencies = next
     changed = true
   }
+  // Real profiles declare the plugin in the top-level dependency map, not inside the profile
+  // block; leaving it there lets a later install pull the retired package back.
+  for (const field of ['dependencies', 'devDependencies', 'optionalDependencies']) {
+    const map = parsed[field]
+    if (!map || typeof map !== 'object' || map[MANAGER_PACKAGE] === undefined) continue
+    const next = Object.assign({}, map)
+    delete next[MANAGER_PACKAGE]
+    parsed[field] = next
+    changed = true
+  }
   return changed ? JSON.stringify(parsed, null, 2) + '\n' : null
 }
 

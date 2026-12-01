@@ -33,10 +33,61 @@ const POOL_ROWS_PATH = '/plugins/dsh-ustc-quota/pool/rows'
 const poolSticky = new Map()
 let poolLastCall = null
 
+/**
+ * Decide whether the step about to run should switch keys.
+ *
+ * Returns the selection to apply, or null when the agent must stay where it is. Only pool
+ * providers are managed: a conversation the user pointed at a non-pool provider is left alone.
+ */
+export function nextSelectionFor(current, keys, sessionId, options = {}) {
+  if (current === null || typeof current !== 'object') return null
+  const allowed = options.allowed === undefined ? null : options.allowed
+  const delegated = options.delegated === true
+  const owned = typeof current.provider === 'string'
+    && current.provider.startsWith('ustc-')
+    && current.provider !== PROVIDER
+    && (allowed === null || allowed === undefined || allowed.has(current.provider))
+  if (!owned) return null
+  const pick = pickPoolKey(keys, sessionId, allowed)
+  if (pick === null) return null
+  // A conversation the user pointed at a healthy key stays there; only a delegated child is
+  // allocated immediately, and any agent moves once its key reaches the wall.
+  const worst = (Array.isArray(keys) ? keys : [])
+    .filter((entry) => entry && entry.provider === current.provider)
+    .map((entry) => Math.max(0, ...(Array.isArray(entry.windows) ? entry.windows : []).map((window) => (window && typeof window.ratio === 'number' ? window.ratio : 0)), 0))
+    .reduce((a, b) => Math.max(a, b), 0)
+  if (!delegated && worst < WALL_RATIO) {
+    // Respect the key this conversation is already on: a manual choice must survive, and a
+    // healthy key must not be abandoned just because another one is quieter.
+    if (typeof sessionId === 'string') poolSticky.set(sessionId, current.provider)
+    return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'sticky' }
+  }
+  if (pick.provider === current.provider) return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: pick.reason }
+  return {
+    provider: pick.provider,
+    model: current.model,
+    ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }),
+    changed: true,
+    reason: pick.reason,
+  }
+}
+
+/** The retired edge-pool provider id: never a per-key row, never chosen again. */
+const PROVIDER = 'ustc-lb'
+
+/** Load ratio above which a key must hand the conversation to another one. */
+export const WALL_RATIO = 0.9
+
 /** Pick the key for one model call: sticky first, then the least-loaded healthy one. */
-export function pickPoolKey(keys, sessionId) {
+export function pickPoolKey(keys, sessionId, allowed = null) {
+  // Only providers the pool owns take part: a user-declared ustc-<name> row is theirs, and
+  // the retired 'ustc-lb' must never be chosen again.
+  const owned = (provider) => typeof provider === 'string'
+    && provider.startsWith('ustc-')
+    && provider !== PROVIDER
+    && (allowed === null || allowed === undefined || allowed.has(provider))
   const all = (Array.isArray(keys) ? keys : []).filter((entry) =>
-    entry && typeof entry.provider === 'string' && entry.provider.startsWith('ustc-') && entry.blocked !== true)
+    entry && owned(entry.provider) && entry.blocked !== true && entry.ok !== false)
   if (all.length === 0) return null
   // A key with no quota data is not "empty": treating an unmeasured key as 0% load moves
   // traffic onto a key nobody has verified. Measured keys win; unmeasured ones are the
@@ -56,7 +107,7 @@ export function pickPoolKey(keys, sessionId) {
     // Keep the conversation on its key until the wall is near: cache affinity matters more
     // than spreading perfectly.
     const heldWorst = held === undefined ? null : worstOf(held)
-    if (held && heldWorst !== null && heldWorst < 0.9) return { provider: held.provider, reason: 'sticky' }
+    if (held && heldWorst !== null && heldWorst < WALL_RATIO) return { provider: held.provider, reason: 'sticky' }
   }
   let best = entries[0]
   for (const entry of entries) {
@@ -112,7 +163,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '2.0.1';
+const PLUGIN_VERSION = '2.0.3';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -126,6 +177,7 @@ export const inject = ['webServer'];
 
 export function apply(ctx, config) {
   const settings = normalizeConfig(config);
+  const poolProviders = () => new Set(keysFromConfig({ keys: ownKeys() }).map((key) => 'ustc-' + key.id))
   const ownKeys = () => {
     const stored = readStoredKeys()
     if (Array.isArray(stored) && stored.length > 0) return stored
@@ -137,6 +189,20 @@ export function apply(ctx, config) {
   // Every configured key gets its native provider row, so the host lists it like any other
   // provider and a conversation can simply select it.
   const poolRowResults = []
+  let poolSnapshot = null
+  const guarded = (handler, methods) => (request, response) => {
+    const reason = guardRequest(request)
+    if (reason !== null) { rejectGuard(response, reason); return }
+    const method = typeof request.method === 'string' ? request.method.toUpperCase() : 'GET'
+    if (!methods.includes(method)) {
+      response.writeHead(405, { 'content-type': 'application/json; charset=utf-8', allow: methods.join(', ') })
+      response.end(JSON.stringify({ ok: false, reason: 'method-not-allowed' }))
+      return
+    }
+    return handler(request, response)
+  }
+
+  let lastPoolMove = null
   // Observation only: the waterfall hands us the frozen options and the next() chain, so we
   // record and pass through. Rewriting here is impossible (the host's fallback keeps the
   // original options), which is why selection happens through selectModel instead.
@@ -164,6 +230,42 @@ export function apply(ctx, config) {
     readKeys: ownKeys,
     onChange: () => {},
   })
+  // Every agent — top-level or delegated child — gets its key here.
+  //
+  // A subagent inherits the parent's provider at creation (dsh-subagent
+  // parentAgentOptionsForDelegation) and the controller's selectModel refuses child sessions
+  // with a subagent-ownership error, but the agent's own model cursor is writable: appending
+  // a model/selection event is exactly what the model picker does. Doing it in pre-step means
+  // the very step about to run already uses the chosen key.
+  ctx.on('agent/pre-step', ({ agent, step }, next) => {
+    try {
+      const current = agent && agent.model && typeof agent.model.current === 'function' ? agent.model.current() : null
+      const sessionId = agent && agent.session && typeof agent.session.id === 'string' ? agent.session.id : null
+      const allowed = poolProviders()
+      const depth = agent && agent.options && Number.isFinite(agent.options.subagentDepth) ? agent.options.subagentDepth : 0
+      const decision = nextSelectionFor(current, poolSnapshot === null ? [] : poolSnapshot.keys, sessionId, { allowed, delegated: depth > 0 })
+      if (decision !== null) {
+        if (decision.changed) {
+          agent.model.select({
+            provider: decision.provider,
+            model: decision.model,
+            ...(decision.reasoningEffort === undefined ? {} : { reasoningEffort: decision.reasoningEffort }),
+          })
+        }
+        lastPoolMove = { sessionId, from: current.provider, to: decision.provider, reason: decision.reason, changed: decision.changed, step, at: Date.now() }
+      }
+    } catch { /* never break a step */ }
+    return next()
+  })
+  // Keep a fresh snapshot for the pre-step hook without awaiting inside it.
+  ctx.effect(() => {
+    const refresh = () => {
+      void reader.snapshot(false, 'zh').then((snap) => { poolSnapshot = snap && Array.isArray(snap.keys) ? snap : null }).catch(() => {})
+    }
+    refresh()
+    const timer = setInterval(refresh, 60_000)
+    return () => clearInterval(timer)
+  }, 'dsh-ustc-quota: pool snapshot cache')
   // New conversations inherit the agent default model, so that default is the only lever
   // the pool has over a conversation's FIRST call. Keep it on the least loaded key.
   let lastRotation = null
@@ -202,20 +304,20 @@ export function apply(ctx, config) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: POOL_ROWS_PATH,
-    handler: (request, response) => {
+    handler: guarded((request, response) => {
       const body = JSON.stringify({ ok: true, rows: poolRowResults, configured: ownKeys().length, rotation: lastRotation })
       response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
       response.end(body)
-    },
+    }, ['GET']),
   }), 'dsh-ustc-quota: pool rows')
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/plugins/dsh-ustc-quota/pool/last',
-    handler: (request, response) => {
-      const body = JSON.stringify({ ok: true, last: lastCall })
+    handler: guarded((request, response) => {
+      const body = JSON.stringify({ ok: true, last: lastCall, move: lastPoolMove })
       response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
       response.end(body)
-    },
+    }, ['GET']),
   }), 'dsh-ustc-quota: pool last call')
   // Migrate conversations that still point at the retired edge provider onto a real key.
   // This must run BEFORE that provider row is withdrawn, otherwise their next turn has no
@@ -252,7 +354,7 @@ export function apply(ctx, config) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/plugins/dsh-ustc-quota/pool/sessions',
-    handler: (request, response) => {
+    handler: guarded((request, response) => {
       void (async () => {
         const controller = ctx.get('sessionController')
         if (!controller || typeof controller.list !== 'function') {
@@ -286,12 +388,12 @@ export function apply(ctx, config) {
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         response.end(body)
       })()
-    },
+    }, ['GET']),
   }), 'dsh-ustc-quota: pool sessions')
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/plugins/dsh-ustc-quota/pool/migrate',
-    handler: (request, response) => {
+    handler: guarded((request, response) => {
       void (async () => {
         const controller = ctx.get('sessionController')
         const migrated = []
@@ -334,14 +436,14 @@ export function apply(ctx, config) {
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         response.end(body)
       })()
-    },
+    }, ['POST']),
   }), 'dsh-ustc-quota: pool migrate')
   // Headless end-to-end probe: create a throwaway conversation and run one real turn, so the
   // pool can be verified without driving the UI.
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/plugins/dsh-ustc-quota/pool/probe',
-    handler: (request, response) => {
+    handler: guarded((request, response) => {
       void (async () => {
         const result = { ok: false }
         try {
@@ -349,7 +451,7 @@ export function apply(ctx, config) {
           if (!controller || typeof controller.create !== 'function' || typeof controller.prompt !== 'function') {
             throw new Error('no-session-controller')
           }
-          const created = await controller.create({ cwd: 'D:\\valentines\\workspace' })
+          const created = await controller.create({})
           const sessionId = created && created.sessionId ? created.sessionId : null
           if (sessionId === null) throw new Error('create-returned-no-session')
           result.sessionId = sessionId
@@ -367,27 +469,27 @@ export function apply(ctx, config) {
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         response.end(JSON.stringify(result))
       })()
-    },
+    }, ['POST']),
   }), 'dsh-ustc-quota: pool probe')
   // Final retirement of the standalone pool plugin. Sessions must be migrated first; this
   // only strips the references and parks the old package under backups/.
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/plugins/dsh-ustc-quota/pool/retire-legacy',
-    handler: (request, response) => {
+    handler: guarded((request, response) => {
       void (async () => {
         const profile = findProfile()
         const result = profile === null ? { profile: null, reason: 'profile-not-found' } : retireManager(profile)
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         response.end(JSON.stringify({ ok: profile !== null, ...result }))
       })()
-    },
+    }, ['POST']),
   }), 'dsh-ustc-quota: retire legacy pool')
   // One-shot clean-up of rows the pool no longer owns (renamed keys, the retired edge pool).
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/plugins/dsh-ustc-quota/pool/cleanup',
-    handler: (request, response) => {
+    handler: guarded((request, response) => {
       void (async () => {
         const keep = new Set(ownKeys().map((key) => 'ustc-' + String(key.id)))
         const editor = ctx.get('configEditor')
@@ -408,19 +510,19 @@ export function apply(ctx, config) {
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         response.end(body)
       })()
-    },
+    }, ['POST']),
   }), 'dsh-ustc-quota: pool cleanup')
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/plugins/dsh-ustc-quota/pool/rotate',
-    handler: (request, response) => {
+    handler: guarded((request, response) => {
       void (async () => {
         await rotateDefault()
         const body = JSON.stringify({ ok: true, rotation: lastRotation })
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         response.end(body)
       })()
-    },
+    }, ['POST']),
   }), 'dsh-ustc-quota: pool rotate')
   // Compatibility bridge: conversations created while the retired edge pool was the default
   // still select "ustc-lb". Until they are migrated, that id must resolve to a working row,
@@ -428,7 +530,7 @@ export function apply(ctx, config) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/plugins/dsh-ustc-quota/pool/compat',
-    handler: (request, response) => {
+    handler: guarded((request, response) => {
       void (async () => {
         const keys = keysFromConfig({ keys: ownKeys() })
         const key = keys[0]
@@ -440,7 +542,7 @@ export function apply(ctx, config) {
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         response.end(body)
       })()
-    },
+    }, ['POST']),
   }), 'dsh-ustc-quota: legacy row bridge')
   const updateTokens = new Map();
 
