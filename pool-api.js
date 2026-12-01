@@ -1,0 +1,183 @@
+// Key management for the USTC pool, served by dsh-ustc-quota itself.
+//
+// The pool is no longer a proxy: a key is "using it" means the conversation selected the
+// native provider row this module writes. These routes only maintain that list.
+
+import {
+  PI_AI_PLUGIN,
+  RESERVED_KEY_IDS,
+  keysFromConfig,
+  normalizeLabel,
+  refFor,
+  syncKeyRow,
+} from './pool-config.js'
+
+const MAX_BODY = 64 * 1024
+
+function readBody(request) {
+  return new Promise((resolve) => {
+    const chunks = []
+    let bytes = 0
+    let done = false
+    const finish = (value) => { if (!done) { done = true; resolve(value) } }
+    const timer = setTimeout(() => finish(null), 5000)
+    request.on('data', (chunk) => {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8')
+      bytes += buffer.length
+      if (bytes > MAX_BODY) { finish(null); return }
+      chunks.push(buffer)
+    })
+    request.on('end', () => {
+      clearTimeout(timer)
+      try { finish(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')) } catch { finish(null) }
+    })
+    request.on('error', () => { clearTimeout(timer); finish(null) })
+  })
+}
+
+function json(response, body, status = 200) {
+  response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+  response.end(JSON.stringify(body))
+}
+
+/** Rename a human label into the id the provider row and the credential ref share. */
+export function idForLabel(label) {
+  const normalized = normalizeLabel(label)
+  if (normalized === '') return ''
+  let id = normalized.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '')
+  if (id === '') id = refFor(normalized).toLowerCase().replace(/^ustc_pool_|_api_key$/g, '').replace(/_/g, '-').slice(0, 40)
+  return RESERVED_KEY_IDS.has(id) ? '' : id
+}
+
+/** Write the configured key list inside the plugin's own config row. */
+export async function persistKeys(ctx, mutate) {
+  const entry = ctx.fiber && ctx.fiber.entry
+  const editor = ctx.get('configEditor')
+  if (entry === undefined || entry === null || editor === undefined || typeof editor.edit !== 'function') {
+    return { ok: false, reason: 'no-config-editor' }
+  }
+  let saved = null
+  try {
+    await editor.edit(entry, (current) => {
+      const base = Array.isArray(current.keys) ? current.keys : []
+      const next = mutate(base.map((key) => Object.assign({}, key)))
+      if (!Array.isArray(next)) throw new Error('mutation did not return a key list')
+      saved = next
+      return Object.assign({}, current, { keys: next })
+    })
+  } catch (error) {
+    return { ok: false, reason: String(error && error.message || error).slice(0, 160) }
+  }
+  return { ok: true, keys: saved }
+}
+
+export function registerPoolApi(ctx, options) {
+  const base = options && typeof options.routeBase === 'string' ? options.routeBase : '/plugins/dsh-ustc-quota'
+  const readKeys = options && typeof options.readKeys === 'function' ? options.readKeys : () => []
+  const changed = options && typeof options.onChange === 'function' ? options.onChange : () => {}
+
+  const list = async () => keysFromConfig({ keys: readKeys() })
+
+  const saveKey = async (request, response) => {
+    const body = await readBody(request)
+    if (body === null || typeof body !== 'object') { json(response, { ok: false, reason: 'invalid-body' }, 400); return }
+    const label = normalizeLabel(body.label ?? body.name ?? '')
+    const secret = typeof body.secret === 'string' ? body.secret.trim() : ''
+    if (label === '' || secret === '') { json(response, { ok: false, reason: 'label-and-secret-required' }, 400); return }
+    const id = idForLabel(label)
+    if (id === '') { json(response, { ok: false, reason: 'reserved-key-id' }, 400); return }
+    const ref = refFor(label)
+    const store = ctx.get('credentials')
+    if (!store || typeof store.set !== 'function') { json(response, { ok: false, reason: 'credentials-unavailable' }, 503); return }
+    try { await store.set(ref, secret) } catch { json(response, { ok: false, reason: 'credential-write-failed' }, 500); return }
+    const persisted = await persistKeys(ctx, (keys) => {
+      const rest = keys.filter((key) => String(key.id) !== id && String(key.credential) !== ref)
+      rest.push({ id, label, credential: ref })
+      return rest
+    })
+    if (persisted.ok !== true) { json(response, { ok: false, reason: persisted.reason }, 500); return }
+    const row = await syncKeyRow(ctx, { id, label, ref })
+    if (row.ok !== true) { json(response, { ok: false, reason: row.reason, key: { id, label, credential: ref } }, 500); return }
+    changed()
+    json(response, { ok: true, key: { id, label, credential: ref } })
+  }
+
+  const deleteKey = async (request, response) => {
+    const body = await readBody(request)
+    if (body === null || typeof body !== 'object') { json(response, { ok: false, reason: 'invalid-body' }, 400); return }
+    const id = typeof body.id === 'string' ? body.id : ''
+    if (id === '') { json(response, { ok: false, reason: 'id-required' }, 400); return }
+    const current = await list()
+    const target = current.find((key) => key.id === id)
+    if (target === undefined) { json(response, { ok: false, reason: 'unknown-key' }, 404); return }
+    const persisted = await persistKeys(ctx, (keys) => keys.filter((key) => String(key.id) !== id))
+    if (persisted.ok !== true) { json(response, { ok: false, reason: persisted.reason }, 500); return }
+    await syncKeyRow(ctx, { id, label: target.label, ref: target.credential, remove: true })
+    changed()
+    json(response, { ok: true, removed: id })
+  }
+
+  const importKeys = async (request, response) => {
+    const existing = await list()
+    const store = ctx.get('credentials')
+    const seen = new Set(existing.map((key) => key.credential))
+    const editor = ctx.get('configEditor')
+    let rows = []
+    try { rows = editor && typeof editor.configuration === 'function' ? editor.configuration() : [] } catch { rows = [] }
+    const candidates = new Set()
+    for (const row of Array.isArray(rows) ? rows : []) {
+      const name = row && row.entry && row.entry.options ? row.entry.options.name : null
+      if (name !== PI_AI_PLUGIN) continue
+      const providers = row.entry.options.config && row.entry.options.config.providers
+      if (!providers || typeof providers !== 'object') continue
+      for (const definition of Object.values(providers)) {
+        const ref = definition && typeof definition.apiKeyEnv === 'string' ? definition.apiKeyEnv.trim() : ''
+        if (ref !== '' && ref !== 'USTC_POOL_LB_EDGE_TOKEN') candidates.add(ref)
+      }
+    }
+    const adopted = []
+    for (const ref of candidates) {
+      if (seen.has(ref)) continue
+      let resolved = null
+      if (store && typeof store.resolve === 'function') {
+        try { resolved = await store.resolve(ref) } catch { resolved = null }
+      }
+      if (!resolved || typeof resolved.value !== 'string' || resolved.value === '') continue
+      const label = ref.replace(/^USTC_/, '').replace(/_API_KEY$/, '').toLowerCase() || ref
+      const id = idForLabel(label)
+      if (id === '') continue
+      adopted.push({ id, label, credential: ref })
+    }
+    if (adopted.length > 0) {
+      const persisted = await persistKeys(ctx, (keys) => keys.concat(adopted))
+      if (persisted.ok !== true) { json(response, { ok: false, reason: persisted.reason }, 500); return }
+      for (const key of adopted) await syncKeyRow(ctx, { id: key.id, label: key.label, ref: key.credential })
+      changed()
+    }
+    json(response, { ok: true, adopted: adopted.map((key) => key.id) })
+  }
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: base + '/keys',
+    handler: (request, response) => { void (async () => json(response, { ok: true, keys: await list() }))() },
+  }), 'dsh-ustc-quota: key list')
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: base + '/key',
+    handler: (request, response) => { void saveKey(request, response) },
+  }), 'dsh-ustc-quota: key save')
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: base + '/key/delete',
+    handler: (request, response) => { void deleteKey(request, response) },
+  }), 'dsh-ustc-quota: key delete')
+
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: base + '/key/import',
+    handler: (request, response) => { void importKeys(request, response) },
+  }), 'dsh-ustc-quota: key import')
+}

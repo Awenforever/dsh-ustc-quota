@@ -20,6 +20,8 @@ import {
   normalizeConfig,
 } from './quota.js';
 import { UpdateService } from './update.js';
+import { keysFromConfig, syncKeyRow } from './pool-config.js';
+import { registerPoolApi } from './pool-api.js';
 
 const ROUTE_PATH = '/plugins/dsh-ustc-quota/snapshot';
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
@@ -82,9 +84,22 @@ export const inject = ['webServer'];
 
 export function apply(ctx, config) {
   const settings = normalizeConfig(config);
-  const poolKeySource = createPoolKeySource(ctx);
+  const ownKeys = () => (config && Array.isArray(config.keys) ? config.keys : [])
+  const poolKeySource = createPoolKeySource(ctx, ownKeys);
   const reader = createReader(ctx, settings, poolKeySource);
   const updates = new UpdateService(ctx, { currentVersion: PLUGIN_VERSION });
+  // Every configured key gets its native provider row, so the host lists it like any other
+  // provider and a conversation can simply select it.
+  ctx.effect(() => {
+    for (const key of keysFromConfig({ keys: ownKeys() })) {
+      void syncKeyRow(ctx, { id: key.id, label: key.label, ref: key.credential })
+    }
+  }, 'dsh-ustc-quota: pool provider rows')
+  registerPoolApi(ctx, {
+    routeBase: '/plugins/dsh-ustc-quota',
+    readKeys: ownKeys,
+    onChange: () => {},
+  })
   const updateTokens = new Map();
 
   ctx.effect(() => ctx.webServer.register({
@@ -152,7 +167,7 @@ function isLocalPeer(address) {
   return ownAddresses().has(bareAddress(plain))
 }
 
-function createPoolKeySource(ctx) {
+function createPoolKeySource(ctx, readOwnKeys) {
   const resolveOrigins = () => {
     const web = ctx.get('webServer')
     const port = web && (web.port ?? web.listenPort ?? web.server?.address?.()?.port)
@@ -170,6 +185,12 @@ function createPoolKeySource(ctx) {
     return list
   }
   return async function poolKeys() {
+    // The plugin owns its key list now; the provider-manager is only a migration fallback
+    // until the old plugin is removed from the host.
+    try {
+      const own = typeof readOwnKeys === 'function' ? readOwnKeys() : []
+      if (Array.isArray(own) && own.length > 0) return own
+    } catch { /* fall through to the legacy source */ }
     for (const base of resolveOrigins()) {
       const controller = new AbortController()
       const timer = setTimeout(() => controller.abort(), 4_000)
