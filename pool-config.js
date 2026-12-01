@@ -129,3 +129,79 @@ export function desiredProviderRow(existing, action) {
     }),
   }
 }
+
+/**
+ * Write (or withdraw) one pool key's native provider row.
+ *
+ * The pool no longer proxies traffic, so this row is the whole mechanism: the host lists
+ * "ustc-<id>" as a normal provider, and selecting it for a conversation is what "using
+ * that key" means.
+ */
+export async function syncKeyRow(ctx, action) {
+  const editor = ctx.get('configEditor')
+  if (!editor || typeof editor.configuration !== 'function' || typeof editor.edit !== 'function') {
+    return { ok: false, reason: 'no-config-editor' }
+  }
+  let target = null
+  try {
+    const rows = editor.configuration()
+    target = (Array.isArray(rows) ? rows : []).find((row) => {
+      const name = row && row.entry && row.entry.options ? row.entry.options.name : null
+      return name === PI_AI_PLUGIN
+    }) ?? null
+  } catch { return { ok: false, reason: 'no-pi-ai-row' } }
+  const entry = target && target.entry ? target.entry : null
+  if (entry === null) return { ok: false, reason: 'no-pi-ai-entry' }
+  const providerId = action.rowId !== undefined ? action.rowId : 'ustc-' + action.id
+  const composed = entry.options && entry.options.config && Object.keys(entry.options.config).length > 0
+    ? entry.options.config
+    : null
+  const currentConfig = composed ?? target.override ?? {}
+  const currentProviders = currentConfig && typeof currentConfig.providers === 'object' && currentConfig.providers !== null
+    ? currentConfig.providers
+    : {}
+  const wanted = desiredProviderRow(currentProviders[providerId], action)
+  if (wanted.skip !== null) return { ok: false, reason: wanted.skip }
+  if (wanted.keep === true) return { ok: true, unchanged: true }
+  if (wanted.remove === true) {
+    if (currentProviders[providerId] === undefined) return { ok: true, unchanged: true }
+  } else if (JSON.stringify(currentProviders[providerId]) === JSON.stringify(wanted.row)) {
+    return { ok: true, unchanged: true }
+  }
+  try {
+    await editor.edit(entry, (current) => {
+      const next = Object.assign({}, current)
+      const providers = Object.assign({}, next.providers && typeof next.providers === 'object' ? next.providers : {})
+      if (wanted.remove === true) delete providers[providerId]
+      else providers[providerId] = wanted.row
+      next.providers = providers
+      return next
+    })
+    return { ok: true, unchanged: false }
+  } catch (error) {
+    return { ok: false, reason: String(error && error.message || error).slice(0, 160) }
+  }
+}
+
+/** Normalize the configured key list (ids, labels and credential refs only). */
+export function keysFromConfig(config) {
+  const raw = config && Array.isArray(config.keys) ? config.keys : []
+  const seen = new Set()
+  const keys = []
+  for (const entry of raw) {
+    if (entry === null || typeof entry !== 'object') continue
+    const label = normalizeLabel(entry.label ?? entry.id ?? '')
+    if (label === '') continue
+    // A label that slugs to nothing (e.g. 中文) still needs a stable id, otherwise the key
+    // would be silently dropped when the user only typed a name.
+    let id = String(entry.id ?? label).toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '')
+    if (id === '') id = refFor(label).toLowerCase().replace(/^ustc_pool_|_api_key$/g, '').replace(/_/g, '-').slice(0, 40)
+    if (id === '' || RESERVED_KEY_IDS.has(id) || seen.has(id)) continue
+    seen.add(id)
+    const credential = typeof entry.credential === 'string' && entry.credential !== ''
+      ? entry.credential
+      : refFor(label)
+    keys.push({ id, label, credential, enabled: entry.enabled !== false })
+  }
+  return keys
+}
