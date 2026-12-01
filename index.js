@@ -112,7 +112,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '2.0.0';
+const PLUGIN_VERSION = '2.0.1';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -304,7 +304,12 @@ export function apply(ctx, config) {
           const pick = pickPoolKey(snapshot && snapshot.keys, null)
           if (pick === null) throw new Error('no-usable-key')
           const listed = await controller.list(undefined)
-          const items = (listed && Array.isArray(listed.sessions) ? listed.sessions : Array.isArray(listed) ? listed : [])
+          const envelope = listed && typeof listed === 'object' && (listed.ok !== undefined || listed.value !== undefined)
+          ? (listed.ok === false ? null : listed.value)
+          : listed
+        const items = envelope && Array.isArray(envelope.items) ? envelope.items
+          : envelope && Array.isArray(envelope.sessions) ? envelope.sessions
+            : Array.isArray(envelope) ? envelope : []
           for (const item of items) {
             const selection = agentSelection(item && item.sessionId ? item.sessionId : null) || readSelection(item && item.projections)
             if (selection === null || selection.provider !== 'ustc-lb') continue

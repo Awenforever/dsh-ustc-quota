@@ -4,9 +4,10 @@
 // the plugin disappear, otherwise its next turn fails; the caller migrates first, then calls
 // this module to strip the remaining references.
 
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 export const MANAGER_PACKAGE = 'dsh-ustc-provider-manager'
 
@@ -41,19 +42,42 @@ export function stripPatchEntry(text) {
   return pattern.test(text) ? text.replace(pattern, '') : null
 }
 
-/** Find the profile that runs dsh-ustc-quota. */
+/**
+ * Find the profile that runs dsh-ustc-quota.
+ *
+ * This module lives at <profile>/node_modules/dsh-ustc-quota/retire.js, so the plugin's own
+ * location identifies the running profile exactly. Scanning ~/.dsh/profiles can hit another
+ * profile that merely lists the plugin, which is how the first attempt retired the wrong one.
+ */
 export function findProfile(root = join(homedir(), '.dsh', 'profiles')) {
-  let names = []
-  try { names = readdirSync(root) } catch { return null }
-  for (const name of names) {
-    const manifest = join(root, name, 'package.json')
-    try {
+  try {
+    const here = dirname(fileURLToPath(import.meta.url))
+    const candidate = resolve(here, '..', '..')
+    const manifest = join(candidate, 'package.json')
+    if (existsSync(manifest)) {
       const parsed = JSON.parse(readFileSync(manifest, 'utf8'))
       const bundles = parsed && parsed.dsh && parsed.dsh.profile ? parsed.dsh.profile.bundles : null
-      if (Array.isArray(bundles) && bundles.includes('dsh-ustc-quota')) return join(root, name)
+      if (Array.isArray(bundles) && bundles.includes('dsh-ustc-quota')) return candidate
+    }
+  } catch { /* fall back to scanning */ }
+  let names = []
+  try { names = readdirSync(root) } catch { return null }
+  const candidates = []
+  for (const name of names) {
+    const dir = join(root, name)
+    try {
+      const parsed = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
+      const bundles = parsed && parsed.dsh && parsed.dsh.profile ? parsed.dsh.profile.bundles : null
+      if (!Array.isArray(bundles) || !bundles.includes('dsh-ustc-quota')) continue
+      // The profile that actually has the plugin (and the old pool) installed is the live one.
+      const score = (existsSync(join(dir, 'node_modules', 'dsh-ustc-quota')) ? 2 : 0)
+        + (existsSync(join(dir, 'node_modules', MANAGER_PACKAGE)) ? 1 : 0)
+      candidates.push({ dir, score })
     } catch { /* not a profile */ }
   }
-  return null
+  if (candidates.length === 0) return null
+  candidates.sort((a, b) => b.score - a.score)
+  return candidates[0].dir
 }
 
 export function retireManager(profileDir) {
