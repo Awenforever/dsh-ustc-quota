@@ -4,7 +4,7 @@
 // restart discarded, which silently emptied the pool. A small JSON file next to the host's
 // home is boring and survives restarts.
 
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -68,20 +68,26 @@ export function writeKeys(keys) {
  * rewritten. The lock is a sibling file created with O_EXCL and retried briefly.
  */
 export function withKeyLock(task, options = {}) {
-  const file = keysFilePath() + '.lock'
+  const keyFile = keysFilePath()
+  try { mkdirSync(dirname(keyFile), { recursive: true }) } catch { /* reported below */ }
+  const file = keyFile + '.lock'
   const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 2000
   const started = Date.now()
   let handle = null
   for (;;) {
     try {
       handle = openSync(file, 'wx')
+      try { writeSync(handle, String(process.pid)) } catch { /* informational only */ }
       break
     } catch (error) {
       const code = error && error.code ? error.code : ''
       if (code !== 'EEXIST') return { ok: false, reason: 'lock-unavailable:' + code, value: null }
       // A crashed writer leaves the lock behind; treat a stale one as reclaimable.
       try {
-        if (Date.now() - statSync(file).mtimeMs > 15000) { try { unlinkSync(file) } catch { /* ignore */ } }
+        // Only reclaim a lock whose owner is gone; a live writer may hold it longer than 15 s.
+        const holder = Number.parseInt(readFileSync(file, 'utf8'), 10)
+        const alive = Number.isFinite(holder) && holder > 0 && (() => { try { process.kill(holder, 0); return true } catch { return false } })()
+        if (!alive && Date.now() - statSync(file).mtimeMs > 15000) { try { unlinkSync(file) } catch { /* ignore */ } }
       } catch { /* ignore */ }
       if (Date.now() - started > timeoutMs) return { ok: false, reason: 'lock-timeout', value: null }
       const until = Date.now() + 25

@@ -10,6 +10,7 @@ import {
   keysFromConfig,
   normalizeLabel,
   refFor,
+  removeProviderRow,
   syncKeyRow,
 } from './pool-config.js'
 
@@ -93,6 +94,13 @@ export function registerPoolApi(ctx, options) {
   const guard = options && typeof options.guard === 'function' ? options.guard : null
   const deny = options && typeof options.reject === 'function' ? options.reject : null
   const gate = (methods, handler) => (request, response) => {
+    // A write must be a real JSON request: text/plain and sendBeacon bodies are exactly what a
+    // cross-site page can send without a preflight.
+    const method0 = typeof request.method === 'string' ? request.method.toUpperCase() : 'GET'
+    if (method0 !== 'GET' && method0 !== 'HEAD') {
+      const type = String(request.headers['content-type'] || '').toLowerCase()
+      if (!type.startsWith('application/json')) { json(response, { ok: false, reason: 'json-required' }, 415); return }
+    }
     if (guard !== null) {
       const reason = guard(request)
       if (reason !== null) { if (deny !== null) deny(response, reason); else json(response, { ok: false, reason }, 403); return }
@@ -112,7 +120,9 @@ export function registerPoolApi(ctx, options) {
     if (label === '' || secret === '') { json(response, { ok: false, reason: 'label-and-secret-required' }, 400); return }
     // A control character makes the credential unusable later: the Authorization header is built
     // from it and fetch rejects invalid header values, so the key would silently never work.
-    if (/[\u0000-\u001f\u007f]/.test(secret) || secret.length > 4096) {
+    // Anything the HTTP layer treats as a separator or control character makes the Authorization
+    // header unusable, so the key would be stored but never work.
+    if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029\p{Zl}\p{Zp}\p{Cf}]/u.test(secret) || secret.length > 4096) {
       json(response, { ok: false, reason: 'invalid-secret' }, 400)
       return
     }
@@ -161,7 +171,13 @@ export function registerPoolApi(ctx, options) {
     if (target === undefined) { json(response, { ok: false, reason: 'unknown-key' }, 404); return }
     const persisted = await persistKeys(ctx, (keys) => keys.filter((key) => String(key.id) !== id))
     if (persisted.ok !== true) { json(response, { ok: false, reason: persisted.reason }, 500); return }
-    const row = await syncKeyRow(ctx, { id, label: target.label, ref: target.credential, remove: true })
+    // An adopted key can live on a row the plugin did not write (apiKeyEnv: USTC_API_KEY), and
+    // syncKeyRow leaves those alone; removing it explicitly is the only way to honour the delete.
+    let row = await syncKeyRow(ctx, { id, label: target.label, ref: target.credential, remove: true })
+    if (row.ok !== true || row.keep === true) {
+      const forced = await removeProviderRow(ctx, 'ustc-' + id)
+      row = Object.assign({}, row, { forced: forced.ok === true, forcedReason: forced.reason })
+    }
     // The secret must not stay behind: a deleted key whose credential still resolves can be
     // re-adopted by a later import and keep spending quota.
     let credentialRemoved = false
@@ -195,8 +211,14 @@ export function registerPoolApi(ctx, options) {
         if (ref === '' || ref === 'USTC_POOL_LB_EDGE_TOKEN') continue
         // Only providers that talk to the USTC gateway may be adopted: importing a row that
         // points elsewhere would send that key to the USTC quota endpoints.
-        const baseUrl = definition && typeof definition.baseURL === 'string' ? definition.baseURL : ''
-        if (baseUrl !== '' && !/^https?:\/\/api\.llm\.ustc\.edu\.cn(?:\/|$)/i.test(baseUrl)) continue
+        // Only an explicit https URL on the USTC gateway may be adopted: an empty or unparsable
+        // baseURL would fall back to the USTC default later, sending that key to the wrong host.
+        const baseUrl = definition && typeof definition.baseURL === 'string' ? definition.baseURL.trim() : ''
+        let parsedBase = null
+        try { parsedBase = new URL(baseUrl) } catch { continue }
+        if (parsedBase.protocol !== 'https:') continue
+        if (parsedBase.hostname !== 'api.llm.ustc.edu.cn') continue
+        if (parsedBase.username !== '' || parsedBase.password !== '') continue
         const bare = providerId.startsWith('ustc-') ? providerId.slice(5) : ''
         if (bare === '' || bare === 'lb') continue
         candidates.set(bare, { ref, label: definition && typeof definition.displayName === 'string' ? definition.displayName : bare })
@@ -212,6 +234,8 @@ export function registerPoolApi(ctx, options) {
       if (!resolved || typeof resolved.value !== 'string' || resolved.value === '') continue
       const id = idForLabel(bare)
       if (id === '') continue
+      // Two rows can share one credential; adopting it twice makes deleting one key revoke the other.
+      seen.add(entry.ref)
       adopted.push({ id, label: normalizeLabel(entry.label || bare), credential: entry.ref })
     }
     if (adopted.length > 0) {

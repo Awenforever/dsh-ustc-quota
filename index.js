@@ -20,6 +20,8 @@ import {
   normalizeConfig,
 } from './quota.js';
 import { UpdateService } from './update.js';
+import { fileURLToPath } from 'node:url';
+import { resolve } from 'node:path';
 import { keysFromConfig, removeProviderRow, syncKeyRow } from './pool-config.js';
 import { readKeys as readStoredKeys } from './pool-store.js';
 import { registerPoolApi } from './pool-api.js';
@@ -91,7 +93,7 @@ export function pickPoolKey(keys, sessionId, allowed = null) {
     && provider !== PROVIDER
     && (allowed === null || allowed === undefined || allowed.has(provider))
   const all = (Array.isArray(keys) ? keys : []).filter((entry) =>
-    entry && owned(entry.provider) && entry.blocked !== true && entry.ok !== false)
+    entry && owned(entry.provider) && entry.blocked !== true && entry.ok !== false && entry.enabled !== false)
   if (all.length === 0) return null
   // A key with no quota data is not "empty": treating an unmeasured key as 0% load moves
   // traffic onto a key nobody has verified. Measured keys win; unmeasured ones are the
@@ -162,18 +164,39 @@ export function guardRequest(request) {
   // a local peer and no Origin. Sec-Fetch-Site still says who started it.
   const site = String(request.headers['sec-fetch-site'] || '').toLowerCase()
   if (site === 'cross-site') return 'cross-origin'
+  // Another port on this machine is a different origin, so comparing hosts alone let any
+  // local dev server drive the destructive routes. The whole origin must match the Host header.
+  if (site === 'same-site') return 'cross-origin'
   const origin = request.headers.origin
   if (origin === 'null') return 'null-origin'
   if (typeof origin === 'string' && origin !== '') {
-    let originHost = ''
-    try {
-      // Keep IPv6 literals intact: host is "[::1]:9999", and splitting on ':' gives "[".
-      const rawHost = new URL(origin).host
-      originHost = (rawHost.startsWith('[') ? rawHost.slice(0, rawHost.indexOf(']') + 1) : rawHost.split(':')[0]).toLowerCase()
-    } catch { return 'bad-origin' }
+    let parsed = null
+    try { parsed = new URL(origin) } catch { return 'bad-origin' }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return 'bad-origin'
+    const originHost = (parsed.host.startsWith('[') ? parsed.host.slice(0, parsed.host.indexOf(']') + 1) : parsed.host.split(':')[0]).toLowerCase()
     if (!LOOPBACK_HOSTS.has(originHost) && !ownAddresses().has(bareAddress(originHost))) return 'cross-origin'
+    if (parsed.host.toLowerCase() !== raw.toLowerCase()) return 'cross-origin'
   }
   return null
+}
+
+const ROUTE_HEADERS = Object.freeze({ 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+
+/**
+ * Run an async route body without ever letting it reject.
+ *
+ * The host treats an unhandled rejection as fatal, so a broken session store or a full disk
+ * would take the whole app down instead of failing one request.
+ */
+function runRoute(response, task) {
+  Promise.resolve()
+    .then(task)
+    .catch((error) => {
+      try {
+        if (!response.headersSent) response.writeHead(500, ROUTE_HEADERS)
+        response.end(JSON.stringify({ ok: false, reason: 'internal', detail: String(error && (error.message || error)).slice(0, 160) }))
+      } catch { /* the socket is gone */ }
+    })
 }
 
 function rejectGuard(response, reason) {
@@ -184,7 +207,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '2.0.7';
+const PLUGIN_VERSION = '2.0.8';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -198,14 +221,29 @@ export const inject = ['webServer'];
 
 export function apply(ctx, config) {
   const settings = normalizeConfig(config);
-  const poolProviders = () => new Set(keysFromConfig({ keys: ownKeys() }).map((key) => 'ustc-' + key.id))
+  // Only providers whose row was confirmed written may be selected: choosing a key the host
+  // does not list as a provider makes the next model call fail.
+  const poolProviders = () => {
+    const configured = keysFromConfig({ keys: ownKeys() }).map((key) => 'ustc-' + key.id)
+    if (poolRowResults.length === 0) return new Set(configured)
+    const written = new Set(poolRowResults
+      .filter((entry) => entry.ok === true || entry.unchanged === true)
+      .map((entry) => 'ustc-' + entry.id))
+    return new Set(configured.filter((provider) => written.has(provider)))
+  }
   // The file is authoritative once it exists: an explicitly empty list means "no keys", and
   // falling back to the plugin config would resurrect keys the user just deleted.
+  // Once the file exists it is authoritative: an explicitly empty list means "no keys", and
+  // falling back to the plugin config would resurrect keys the user deleted. A file that cannot
+  // be read is reported, never silently replaced by the config.
   const ownKeys = () => {
     const stored = readStoredKeys()
-    if (stored.ok === false) return config && Array.isArray(config.keys) ? config.keys : []
-    if (stored.reason !== 'absent') return stored.keys
-    return config && Array.isArray(config.keys) ? config.keys : []
+    if (stored.reason === 'absent') return config && Array.isArray(config.keys) ? config.keys : []
+    return stored.keys
+  }
+  const storeBroken = () => {
+    const stored = readStoredKeys()
+    return stored.ok === false ? stored.reason : null
   }
   const poolKeySource = createPoolKeySource(ctx, ownKeys);
   const reader = createReader(ctx, settings, poolKeySource);
@@ -387,7 +425,7 @@ export function apply(ctx, config) {
     kind: 'exact',
     path: '/plugins/dsh-ustc-quota/pool/sessions',
     handler: guarded((request, response) => {
-      void (async () => {
+      runRoute(response, async () => {
         const controller = ctx.get('sessionController')
         if (!controller || typeof controller.list !== 'function') {
           response.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
@@ -403,7 +441,6 @@ export function apply(ctx, config) {
             : Array.isArray(envelope) ? envelope : []
         const body = JSON.stringify({
           ok: true,
-          rawKeys: listed && typeof listed === 'object' ? Object.keys(listed).slice(0, 12) : typeof listed,
           count: items.length,
           sessions: items.slice(0, 50).map((item) => ({
             id: item && item.sessionId ? item.sessionId : null,
@@ -413,14 +450,14 @@ export function apply(ctx, config) {
         })
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         response.end(body)
-      })()
+      })
     }, ['GET']),
   }), 'dsh-ustc-quota: pool sessions')
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/plugins/dsh-ustc-quota/pool/migrate',
     handler: guarded((request, response) => {
-      void (async () => {
+      runRoute(response, async () => {
         const controller = ctx.get('sessionController')
         const migrated = []
         const failed = []
@@ -430,7 +467,7 @@ export function apply(ctx, config) {
             throw new Error('no-session-controller')
           }
           const snapshot = await reader.snapshot(false, 'zh')
-          const pick = pickPoolKey(snapshot && snapshot.keys, null)
+          const pick = pickPoolKey(snapshot && snapshot.keys, null, poolProviders())
           if (pick === null) throw new Error('no-usable-key')
           const listed = await controller.list(undefined)
           const envelope = listed && typeof listed === 'object' && (listed.ok !== undefined || listed.value !== undefined)
@@ -468,7 +505,7 @@ export function apply(ctx, config) {
         const body = JSON.stringify({ ok: failed.length === 0 && skipped.length === 0, migrated, failed, skipped })
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         response.end(body)
-      })()
+      })
     }, ['POST']),
   }), 'dsh-ustc-quota: pool migrate')
   // Headless end-to-end probe: create a throwaway conversation and run one real turn, so the
@@ -477,7 +514,7 @@ export function apply(ctx, config) {
     kind: 'exact',
     path: '/plugins/dsh-ustc-quota/pool/probe',
     handler: guarded((request, response) => {
-      void (async () => {
+      runRoute(response, async () => {
         const result = { ok: false }
         try {
           const controller = ctx.get('sessionController')
@@ -514,14 +551,17 @@ export function apply(ctx, config) {
             await new Promise((resolve) => setTimeout(resolve, 1000))
           }
           result.state = state
+          // Only a real completed turn proves the pool works: an unknown state (no agent record)
+          // or a missing outbound call means the probe learned nothing.
           result.last = lastCall !== null && lastCall.sessionId === sessionId ? lastCall : null
-          result.ok = result.accepted && (state === 'idle' || state === 'unknown')
+          const pool = poolProviders()
+          result.ok = result.accepted && state === 'idle' && result.last !== null && pool.has(result.last.provider)
         } catch (error) {
           result.reason = String(error && (error.message || error)).slice(0, 160)
         }
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         response.end(JSON.stringify(result))
-      })()
+      })
     }, ['POST']),
   }), 'dsh-ustc-quota: pool probe')
   // Final retirement of the standalone pool plugin. Sessions must be migrated first; this
@@ -530,7 +570,7 @@ export function apply(ctx, config) {
     kind: 'exact',
     path: '/plugins/dsh-ustc-quota/pool/retire-legacy',
     handler: guarded((request, response) => {
-      void (async () => {
+      runRoute(response, async () => {
         // Retiring rewrites a profile manifest, so the caller must say which profile. Guessing
         // from the filesystem hit a different profile in practice (a link: install makes the
         // plugin directory ambiguous), which would damage an unrelated installation.
@@ -546,28 +586,46 @@ export function apply(ctx, config) {
         // caller must have migrated first and say so.
         let confirmed = false
         try { confirmed = new URL(request.url, 'http://127.0.0.1').searchParams.get('migrated') === '1' } catch { confirmed = false }
+        // A scan that fails is not evidence that nothing is left: refusing is the only safe answer,
+        // otherwise a broken session store silently authorises the retirement.
         let lingering = []
+        let scanError = null
         try {
           const controller = ctx.get('sessionController')
-          if (controller && typeof controller.list === 'function') {
-            const listed = await controller.list(undefined)
-            const envelope = listed && typeof listed === 'object' && listed.items !== undefined ? listed.items : listed
-            const items = Array.isArray(envelope) ? envelope : []
-            for (const item of items) {
-              const selection = agentSelection(item && item.sessionId ? item.sessionId : null) || readSelection(item && item.projections)
-              if (selection !== null && selection.provider === PROVIDER) lingering.push(item.sessionId)
-            }
+          if (!controller || typeof controller.list !== 'function') throw new Error('no-session-controller')
+          const listed = await controller.list(undefined)
+          const envelope = listed && typeof listed === 'object' && listed.items !== undefined ? listed.items : listed
+          const items = Array.isArray(envelope) ? envelope : []
+          for (const item of items) {
+            const selection = agentSelection(item && item.sessionId ? item.sessionId : null) || readSelection(item && item.projections)
+            if (selection === null) { lingering.push({ sessionId: item.sessionId, reason: 'unreadable' }); continue }
+            if (selection.provider === PROVIDER) lingering.push({ sessionId: item.sessionId, reason: 'legacy-provider' })
           }
-        } catch { lingering = [] }
-        if (lingering.length > 0 || confirmed !== true) {
+        } catch (error) {
+          scanError = String(error && (error.message || error)).slice(0, 120)
+        }
+        if (scanError !== null || lingering.length > 0 || confirmed !== true) {
           response.writeHead(409, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-          response.end(JSON.stringify({ ok: false, reason: lingering.length > 0 ? 'legacy-sessions-remain' : 'migration-not-confirmed', lingering }))
+          response.end(JSON.stringify({
+            ok: false,
+            reason: scanError !== null ? 'scan-failed' : lingering.length > 0 ? 'legacy-sessions-remain' : 'migration-not-confirmed',
+            scanError,
+            lingering,
+          }))
+          return
+        }
+        // Retiring a profile this host is not running would edit a manifest whose sessions we
+        // cannot see, so only the current one is verifiable.
+        const running = (() => { try { return resolve(fileURLToPath(import.meta.url), '..', '..') } catch { return null } })()
+        if (running !== null && profile.toLowerCase() !== running.toLowerCase()) {
+          response.writeHead(409, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          response.end(JSON.stringify({ ok: false, reason: 'not-running-profile', running }))
           return
         }
         const result = retireManager(profile)
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         response.end(JSON.stringify({ ok: result.manifest || result.patch || result.nodeModules, ...result }))
-      })()
+      })
     }, ['POST']),
   }), 'dsh-ustc-quota: retire legacy pool')
   // One-shot clean-up of rows the pool no longer owns (renamed keys, the retired edge pool).
@@ -575,7 +633,13 @@ export function apply(ctx, config) {
     kind: 'exact',
     path: '/plugins/dsh-ustc-quota/pool/cleanup',
     handler: guarded((request, response) => {
-      void (async () => {
+      runRoute(response, async () => {
+        const broken = storeBroken()
+        if (broken !== null) {
+          response.writeHead(503, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          response.end(JSON.stringify({ ok: false, reason: 'store-' + broken }))
+          return
+        }
         // Normalized ids match the rows that were actually written, and the legacy bridge row is
         // kept until every conversation has moved off it.
         const keep = new Set(keysFromConfig({ keys: ownKeys() }).map((key) => 'ustc-' + key.id))
@@ -602,19 +666,19 @@ export function apply(ctx, config) {
         const body = JSON.stringify({ ok: failed.length === 0, removed })
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         response.end(body)
-      })()
+      })
     }, ['POST']),
   }), 'dsh-ustc-quota: pool cleanup')
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/plugins/dsh-ustc-quota/pool/rotate',
     handler: guarded((request, response) => {
-      void (async () => {
+      runRoute(response, async () => {
         await rotateDefault()
-        const body = JSON.stringify({ ok: true, rotation: lastRotation })
+        const body = JSON.stringify({ ok: lastRotation !== null && lastRotation.error == null, rotation: lastRotation })
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         response.end(body)
-      })()
+      })
     }, ['POST']),
   }), 'dsh-ustc-quota: pool rotate')
   // Compatibility bridge: conversations created while the retired edge pool was the default
@@ -624,17 +688,17 @@ export function apply(ctx, config) {
     kind: 'exact',
     path: '/plugins/dsh-ustc-quota/pool/compat',
     handler: guarded((request, response) => {
-      void (async () => {
+      runRoute(response, async () => {
         const keys = keysFromConfig({ keys: ownKeys() })
         const key = keys[0]
         let result = { ok: false, reason: 'no-key' }
         if (key !== undefined) {
           result = await syncKeyRow(ctx, { id: key.id, label: key.label, ref: key.credential, rowId: 'ustc-lb' })
         }
-        const body = JSON.stringify({ ok: true, row: result })
+        const body = JSON.stringify({ ok: result.ok === true || result.unchanged === true, row: result })
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         response.end(body)
-      })()
+      })
     }, ['POST']),
   }), 'dsh-ustc-quota: legacy row bridge')
   const updateTokens = new Map();
