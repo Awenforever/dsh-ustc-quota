@@ -163,7 +163,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '2.0.4';
+const PLUGIN_VERSION = '2.0.5';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -203,6 +203,11 @@ export function apply(ctx, config) {
   }
 
   let lastPoolMove = null
+  const poolMoves = []
+  const noteMove = (record) => {
+    poolMoves.unshift(record)
+    while (poolMoves.length > 40) poolMoves.pop()
+  }
   // Observation only: the waterfall hands us the frozen options and the next() chain, so we
   // record and pass through. Rewriting here is impossible (the host's fallback keeps the
   // original options), which is why selection happens through selectModel instead.
@@ -252,7 +257,8 @@ export function apply(ctx, config) {
             ...(decision.reasoningEffort === undefined ? {} : { reasoningEffort: decision.reasoningEffort }),
           })
         }
-        lastPoolMove = { sessionId, from: current.provider, to: decision.provider, reason: decision.reason, changed: decision.changed, step, at: Date.now() }
+        lastPoolMove = { sessionId, from: current.provider, to: decision.provider, reason: decision.reason, changed: decision.changed, delegated: depth > 0, depth, step, at: Date.now() }
+        noteMove(lastPoolMove)
       }
     } catch { /* never break a step */ }
     return next()
@@ -314,7 +320,7 @@ export function apply(ctx, config) {
     kind: 'exact',
     path: '/plugins/dsh-ustc-quota/pool/last',
     handler: guarded((request, response) => {
-      const body = JSON.stringify({ ok: true, last: lastCall, move: lastPoolMove })
+      const body = JSON.stringify({ ok: true, last: lastCall, move: lastPoolMove, moves: poolMoves.slice(0, 25) })
       response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
       response.end(body)
     }, ['GET']),
@@ -451,6 +457,11 @@ export function apply(ctx, config) {
           if (!controller || typeof controller.create !== 'function' || typeof controller.prompt !== 'function') {
             throw new Error('no-session-controller')
           }
+          // Callers may supply their own probe prompt (base64, because HTTP headers are
+          // latin1): that is how a delegation can be triggered without driving the UI.
+          const probeText = typeof request.headers['x-probe-b64'] === 'string' && request.headers['x-probe-b64'] !== ''
+            ? Buffer.from(request.headers['x-probe-b64'], 'base64').toString('utf8')
+            : '自动验收：请只回复 OK'
           const created = await controller.create({})
           const sessionId = created && created.sessionId ? created.sessionId : null
           if (sessionId === null) throw new Error('create-returned-no-session')
@@ -459,7 +470,7 @@ export function apply(ctx, config) {
             requestId: 'lb-probe-' + Date.now(),
             sessionId,
             mode: 'queue',
-            content: [{ type: 'text', text: '自动验收：请只回复 OK' }],
+            content: [{ type: 'text', text: probeText }],
           }, new AbortController().signal)
           result.accepted = accepted !== null && accepted !== undefined
           result.ok = true
