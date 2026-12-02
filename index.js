@@ -265,7 +265,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '2.3.1';
+const PLUGIN_VERSION = '2.4.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -426,35 +426,44 @@ export function apply(ctx, config) {
     } catch { /* fall through to the raw stream */ }
     return chained
   })
-  // Editing the profile from inside ctx.effect runs while the host still holds the HMR lock,
-  // which rejects it with "HMR transactions cannot be nested". Scheduling the work from a later
-  // task escapes the transaction, and the retries cover an editor that is not ready yet.
-  ctx.effect(() => {
-    let cancelled = false
-    const timers = []
-    const attempt = (n) => {
-      if (cancelled) return
-      const keys = keysFromConfig({ keys: ownKeys() })
-      if (keys.length > 0) {
-        let pending = keys.length
-        for (const key of keys) {
-          const startedAt = keyGeneration
-          void syncKeyRow(ctx, { id: key.id, label: key.label, ref: key.credential })
-            .then((result) => {
-              if (keyGeneration !== startedAt) return
-              const record = { id: key.id, credential: key.credential, ...result, attempt: n, at: Date.now() }
-              const at = poolRowResults.findIndex((entry) => entry.id === key.id)
-              if (at >= 0) poolRowResults[at] = record
-              else poolRowResults.push(record)
-            })
-            .catch(() => { /* recorded below by the next attempt */ })
-            .finally(() => { pending -= 1 })
+  // Row sync must never run inside the apply/HMR transaction: every edit is rejected with
+  // "HMR transactions cannot be nested", and retrying on a timer inside that window keeps
+  // failing. So the sync is lazy (first pre-step, first route call) and the throttle only
+  // counts a pass that actually succeeded.
+  let rowsSyncedAt = 0
+  let rowsSyncing = false
+  const ROW_RETRY_MS = 30_000
+  const ensureRows = async (force = false) => {
+    if (rowsSyncing) return
+    if (force !== true && rowsSyncedAt !== 0 && Date.now() - rowsSyncedAt < ROW_RETRY_MS) return
+    rowsSyncing = true
+    const startedAt = keyGeneration
+    let allOk = true
+    try {
+      for (const key of keysFromConfig({ keys: ownKeys() })) {
+        let result
+        try {
+          result = await syncKeyRow(ctx, { id: key.id, label: key.label, ref: key.credential })
+        } catch (error) {
+          result = { ok: false, reason: String(error && (error.message || error)).slice(0, 120) }
         }
+        if (keyGeneration !== startedAt) return
+        if (result.ok !== true && result.unchanged !== true) allOk = false
+        const record = { id: key.id, credential: key.credential, ...result, at: Date.now() }
+        const at = poolRowResults.findIndex((entry) => entry.id === key.id)
+        if (at >= 0) poolRowResults[at] = record
+        else poolRowResults.push(record)
       }
-      if (n < 3) timers.push(setTimeout(() => attempt(n + 1), 2000 * (n + 1)))
+      // A pass that hit the transaction window must be retried, so it does not count as done.
+      rowsSyncedAt = allOk ? Date.now() : 0
+    } finally {
+      rowsSyncing = false
     }
-    timers.push(setTimeout(() => attempt(0), 50))
-    return () => { cancelled = true; for (const t of timers) clearTimeout(t) }
+  }
+  // One late attempt covers a plugin that was loaded outside any transaction.
+  ctx.effect(() => {
+    const timer = setTimeout(() => { void ensureRows(true) }, 3000)
+    return () => clearTimeout(timer)
   }, 'dsh-ustc-quota: pool provider rows')
   /**
    * Whether the legacy `ustc-lb` row already resolves to a real pool credential.
@@ -525,6 +534,9 @@ export function apply(ctx, config) {
   // a model/selection event is exactly what the model picker does. Doing it in pre-step means
   // the very step about to run already uses the chosen key.
   ctx.on('agent/pre-step', ({ agent, step }, next) => {
+    // Cheap no-op unless the last pass failed; this is what eventually repairs a row the HMR
+    // transaction rejected during startup.
+    void ensureRows()
     try {
       const current = agent && agent.model && typeof agent.model.current === 'function' ? agent.model.current() : null
       const sessionId = agent && agent.session && typeof agent.session.id === 'string' ? agent.session.id : null
@@ -997,6 +1009,7 @@ export function apply(ctx, config) {
     path: '/plugins/dsh-ustc-quota/pool/cleanup',
     handler: guarded((request, response) => {
       runRoute(response, async () => {
+        await ensureRows(true)
         const broken = storeBroken()
         if (broken !== null) {
           response.writeHead(503, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
