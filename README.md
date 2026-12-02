@@ -262,3 +262,27 @@ node --test test/quota.test.js test/update.test.js
 ## 许可
 
 MIT，见 [LICENSE](LICENSE)。
+
+## Retiring the old bridge safely
+
+`ustc-lb` used to be a proxy the `dsh-ustc-provider-manager` package served. Two steps make
+retirement safe, and they are order independent only in the second direction:
+
+1. `POST /plugins/dsh-ustc-quota/pool/migrate` moves every conversation it can see off `ustc-lb`
+   and puts the user's default model back afterwards.
+2. `POST /plugins/dsh-ustc-quota/pool/compat` re-points the `ustc-lb` row itself at a real pool
+   key. After this the row still resolves, so a conversation the scan could not read (cold
+   session, no projection cache) keeps working instead of failing with a missing adapter.
+
+`POST /plugins/dsh-ustc-quota/pool/retire-legacy?profile=<name>` then removes the manager
+package. It refuses when the model scan fails, when a conversation is demonstrably still on
+`ustc-lb` and the row is not aliased, or when the agent default model still names `ustc-lb`.
+
+### What the pool does *not* do
+
+- It never rewrites the user's default model except: the 5-minute rotation (only when the current
+  default already belongs to the pool) and `/pool/migrate`, which restores it. Automatic per-step
+  key assignment happens through `agent.model.select`, which does not touch the default.
+- Per-step assignment happens at `agent/pre-step`, which the host evaluates *after* it has fixed
+  the selection for that step. A conversation that has to move therefore runs one call on the old
+  key and moves from the next one.

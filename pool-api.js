@@ -4,7 +4,9 @@
 // native provider row this module writes. These routes only maintain that list.
 
 import { keysFilePath, readKeys as readStoredKeys, withKeyLock, writeKeys as writeStoredKeys } from './pool-store.js'
-import { rmSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { defaultProfilesRoot } from './retire.js'
 import {
   PI_AI_PLUGIN,
   RESERVED_KEY_IDS,
@@ -87,6 +89,37 @@ export async function persistKeys(ctx, mutate, seed = null) {
   })
   if (locked.ok !== true) return { ok: false, reason: locked.reason }
   return locked.value
+}
+
+/**
+ * Whether another profile under this DSH home still points at this credential ref.
+ *
+ * Credentials live in one file for the whole DSH home while provider rows are per profile, so
+ * unsetting a ref another profile uses silently breaks it.
+ */
+export function refUsedByOtherProfile(ctx, ref) {
+  if (typeof ref !== 'string' || ref === '') return false
+  try {
+    const root = defaultProfilesRoot()
+    if (!existsSync(root)) return false
+    let own = ''
+    try {
+      const context = ctx.get('profileContext')
+      if (context && typeof context.dir === 'string') own = context.dir.toLowerCase()
+    } catch { own = '' }
+    for (const name of readdirSync(root)) {
+      const dir = join(root, name)
+      if (own !== '' && dir.toLowerCase() === own) continue
+      const patch = join(dir, 'cordis.patch.yml')
+      if (!existsSync(patch)) continue
+      const text = readFileSync(patch, 'utf8')
+      if (text.includes('apiKeyEnv: ' + ref) || text.includes('apiKeyEnv: "' + ref + '"')) return true
+      // The installed plugin manifest may carry the same row when the patch omits it.
+      const manifest = join(dir, 'cordis.yml')
+      if (existsSync(manifest) && readFileSync(manifest, 'utf8').includes(ref)) return true
+    }
+    return false
+  } catch { return true }
 }
 
 /** Whether the given provider row exists and points at this credential ref. */
@@ -246,6 +279,9 @@ export function registerPoolApi(ctx, options) {
     if (target === undefined) { json(response, { ok: false, reason: 'unknown-key' }, 404); return }
     const persisted = await persistKeys(ctx, (keys) => keys.filter((key) => String(key.id) !== id), seedKeys())
     if (persisted.ok !== true) { json(response, { ok: false, reason: persisted.reason }, 500); return }
+    // The credential store is shared by every profile under this DSH home, so a ref another
+    // profile still points at must keep its secret; deleting it would break that profile.
+    const sharedElsewhere = refUsedByOtherProfile(ctx, target.credential)
     // An adopted key can live on a row the plugin did not write (apiKeyEnv: USTC_API_KEY), and
     // syncKeyRow leaves those alone; removing it explicitly is the only way to honour the delete.
     let row = await syncKeyRow(ctx, { id, label: target.label, ref: target.credential, remove: true })
@@ -269,7 +305,7 @@ export function registerPoolApi(ctx, options) {
     let credentialRemoved = false
     const store = ctx.get('credentials')
     const ref = typeof target.credential === 'string' ? target.credential : ''
-    if (ref.startsWith('USTC_POOL_') && store && typeof store.unset === 'function') {
+    if (ref.startsWith('USTC_POOL_') && store && typeof store.unset === 'function' && sharedElsewhere !== true) {
       try { await store.unset(ref); credentialRemoved = true } catch { credentialRemoved = false }
     }
     changed('delete')

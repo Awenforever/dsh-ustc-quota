@@ -1,0 +1,154 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+/**
+ * Route-level tests with a fake host.
+ *
+ * Source-grep tests let three regressions ship (a crashed card, a lost session envelope, a
+ * default model silently rewritten). These mount apply() and call the real handlers.
+ */
+async function mount(t, options = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'dsh-quota-route-'))
+  process.env.DSH_HOME = home
+  t.after(() => {
+    delete process.env.DSH_HOME
+    try { rmSync(home, { recursive: true, force: true }) } catch { /* best effort */ }
+  })
+  // profileDirFor refuses a directory without a manifest, so give the fake profile one.
+  mkdirSync(join(home, 'profiles', 'desktop'), { recursive: true })
+  writeFileSync(join(home, 'profiles', 'desktop', 'package.json'), JSON.stringify({ name: 'desktop' }), 'utf8')
+  const routes = new Map()
+  // The rows the plugin would have written, so selection has something real to choose.
+  const providers = (options.keys || []).map((key) => ({
+    id: 'ustc-' + key.id,
+    definition: {
+      apiKeyEnv: key.credential,
+      baseURL: 'https://api.llm.ustc.edu.cn/',
+      models: [{ id: 'deepseek-flash' }, { id: 'deepseek-v4' }],
+    },
+  }))
+  const state = {
+    keys: options.keys || [],
+    sessions: options.sessions || [],
+    defaultSelection: options.defaultSelection || { provider: 'deepseek-account', model: 'deepseek-v4' },
+    savedSelections: [],
+    configThrows: options.configThrows === true,
+    credentialStore: new Map(),
+  }
+  const editor = {
+    configuration: () => {
+      if (state.configThrows) throw new Error('editor-down')
+      return [{
+        entry: { options: { name: '@deepseek-ai/dsh-llm-pi-ai', config: { providers: Object.fromEntries(providers.map((p) => [p.id, p.definition])) } } },
+      }, {
+        entry: { options: { name: '@deepseek-ai/dsh-agent-default-model', config: state.defaultSelection } },
+      }].concat(options.extraRows || [])
+    },
+    edit: async (mutate) => {
+      if (options.editThrows === true) throw new Error('edit-failed')
+      const rows = editor.configuration()
+      await mutate(rows)
+    },
+  }
+  const ctx = {
+    effect: (fn) => { const cleanup = fn(); if (typeof cleanup === 'function') t.after(cleanup) },
+    on: () => {},
+    get: (name) => {
+      if (name === 'configEditor') return editor
+      if (name === 'credentials') {
+        return {
+          resolve: async (ref) => state.credentialStore.get(ref) || null,
+          set: async (ref, value) => { state.credentialStore.set(ref, value) },
+          unset: async (ref) => { state.credentialStore.delete(ref) },
+        }
+      }
+      if (name === 'sessionController') {
+        return {
+          list: async () => ({ items: state.sessions }),
+          selectModel: async (sessionId, selection) => {
+            state.savedSelections.push(selection)
+            state.defaultSelection = selection
+          },
+        }
+      }
+      if (name === 'agentDefaultModel') {
+        return {
+          currentSelection: () => state.defaultSelection,
+          saveSelection: async (next) => { state.savedSelections.push(next); state.defaultSelection = next },
+        }
+      }
+      if (name === 'agents') return { get: () => ({ model: { current: () => null, select: async () => {} } }) }
+      if (name === 'profileContext') return { dir: join(home, 'profiles', 'desktop') }
+      return undefined
+    },
+    webServer: { port: 1, getOrigin: () => 'http://127.0.0.1:1', register: (route) => { routes.set(route.path, route); return () => {} } },
+  }
+  const mod = await import('../index.js')
+  mod.apply(ctx, options.config || { keys: state.keys })
+  return { routes, state, providers, home }
+}
+
+function call(route) {
+  return new Promise((resolve) => {
+    const chunks = []
+    const response = {
+      statusCode: 200,
+      headersSent: false,
+      writableEnded: false,
+      destroyed: false,
+      writeHead(code) { this.statusCode = code; this.headersSent = true; return this },
+      end(body) {
+        if (body !== undefined) chunks.push(String(body))
+        this.writableEnded = true
+        resolve({ status: this.statusCode, body: chunks.join('') })
+      },
+      on() {},
+    }
+    const request = Object.assign({
+      method: route.method || 'POST',
+      url: route.url || '/plugins/dsh-ustc-quota/x',
+      headers: Object.assign({ host: '127.0.0.1:1', 'content-type': 'application/json', origin: 'http://127.0.0.1:1' }, route.headers || {}),
+      socket: { remoteAddress: '127.0.0.1' },
+      on: (event, handler) => { if (event === 'data' && route.body !== undefined) handler(Buffer.from(route.body)); if (event === 'end') handler() },
+    })
+    route.handler(request, response)
+  })
+}
+
+test('the pool routes answer the host session envelope', async (t) => {
+  const { routes, state } = await mount(t, {
+    keys: [{ id: 'a', label: 'a', credential: 'USTC_POOL_A_API_KEY' }],
+    sessions: [{ sessionId: 's1', blank: false, projections: { values: { modelSelection: { lastUsed: { provider: 'ustc-lb', model: 'deepseek-flash' } } } } }],
+  })
+  state.credentialStore.set('USTC_POOL_A_API_KEY', 'sk-a')
+  const sessions = await call({ handler: routes.get('/plugins/dsh-ustc-quota/pool/sessions').handler, method: 'GET', url: '/plugins/dsh-ustc-quota/pool/sessions' })
+  assert.equal(sessions.status, 200, sessions.body)
+  assert.ok(JSON.parse(sessions.body).count >= 1, sessions.body)
+})
+
+test('retiring is refused while the scan cannot prove the legacy provider is unused', async (t) => {
+  const { routes } = await mount(t, {
+    keys: [{ id: 'a', label: 'a', credential: 'USTC_POOL_A_API_KEY' }],
+    sessions: [{ sessionId: 's1', blank: false, projections: { values: {} } }],
+  })
+  const reply = await call({ handler: routes.get('/plugins/dsh-ustc-quota/pool/retire-legacy').handler, method: 'POST', url: '/plugins/dsh-ustc-quota/pool/retire-legacy?migrated=1&profile=desktop' })
+  assert.equal(reply.status, 409, reply.body)
+  assert.match(reply.body, /scan-failed|legacy-sessions-remain|migration-not-confirmed/)
+})
+
+test('a migration restores the default model it had to overwrite', async (t) => {
+  const { routes, state } = await mount(t, {
+    keys: [{ id: 'a', label: 'a', credential: 'USTC_POOL_A_API_KEY' }],
+    sessions: [{ sessionId: 's1', blank: false, projections: { values: { modelSelection: { lastUsed: { provider: 'ustc-lb', model: 'deepseek-flash' } } } } }],
+    defaultSelection: { provider: 'deepseek-account', model: 'deepseek-v4' },
+  })
+  state.credentialStore.set('USTC_POOL_A_API_KEY', 'sk-a')
+  const reply = await call({ handler: routes.get('/plugins/dsh-ustc-quota/pool/migrate').handler, method: 'POST', url: '/plugins/dsh-ustc-quota/pool/migrate' })
+  const parsed = JSON.parse(reply.body)
+  assert.ok(parsed.migrated.length > 0, 'the legacy session must actually migrate: ' + reply.body)
+  assert.equal(parsed.defaultRestored, true, 'the route must report the restore: ' + reply.body)
+  assert.deepEqual(state.defaultSelection, { provider: 'deepseek-account', model: 'deepseek-v4' }, 'the user default must survive')
+})

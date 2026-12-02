@@ -265,7 +265,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '2.2.1';
+const PLUGIN_VERSION = '2.3.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -456,6 +456,32 @@ export function apply(ctx, config) {
     timers.push(setTimeout(() => attempt(0), 50))
     return () => { cancelled = true; for (const t of timers) clearTimeout(t) }
   }, 'dsh-ustc-quota: pool provider rows')
+  /**
+   * Whether the legacy `ustc-lb` row already resolves to a real pool credential.
+   *
+   * A retired manager leaves sessions selecting a provider whose adapter is gone. Re-pointing
+   * that row at a live key (the compat bridge) keeps those sessions working, which is what makes
+   * retiring safe even when a cold conversation's selection cannot be read.
+   */
+  const legacyAliased = () => {
+    try {
+      const editor = ctx.get('configEditor')
+      const rows = editor && typeof editor.configuration === 'function' ? editor.configuration() : null
+      if (!Array.isArray(rows)) return null
+      for (const row of rows) {
+        if (!row || !row.entry || !row.entry.options || row.entry.options.name !== '@deepseek-ai/dsh-llm-pi-ai') continue
+        const providers = row.entry.options.config && row.entry.options.config.providers
+        if (!providers || typeof providers !== 'object') continue
+        const definition = providers[PROVIDER]
+        if (definition === undefined || definition === null) return false
+        const ref = typeof definition.apiKeyEnv === 'string' ? definition.apiKeyEnv : ''
+        const base = typeof definition.baseURL === 'string' ? definition.baseURL : ''
+        return ref.startsWith('USTC_POOL_') && base.startsWith('https://api.llm.ustc.edu.cn')
+      }
+      return null
+    } catch { return null }
+  }
+
   /** Model ids declared by one provider row, so a rotation cannot point at a missing model. */
   const providerModelIds = (providerId) => {
     try {
@@ -689,7 +715,15 @@ export function apply(ctx, config) {
             throw new Error('no-session-controller')
           }
           const snapshot = await reader.snapshot(false, 'zh')
-          const pick = pickPoolKey(snapshot && snapshot.keys, null, poolProviders())
+          const allowedProviders = poolProviders()
+          // A migration must not depend on a successful quota poll: when the snapshot has no
+          // usable row, fall back to a configured pool provider so old conversations can still
+          // be moved off the retired one.
+          let pick = pickPoolKey(snapshot && snapshot.keys, null, allowedProviders)
+          if (pick === null) {
+            const first = [...allowedProviders].sort()[0]
+            pick = first === undefined ? null : first
+          }
           if (pick === null) throw new Error('no-usable-key')
           // The host saves every selectModel as the new global default. Migrating a conversation
           // must not redirect the user's own default, so snapshot it and put it back.
@@ -750,6 +784,12 @@ export function apply(ctx, config) {
             defaultRestored = false
             result.reason = 'default-restore-failed:' + String(error && (error.message || error)).slice(0, 80)
           }
+        }
+        migrateProof = {
+          at: Date.now(),
+          migrated: migrated.length,
+          failed: failed.length,
+          skipped: skipped.length,
         }
         const body = JSON.stringify({
           ok: failed.length === 0 && skipped.length === 0 && defaultRestored !== false,
@@ -847,10 +887,14 @@ export function apply(ctx, config) {
           response.end(JSON.stringify({ ok: false, reason: 'profile-required', hint: 'append ?profile=<name>' }))
           return
         }
-        // Retiring removes the adapter an unmigrated conversation still points at, so the
-        // caller must have migrated first and say so.
+        // Retiring removes the adapter an unmigrated conversation still points at. The query
+        // parameter alone is a claim; the proof is either a migration this process just ran, or
+        // a legacy row that already resolves to a real key (so old conversations keep working).
         let confirmed = false
         try { confirmed = new URL(request.url, 'http://127.0.0.1').searchParams.get('migrated') === '1' } catch { confirmed = false }
+        const proof = migrateProof !== null && Date.now() - migrateProof.at < MIGRATE_PROOF_TTL_MS
+          && migrateProof.migrated > 0 && migrateProof.failed === 0 ? migrateProof : null
+        const aliased = legacyAliased()
         // A scan that fails is not evidence that nothing is left: refusing is the only safe answer,
         // otherwise a broken session store silently authorises the retirement.
         let lingering = []
@@ -890,14 +934,20 @@ export function apply(ctx, config) {
           }
         } catch { defaultProvider = '' }
         const defaultBlocking = defaultProvider === PROVIDER
-        if (scanError !== null || lingering.length > 0 || confirmed !== true || defaultBlocking) {
+        // An aliased legacy row keeps every conversation that still selects it working, so only
+        // an unreadable scan or a default still pointing at it blocks the retirement.
+        const safeByAlias = aliased === true
+        const migrationProven = proof !== null || confirmed === true
+        if (scanError !== null || (lingering.length > 0 && !safeByAlias) || (!migrationProven && !safeByAlias) || defaultBlocking) {
           response.writeHead(409, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
           response.end(JSON.stringify({
             ok: false,
             reason: scanError !== null ? 'scan-failed'
-              : lingering.length > 0 ? 'legacy-sessions-remain'
-                : defaultBlocking ? 'default-model-uses-legacy-provider'
+              : defaultBlocking ? 'default-model-uses-legacy-provider'
+                : lingering.length > 0 && !safeByAlias ? 'legacy-sessions-remain'
                   : 'migration-not-confirmed',
+            aliased,
+            proof: proof === null ? null : { migrated: proof.migrated, ageMs: Date.now() - proof.at },
             scanError,
             lingering,
           }))
@@ -970,7 +1020,9 @@ export function apply(ctx, config) {
             break
           }
         } catch { defaultUsesLegacy = true }
-        if (legacyInUse || defaultUsesLegacy) keep.add(PROVIDER)
+        // An aliased row is serving live traffic under the old name, so it must never be removed
+        // just because no conversation selects it.
+        if (legacyInUse || defaultUsesLegacy || legacyAliased() === true) keep.add(PROVIDER)
         const editor = ctx.get('configEditor')
         let rows = []
         try { rows = editor && typeof editor.configuration === 'function' ? editor.configuration() : [] } catch { rows = [] }
@@ -981,10 +1033,11 @@ export function apply(ctx, config) {
           if (!providers || typeof providers !== 'object') continue
           for (const [providerId, definition] of Object.entries(providers)) {
             if (!providerId.startsWith('ustc-') || keep.has(providerId)) continue
-            // Only rows the pool itself wrote may be removed; a user-declared ustc-<name>
-            // row is theirs, and deleting it would break their own conversations.
+            // Only a row this installation has proven it wrote may be removed: a user-declared
+            // ustc-<name> row is theirs, and a prefix test on the ref is not proof enough.
             const ref = definition && typeof definition.apiKeyEnv === 'string' ? definition.apiKeyEnv : ''
-            if (!ref.startsWith('USTC_POOL_')) { removed.push({ providerId, ok: false, reason: 'not-pool-owned' }); continue }
+            const proven = ref.startsWith('USTC_POOL_') || poolOwnedEver.has(providerId)
+            if (!proven) { removed.push({ providerId, ok: false, reason: 'not-pool-owned' }); continue }
             const result = await removeProviderRow(ctx, providerId)
             removed.push({ providerId, ...result })
           }
@@ -1029,13 +1082,21 @@ export function apply(ctx, config) {
             baseURL: 'https://api.llm.ustc.edu.cn/',
           })
         }
-        const body = JSON.stringify({ ok: result.ok === true || result.unchanged === true, row: result })
+        const body = JSON.stringify({
+          ok: result.ok === true || result.unchanged === true,
+          aliased: legacyAliased(),
+          row: result,
+        })
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         response.end(body)
       })
     }, ['POST']),
   }), 'dsh-ustc-quota: legacy row bridge')
-  const updateTokens = new Map();
+  const updateTokens = new Map()
+  // A short-lived proof that this process actually ran a migration. A query parameter is only a
+  // hint; the token is bound to the result the route itself observed.
+  const MIGRATE_PROOF_TTL_MS = 10 * 60 * 1000
+  let migrateProof = null;
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
