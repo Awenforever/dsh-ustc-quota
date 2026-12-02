@@ -35,6 +35,7 @@ async function mount(t, options = {}) {
     sessions: options.sessions || [],
     defaultSelection: options.defaultSelection || { provider: 'deepseek-account', model: 'deepseek-v4' },
     savedSelections: [],
+    selectCalls: [],
     configThrows: options.configThrows === true,
     credentialStore: new Map(),
   }
@@ -73,16 +74,31 @@ async function mount(t, options = {}) {
       if (name === 'sessionController') {
         return {
           list: async () => ({ items: state.sessions }),
-          selectModel: async (sessionId, selection) => {
-            state.savedSelections.push(selection)
-            state.defaultSelection = selection
+          // The real controller takes one request object and rejects a selection whose provider
+          // does not exist or whose model the provider does not declare.
+          selectModel: async (request) => {
+            const sessionId = request && request.sessionId
+            const provider = request && request.provider
+            const model = request && request.model
+            if (typeof provider !== 'string' || provider === '') throw new Error('session/model-unavailable: provider=' + String(provider))
+            const row = providers.find((p) => p.id === provider)
+            if (row === undefined) throw new Error('session/model-unavailable: unknown provider ' + provider)
+            const models = (row.definition.models || []).map((m) => m.id)
+            if (!models.includes(model)) throw new Error('session/model-unavailable: ' + model)
+            state.selectCalls.push({ sessionId, provider, model })
+            // The host saves the selection as the new global default, and it does not wait.
+            void Promise.resolve().then(() => { state.defaultSelection = { provider, model } })
           },
         }
       }
       if (name === 'agentDefaultModel') {
         return {
           currentSelection: () => state.defaultSelection,
-          saveSelection: async (next) => { state.savedSelections.push(next); state.defaultSelection = next },
+          saveSelection: async (next) => {
+            state.savedSelections.push(next)
+            await Promise.resolve()
+            state.defaultSelection = next
+          },
         }
       }
       if (name === 'agents') return { get: () => ({ model: { current: () => null, select: async () => {} } }) }
@@ -156,6 +172,11 @@ test('a migration restores the default model it had to overwrite', async (t) => 
   assert.ok(parsed.migrated.length > 0, 'the legacy session must actually migrate: ' + reply.body)
   assert.equal(parsed.defaultRestored, true, 'the route must report the restore: ' + reply.body)
   assert.deepEqual(state.defaultSelection, { provider: 'deepseek-account', model: 'deepseek-v4' }, 'the user default must survive')
+  assert.equal(state.selectCalls.length > 0, true, 'selectModel must have been called')
+  for (const callRecord of state.selectCalls) {
+    assert.equal(typeof callRecord.provider, 'string', 'the provider must be a string, not undefined')
+    assert.ok(callRecord.provider.startsWith('ustc-'), 'the provider must be a pool row')
+  }
 })
 
 test('a row the HMR transaction rejected is retried until it lands', async (t) => {

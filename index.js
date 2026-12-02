@@ -270,7 +270,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '2.5.0';
+const PLUGIN_VERSION = '2.6.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -515,12 +515,21 @@ export function apply(ctx, config) {
         const providers = row.entry.options.config && row.entry.options.config.providers
         if (!providers || typeof providers !== 'object') continue
         const definition = providers[PROVIDER]
-        if (definition === undefined || definition === null) return false
+        // Keep looking: the alias may live in a later pi-ai row.
+        if (definition === undefined || definition === null) continue
         const ref = typeof definition.apiKeyEnv === 'string' ? definition.apiKeyEnv : ''
-        const base = typeof definition.baseURL === 'string' ? definition.baseURL : ''
-        return ref.startsWith('USTC_POOL_') && base.startsWith('https://api.llm.ustc.edu.cn')
+        if (!ref.startsWith('USTC_POOL_')) return false
+        let host = ''
+        try {
+          const parsed = new URL(typeof definition.baseURL === 'string' ? definition.baseURL : '')
+          if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '') return false
+          host = parsed.hostname
+        } catch { return false }
+        // Compare the parsed host: a startsWith test accepted a look-alike domain.
+        if (host !== 'api.llm.ustc.edu.cn') return false
+        return { ok: true, ref, models: new Set((Array.isArray(definition.models) ? definition.models : []).map((m) => m && m.id)) }
       }
-      return null
+      return false
     } catch { return null }
   }
 
@@ -772,6 +781,7 @@ export function apply(ctx, config) {
         const skipped = []
         let savedDefaultForRestore = null
         let defaultsForRestore = null
+        let restoreError = null
         try {
           if (!controller || typeof controller.list !== 'function' || typeof controller.selectModel !== 'function') {
             throw new Error('no-session-controller')
@@ -783,10 +793,13 @@ export function apply(ctx, config) {
           // be moved off the retired one.
           let pick = pickPoolKey(snapshot && snapshot.keys, null, allowedProviders)
           if (pick === null) {
+            // Same shape as pickPoolKey's return value: a bare string here made callers read
+            // pick.provider as undefined, and every session then failed model resolution.
             const first = [...allowedProviders].sort()[0]
-            pick = first === undefined ? null : first
+            pick = first === undefined ? null : { provider: first }
           }
-          if (pick === null) throw new Error('no-usable-key')
+          const pickProvider = pick !== null && typeof pick.provider === 'string' ? pick.provider : null
+          if (pickProvider === null) throw new Error('no-usable-key')
           // The host saves every selectModel as the new global default. Migrating a conversation
           // must not redirect the user's own default, so snapshot it and put it back.
           const defaults = ctx.get('agentDefaultModel')
@@ -815,11 +828,11 @@ export function apply(ctx, config) {
             try {
               await controller.selectModel({
                 sessionId,
-                provider: pick.provider,
+                provider: pickProvider,
                 model: selection.model || 'deepseek-flash',
                 ...(selection.reasoningEffort === null ? {} : { reasoningEffort: selection.reasoningEffort }),
               })
-              migrated.push({ sessionId, provider: pick.provider })
+              migrated.push({ sessionId, provider: pickProvider })
             } catch (error) {
               failed.push({ sessionId, reason: String(error && (error.message || error)).slice(0, 120) })
             }
@@ -844,14 +857,13 @@ export function apply(ctx, config) {
             }
           } catch (error) {
             defaultRestored = false
-            result.reason = 'default-restore-failed:' + String(error && (error.message || error)).slice(0, 80)
+            restoreError = 'default-restore-failed:' + String(error && (error.message || error)).slice(0, 80)
           }
         }
-        migrateProof = {
-          at: Date.now(),
-          migrated: migrated.length,
-          failed: failed.length,
-          skipped: skipped.length,
+        // Only a run that actually moved something proves anything; a later no-op must not erase
+        // the proof of an earlier successful migration.
+        if (migrated.length > 0 && failed.length === 0) {
+          migrateProof = { at: Date.now(), migrated: migrated.length, failed: 0, skipped: skipped.length }
         }
         const body = JSON.stringify({
           ok: failed.length === 0 && skipped.length === 0 && defaultRestored !== false,
@@ -859,6 +871,7 @@ export function apply(ctx, config) {
           failed,
           skipped,
           defaultRestored,
+          restoreError,
         })
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         response.end(body)
@@ -975,6 +988,7 @@ export function apply(ctx, config) {
         // otherwise a broken session store silently authorises the retirement.
         let lingering = []
         let scanError = null
+        const itemsForAlias = []
         try {
           const controller = ctx.get('sessionController')
           if (!controller || typeof controller.list !== 'function') throw new Error('no-session-controller')
@@ -991,7 +1005,10 @@ export function apply(ctx, config) {
               lingering.push({ sessionId: item.sessionId, reason: 'unreadable' })
               continue
             }
-            if (selection.provider === PROVIDER) lingering.push({ sessionId: item.sessionId, reason: 'legacy-provider' })
+            if (selection.provider === PROVIDER) {
+              lingering.push({ sessionId: item.sessionId, reason: 'legacy-provider' })
+              itemsForAlias.push({ sessionId: item.sessionId, selection })
+            }
           }
         } catch (error) {
           scanError = String(error && (error.message || error)).slice(0, 120)
@@ -1012,8 +1029,28 @@ export function apply(ctx, config) {
         const defaultBlocking = defaultProvider === PROVIDER
         // An aliased legacy row keeps every conversation that still selects it working, so only
         // an unreadable scan or a default still pointing at it blocks the retirement.
-        const safeByAlias = aliased === true
-        const migrationProven = proof !== null || confirmed === true
+        // An aliased row only keeps old conversations working if its credential still resolves and
+        // it declares the models those conversations ask for; otherwise retirement is what breaks
+        // them, and the check has to say so.
+        let aliasModelsOk = false
+        let aliasCredentialOk = false
+        if (aliased !== null && aliased !== false && typeof aliased === 'object') {
+          try {
+            const store = ctx.get('credentials')
+            const resolved = store && typeof store.resolve === 'function' ? await store.resolve(aliased.ref) : null
+            aliasCredentialOk = resolved !== null && resolved !== undefined
+              && !(typeof resolved.value === 'string' && resolved.value === '')
+          } catch { aliasCredentialOk = false }
+          const wanted = new Set()
+          for (const item of itemsForAlias) {
+            if (item && item.selection && typeof item.selection.model === 'string') wanted.add(item.selection.model)
+          }
+          aliasModelsOk = aliased.models instanceof Set && [...wanted].every((id) => aliased.models.has(id))
+        }
+        const safeByAlias = aliasCredentialOk && aliasModelsOk
+        // A query parameter is a claim, not proof: only a migration this process just performed
+        // (or an aliased row, which keeps old conversations working) authorises retirement.
+        const migrationProven = proof !== null
         if (scanError !== null || (lingering.length > 0 && !safeByAlias) || (!migrationProven && !safeByAlias) || defaultBlocking) {
           response.writeHead(409, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
           response.end(JSON.stringify({
@@ -1047,7 +1084,8 @@ export function apply(ctx, config) {
         }
         const result = retireManager(profile)
         const errors = Array.isArray(result.errors) ? result.errors : []
-        const ok = errors.length === 0 && (result.manifest || result.patch || result.nodeModules)
+        const ok = errors.length === 0
+        if (ok) migrateProof = null
         response.writeHead(ok ? 200 : 500, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         response.end(JSON.stringify({ ok, ...result }))
       })
@@ -1099,7 +1137,9 @@ export function apply(ctx, config) {
         } catch { defaultUsesLegacy = true }
         // An aliased row is serving live traffic under the old name, so it must never be removed
         // just because no conversation selects it.
-        if (legacyInUse || defaultUsesLegacy || legacyAliased() === true) keep.add(PROVIDER)
+        const aliasInfo = legacyAliased()
+        const aliasUsable = aliasInfo !== null && aliasInfo !== false && typeof aliasInfo === 'object'
+        if (legacyInUse || defaultUsesLegacy || aliasUsable) keep.add(PROVIDER)
         const editor = ctx.get('configEditor')
         let rows = []
         try { rows = editor && typeof editor.configuration === 'function' ? editor.configuration() : [] } catch { rows = [] }

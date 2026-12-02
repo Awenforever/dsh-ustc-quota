@@ -148,37 +148,35 @@ export function findProfile(root = defaultProfilesRoot()) {
 }
 
 export function retireManager(profileDir) {
-  const result = { profile: profileDir, manifest: false, patch: false, nodeModules: false, backups: [], errors: [] }
+  const result = { profile: profileDir, manifest: false, patch: false, nodeModules: false, backups: [], errors: [], changed: false }
   if (typeof profileDir !== 'string' || !existsSync(profileDir)) return result
   const backupDir = join(profileDir, 'backups', 'retire-manager-' + stamp())
-  mkdirSync(backupDir, { recursive: true })
+  // A backups path that is a file must surface as an error, not as an uncaught throw.
+  try { mkdirSync(backupDir, { recursive: true }) } catch (error) {
+    result.errors.push('backups:' + String(error && (error.message || error)).slice(0, 120))
+    return result
+  }
   const manifestPath = join(profileDir, 'package.json')
   const patchPath = join(profileDir, 'cordis.patch.yml')
+
+  // The patch is cleaned first: removing the package while the patch still names it leaves the
+  // profile pointing at a directory that no longer exists.
+  let patchText = null
   try {
-    const text = readFileSync(manifestPath, 'utf8')
-    const next = stripManifest(text)
-    if (next !== null) {
-      const backup = join(backupDir, 'package.json')
-      writeFileSync(backup, text, 'utf8')
-      result.backups.push(backup)
-      writeAtomic(manifestPath, next)
-      JSON.parse(readFileSync(manifestPath, 'utf8'))
-      result.manifest = true
-    }
-  } catch (error) { result.errors.push('manifest:' + String(error && (error.message || error)).slice(0, 120)) }
-  try {
-    const text = readFileSync(patchPath, 'utf8')
-    const next = stripPatchEntry(text)
-    if (next !== null) {
+    patchText = readFileSync(patchPath, 'utf8')
+    const next = stripPatchEntry(patchText)
+    if (next === null) {
+      // "Not found" is only success when the text really has no entry for the manager: a shape
+      // this stripper cannot parse must not be reported as nothing to do.
+      if (patchText.includes(MANAGER_ENTRY_ID)) throw new Error('unsupported-patch-shape')
+    } else {
       const backup = join(backupDir, 'cordis.patch.yml')
-      writeFileSync(backup, text, 'utf8')
+      writeFileSync(backup, patchText, 'utf8')
       result.backups.push(backup)
-      // Validate the text before touching the file: refusing after the write leaves a broken
-      // patch behind, which is worse than not acting.
-      if (String(next).includes('ustc-provider-manager')) throw new Error('patch still references the manager')
+      if (String(next).includes(MANAGER_ENTRY_ID)) throw new Error('patch still references the manager')
       writeAtomic(patchPath, next)
       if (readFileSync(patchPath, 'utf8') !== next) {
-        writeAtomic(patchPath, text)
+        writeAtomic(patchPath, patchText)
         throw new Error('patch write did not round-trip')
       }
       result.patch = true
@@ -189,13 +187,46 @@ export function retireManager(profileDir) {
       result.errors.push('patch:' + String(error && (error.message || error)).slice(0, 120))
     }
   }
+  // A patch failure must abort before the package is moved: that combination leaves a manifest
+  // and a patch that disagree, which is the one state the next start cannot recover from.
+  if (result.errors.length > 0) return result
+
+  let manifestText = null
+  try {
+    manifestText = readFileSync(manifestPath, 'utf8')
+    const next = stripManifest(manifestText)
+    if (next !== null) {
+      const backup = join(backupDir, 'package.json')
+      writeFileSync(backup, manifestText, 'utf8')
+      result.backups.push(backup)
+      writeAtomic(manifestPath, next)
+      JSON.parse(readFileSync(manifestPath, 'utf8'))
+      result.manifest = true
+    }
+  } catch (error) {
+    // Roll the manifest back: a half-written profile cannot start.
+    if (manifestText !== null) {
+      try { writeAtomic(manifestPath, manifestText) } catch { /* best effort */ }
+    }
+    result.errors.push('manifest:' + String(error && (error.message || error)).slice(0, 120))
+    return result
+  }
+
   try {
     const dir = join(profileDir, 'node_modules', MANAGER_PACKAGE)
     if (existsSync(dir) && statSync(dir).isDirectory()) {
       renameSync(dir, join(backupDir, 'dsh-ustc-provider-manager'))
       result.nodeModules = true
     }
-  } catch (error) { result.errors.push('node_modules:' + String(error && (error.message || error)).slice(0, 120)) }
+  } catch (error) {
+    result.errors.push('node_modules:' + String(error && (error.message || error)).slice(0, 120))
+    // Put the declaration back so the package it points at still matches the manifest.
+    if (manifestText !== null && result.manifest === true) {
+      try { writeAtomic(manifestPath, manifestText) } catch { /* best effort */ }
+      result.manifest = false
+    }
+  }
+  result.changed = result.manifest || result.patch || result.nodeModules
   return result
 }
 
