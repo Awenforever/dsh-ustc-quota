@@ -285,6 +285,8 @@ export function registerPoolApi(ctx, options) {
     if (body === null || typeof body !== 'object') { json(response, { ok: false, reason: 'invalid-body' }, 400); return }
     const id = typeof body.id === 'string' ? body.id : ''
     if (id === '') { json(response, { ok: false, reason: 'id-required' }, 400); return }
+    const storedNow = await readKeysState()
+    if (storedNow.ok === false) { json(response, { ok: false, reason: 'store-' + storedNow.reason }, 503); return }
     const current = await list()
     const target = current.find((key) => key.id === id)
     if (target === undefined) { json(response, { ok: false, reason: 'unknown-key' }, 404); return }
