@@ -23,3 +23,21 @@ test('the patch entry and its block are removed', () => {
   assert.ok(next.includes('- id: after'))
   assert.ok(!next.includes('ustc-provider-manager'))
 })
+
+test('the patch entry is removed in the shapes the profile actually uses', () => {
+  const cases = [
+    '- id: ustc-provider-manager\n  config:\n    keys: []\n- id: after\n',
+    'x\n- id: ustc-provider-manager',
+    '- id: "ustc-provider-manager"\n  config: {}\n',
+    '-   id: ustc-provider-manager\n    config: {}\n',
+    '- name: dsh-ustc-provider-manager\n  config: {}\n',
+    '- id: ustc-provider-manager # legacy\n  config: {}\n',
+    '- id: ustc-provider-manager\n\n  config:\n    keys: []\n',
+  ]
+  for (const text of cases) {
+    const out = stripPatchEntry(text)
+    assert.ok(out !== null, 'must detect: ' + JSON.stringify(text))
+    assert.ok(!out.includes('ustc-provider-manager'), 'must remove: ' + JSON.stringify(out))
+  }
+  assert.equal(stripPatchEntry('- id: other\n  config: {}\n'), null)
+})

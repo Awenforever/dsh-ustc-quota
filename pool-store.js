@@ -4,7 +4,7 @@
 // restart discarded, which silently emptied the pool. A small JSON file next to the host's
 // home is boring and survives restarts.
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -57,5 +57,41 @@ export function writeKeys(keys) {
     return { ok: true, file }
   } catch (error) {
     return { ok: false, reason: String(error && (error.message || error)).slice(0, 160) }
+  }
+}
+
+/**
+ * Run a read-modify-write of the key list under an exclusive lock file.
+ *
+ * Two DSH processes (or two profiles sharing DSH_HOME) can add keys at the same time; without
+ * a lock the later writer silently replaces the earlier one's list, because the whole file is
+ * rewritten. The lock is a sibling file created with O_EXCL and retried briefly.
+ */
+export function withKeyLock(task, options = {}) {
+  const file = keysFilePath() + '.lock'
+  const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 2000
+  const started = Date.now()
+  let handle = null
+  for (;;) {
+    try {
+      handle = openSync(file, 'wx')
+      break
+    } catch (error) {
+      const code = error && error.code ? error.code : ''
+      if (code !== 'EEXIST') return { ok: false, reason: 'lock-unavailable:' + code, value: null }
+      // A crashed writer leaves the lock behind; treat a stale one as reclaimable.
+      try {
+        if (Date.now() - statSync(file).mtimeMs > 15000) { try { unlinkSync(file) } catch { /* ignore */ } }
+      } catch { /* ignore */ }
+      if (Date.now() - started > timeoutMs) return { ok: false, reason: 'lock-timeout', value: null }
+      const until = Date.now() + 25
+      while (Date.now() < until) { /* tiny spin; no timers in a lock helper */ }
+    }
+  }
+  try {
+    return { ok: true, reason: 'ok', value: task() }
+  } finally {
+    try { closeSync(handle) } catch { /* ignore */ }
+    try { unlinkSync(file) } catch { /* ignore */ }
   }
 }

@@ -3,7 +3,7 @@
 // The pool is no longer a proxy: a key is "using it" means the conversation selected the
 // native provider row this module writes. These routes only maintain that list.
 
-import { readKeys as readStoredKeys, writeKeys as writeStoredKeys } from './pool-store.js'
+import { readKeys as readStoredKeys, withKeyLock, writeKeys as writeStoredKeys } from './pool-store.js'
 import {
   PI_AI_PLUGIN,
   RESERVED_KEY_IDS,
@@ -52,16 +52,36 @@ export function idForLabel(label) {
 
 /** Persist the key list to the plugin's own store. */
 export async function persistKeys(ctx, mutate) {
-  const current = readStoredKeys()
-  // Never rewrite a file we could not read: that would replace every key with the mutation
-  // result and lose the credential refs the user already had.
-  if (current.ok === false) return { ok: false, reason: 'store-' + current.reason }
-  const base = current.keys
-  const next = mutate(base.map((key) => Object.assign({}, key)))
-  if (!Array.isArray(next)) return { ok: false, reason: 'mutation did not return a key list' }
-  const written = writeStoredKeys(next)
-  if (written.ok !== true) return { ok: false, reason: written.reason }
-  return { ok: true, keys: next }
+  const locked = withKeyLock(() => {
+    const current = readStoredKeys()
+    if (current.ok === false) return { ok: false, reason: 'store-' + current.reason }
+    const next = mutate(current.keys.map((key) => Object.assign({}, key)))
+    if (!Array.isArray(next)) return { ok: false, reason: 'mutation did not return a key list' }
+    const written = writeStoredKeys(next)
+    if (written.ok !== true) return { ok: false, reason: written.reason }
+    return { ok: true, keys: next }
+  })
+  if (locked.ok !== true) return { ok: false, reason: locked.reason }
+  return locked.value
+}
+
+/** Which provider row (other than `allowRow`) already points at this credential ref. */
+export function credentialOwner(ctx, ref, allowRow) {
+  try {
+    const editor = ctx.get('configEditor')
+    if (!editor || typeof editor.configuration !== 'function') return null
+    for (const row of editor.configuration()) {
+      if (!row || !row.entry || !row.entry.options || row.entry.options.name !== PI_AI_PLUGIN) continue
+      const providers = row.entry.options.config && row.entry.options.config.providers
+      if (!providers || typeof providers !== 'object') continue
+      for (const [providerId, definition] of Object.entries(providers)) {
+        if (providerId === allowRow) continue
+        const owner = definition && typeof definition.apiKeyEnv === 'string' ? definition.apiKeyEnv : ''
+        if (owner === ref) return providerId
+      }
+    }
+    return null
+  } catch { return null }
 }
 
 export function registerPoolApi(ctx, options) {
@@ -101,15 +121,32 @@ export function registerPoolApi(ctx, options) {
     const ref = refFor(label)
     const store = ctx.get('credentials')
     if (!store || typeof store.set !== 'function') { json(response, { ok: false, reason: 'credentials-unavailable' }, 503); return }
+    // Refuse to silently overwrite a credential another provider already uses: the user may be
+    // managing that ref by hand, and a rename would strand their provider row.
+    const occupiedBy = credentialOwner(ctx, ref, 'ustc-' + id)
+    if (occupiedBy !== null && body.overwrite !== true) {
+      json(response, { ok: false, reason: 'credential-in-use', owner: occupiedBy }, 409)
+      return
+    }
     try { await store.set(ref, secret) } catch { json(response, { ok: false, reason: 'credential-write-failed' }, 500); return }
     const persisted = await persistKeys(ctx, (keys) => {
       const rest = keys.filter((key) => String(key.id) !== id && String(key.credential) !== ref)
       rest.push({ id, label, credential: ref })
       return rest
     })
-    if (persisted.ok !== true) { json(response, { ok: false, reason: persisted.reason }, 500); return }
+    const rollback = async () => {
+      try { if (typeof store.unset === 'function') await store.unset(ref) } catch { /* best effort */ }
+    }
+    if (persisted.ok !== true) { await rollback(); json(response, { ok: false, reason: persisted.reason }, 500); return }
     const row = await syncKeyRow(ctx, { id, label, ref })
-    if (row.ok !== true) { json(response, { ok: false, reason: row.reason, key: { id, label, credential: ref } }, 500); return }
+    if (row.ok !== true) {
+      // Undo the list entry and the secret so a failed save cannot leave a key that the pool
+      // advertises but no provider row serves.
+      await persistKeys(ctx, (keys) => keys.filter((key) => String(key.id) !== id))
+      await rollback()
+      json(response, { ok: false, reason: row.reason, key: { id, label, credential: ref } }, 500)
+      return
+    }
     changed()
     json(response, { ok: true, key: { id, label, credential: ref } })
   }

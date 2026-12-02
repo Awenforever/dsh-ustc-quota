@@ -128,6 +128,23 @@ const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
  * loopback interface must not read the snapshot or trigger an update (DNS rebinding), and
  * another machine must not borrow the loopback Host name.
  */
+/**
+ * Whether a request came from a page served by this very origin.
+ *
+ * Comparing only the host let any other loopback page (another port) drive the destructive
+ * routes; the port is part of the origin, so it must match too.
+ */
+function originAllowed(rawOrigin, rawHost, protocol) {
+  if (typeof rawOrigin !== 'string' || rawOrigin === '' || rawOrigin === 'null') return false
+  let origin
+  try { origin = new URL(rawOrigin) } catch { return false }
+  if (typeof rawHost !== 'string' || rawHost === '') return false
+  const originPort = origin.port !== '' ? origin.port : (origin.protocol === 'https:' ? '443' : '80')
+  const hostPort = rawHost.includes(':') ? rawHost.slice(rawHost.lastIndexOf(':') + 1) : ''
+  if (origin.host.toLowerCase() !== rawHost.toLowerCase()) return false
+  return originPort === hostPort && (protocol === undefined || origin.protocol === protocol)
+}
+
 export function guardRequest(request) {
   const raw = request && request.headers ? request.headers.host : ''
   if (typeof raw !== 'string' || raw === '') return 'untrusted-host'
@@ -167,7 +184,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '2.0.6';
+const PLUGIN_VERSION = '2.0.7';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -407,6 +424,7 @@ export function apply(ctx, config) {
         const controller = ctx.get('sessionController')
         const migrated = []
         const failed = []
+        const skipped = []
         try {
           if (!controller || typeof controller.list !== 'function' || typeof controller.selectModel !== 'function') {
             throw new Error('no-session-controller')
@@ -423,9 +441,15 @@ export function apply(ctx, config) {
             : Array.isArray(envelope) ? envelope : []
           for (const item of items) {
             const selection = agentSelection(item && item.sessionId ? item.sessionId : null) || readSelection(item && item.projections)
-            if (selection === null || selection.provider !== 'ustc-lb') continue
             const sessionId = item && item.sessionId ? item.sessionId : null
             if (sessionId === null) continue
+            if (selection === null) {
+              // An unreadable selection is not proof the conversation is safe: retiring the old
+              // row now would break its next turn. Report it so the caller can refuse to retire.
+              skipped.push({ sessionId, reason: 'selection-unreadable' })
+              continue
+            }
+            if (selection.provider !== 'ustc-lb') continue
             try {
               await controller.selectModel({
                 sessionId,
@@ -441,7 +465,7 @@ export function apply(ctx, config) {
         } catch (error) {
           failed.push({ reason: String(error && (error.message || error)).slice(0, 160) })
         }
-        const body = JSON.stringify({ ok: failed.length === 0, migrated, failed })
+        const body = JSON.stringify({ ok: failed.length === 0 && skipped.length === 0, migrated, failed, skipped })
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         response.end(body)
       })()
@@ -476,7 +500,22 @@ export function apply(ctx, config) {
             content: [{ type: 'text', text: probeText }],
           }, new AbortController().signal)
           result.accepted = accepted !== null && accepted !== undefined
-          result.ok = true
+          // Accepted only means "queued". A probe that reports success before the turn runs is
+          // exactly how a broken pool looks healthy, so wait for the agent to go idle and report
+          // what actually happened.
+          const agents = ctx.get('agents')
+          const deadline = Date.now() + 90_000
+          let state = 'unknown'
+          while (Date.now() < deadline) {
+            const agent = agents && typeof agents.get === 'function' ? agents.get(sessionId) : null
+            if (agent === null || agent === undefined) break
+            state = typeof agent.status === 'string' ? agent.status : 'unknown'
+            if (state !== 'running') break
+            await new Promise((resolve) => setTimeout(resolve, 1000))
+          }
+          result.state = state
+          result.last = lastCall !== null && lastCall.sessionId === sessionId ? lastCall : null
+          result.ok = result.accepted && (state === 'idle' || state === 'unknown')
         } catch (error) {
           result.reason = String(error && (error.message || error)).slice(0, 160)
         }
@@ -501,6 +540,28 @@ export function apply(ctx, config) {
         if (profile === null) {
           response.writeHead(400, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
           response.end(JSON.stringify({ ok: false, reason: 'profile-required', hint: 'append ?profile=<name>' }))
+          return
+        }
+        // Retiring removes the adapter an unmigrated conversation still points at, so the
+        // caller must have migrated first and say so.
+        let confirmed = false
+        try { confirmed = new URL(request.url, 'http://127.0.0.1').searchParams.get('migrated') === '1' } catch { confirmed = false }
+        let lingering = []
+        try {
+          const controller = ctx.get('sessionController')
+          if (controller && typeof controller.list === 'function') {
+            const listed = await controller.list(undefined)
+            const envelope = listed && typeof listed === 'object' && listed.items !== undefined ? listed.items : listed
+            const items = Array.isArray(envelope) ? envelope : []
+            for (const item of items) {
+              const selection = agentSelection(item && item.sessionId ? item.sessionId : null) || readSelection(item && item.projections)
+              if (selection !== null && selection.provider === PROVIDER) lingering.push(item.sessionId)
+            }
+          }
+        } catch { lingering = [] }
+        if (lingering.length > 0 || confirmed !== true) {
+          response.writeHead(409, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          response.end(JSON.stringify({ ok: false, reason: lingering.length > 0 ? 'legacy-sessions-remain' : 'migration-not-confirmed', lingering }))
           return
         }
         const result = retireManager(profile)

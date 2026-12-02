@@ -10,6 +10,15 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 export const MANAGER_PACKAGE = 'dsh-ustc-provider-manager'
+/** The patch entry id: profiles use the short form while package.json uses the scoped name. */
+export const MANAGER_ENTRY_ID = 'ustc-provider-manager'
+
+/** Write a file atomically: temp in the same directory, then rename over the target. */
+function writeAtomic(path, text) {
+  const tmp = path + '.tmp-' + process.pid
+  writeFileSync(tmp, text, 'utf8')
+  renameSync(tmp, path)
+}
 
 function stamp() {
   const now = new Date()
@@ -46,10 +55,45 @@ export function stripManifest(text) {
   return changed ? JSON.stringify(parsed, null, 2) + '\n' : null
 }
 
-/** Remove the manager's entry (and its indented block) from a patch document. */
+/**
+ * Remove the manager's entry (and its indented block) from a patch document.
+ *
+ * A YAML parser would be ideal, but the patch is a hand-edited list and the plugin ships no
+ * parser; so this walks the document line by line, recognises an entry whose id or name names
+ * the manager, and drops that entry's whole block (including blank lines and nested items).
+ */
 export function stripPatchEntry(text) {
-  const pattern = /^- id: ustc-provider-manager\r?\n(?:[ \t]+.*\r?\n)*/m
-  return pattern.test(text) ? text.replace(pattern, '') : null
+  const lines = String(text).split(/\r?\n/)
+  const out = []
+  let removed = false
+  let dropping = false
+  const namesManager = (line) => {
+    // Accept "- id: x", "-   id: x", "  id: x", quoted values and trailing comments.
+    const id = /^\s*(?:-\s+)?(?:id|name):\s*['"]?([^'"\s#]+)['"]?/.exec(line)
+    if (id === null) return false
+    const value = id[1]
+    return value === MANAGER_PACKAGE || value === MANAGER_ENTRY_ID || value.endsWith('/' + MANAGER_ENTRY_ID)
+  }
+  for (const line of lines) {
+    const isEntryStart = /^\s*-(\s|$)/.test(line) || /^\s*[A-Za-z0-9_-]+:\s*/.test(line)
+    if (dropping) {
+      // Continue inside the entry while the line is indented or blank; a new top-level entry or
+      // a non-indented key ends it.
+      if (line.trim() === '' || /^\s+/.test(line)) continue
+      dropping = false
+    }
+    if (namesManager(line)) {
+      // Keep the leading "- " only when the id/name is its own line; drop the whole entry.
+      dropping = true
+      removed = true
+      continue
+    }
+    if (isEntryStart) { /* fallthrough */ }
+    out.push(line)
+  }
+  if (!removed) return null
+  const joined = out.join('\n')
+  return joined.endsWith('\n') ? joined : joined + '\n'
 }
 
 /**
@@ -91,7 +135,7 @@ export function findProfile(root = join(homedir(), '.dsh', 'profiles')) {
 }
 
 export function retireManager(profileDir) {
-  const result = { profile: profileDir, manifest: false, patch: false, nodeModules: false, backups: [] }
+  const result = { profile: profileDir, manifest: false, patch: false, nodeModules: false, backups: [], errors: [] }
   if (typeof profileDir !== 'string' || !existsSync(profileDir)) return result
   const backupDir = join(profileDir, 'backups', 'retire-manager-' + stamp())
   mkdirSync(backupDir, { recursive: true })
@@ -104,10 +148,11 @@ export function retireManager(profileDir) {
       const backup = join(backupDir, 'package.json')
       writeFileSync(backup, text, 'utf8')
       result.backups.push(backup)
-      writeFileSync(manifestPath, next, 'utf8')
+      writeAtomic(manifestPath, next)
+      JSON.parse(readFileSync(manifestPath, 'utf8'))
       result.manifest = true
     }
-  } catch { /* leave the manifest alone on any error */ }
+  } catch (error) { result.errors.push('manifest:' + String(error && (error.message || error)).slice(0, 120)) }
   try {
     const text = readFileSync(patchPath, 'utf8')
     const next = stripPatchEntry(text)
@@ -115,17 +160,18 @@ export function retireManager(profileDir) {
       const backup = join(backupDir, 'cordis.patch.yml')
       writeFileSync(backup, text, 'utf8')
       result.backups.push(backup)
-      writeFileSync(patchPath, next, 'utf8')
+      writeAtomic(patchPath, next)
+      if (!existsSync(patchPath)) throw new Error('patch write vanished')
       result.patch = true
     }
-  } catch { /* leave the patch alone on any error */ }
+  } catch (error) { result.errors.push('patch:' + String(error && (error.message || error)).slice(0, 120)) }
   try {
     const dir = join(profileDir, 'node_modules', MANAGER_PACKAGE)
     if (existsSync(dir) && statSync(dir).isDirectory()) {
       renameSync(dir, join(backupDir, 'dsh-ustc-provider-manager'))
       result.nodeModules = true
     }
-  } catch { /* keep the copy if it cannot be moved */ }
+  } catch (error) { result.errors.push('node_modules:' + String(error && (error.message || error)).slice(0, 120)) }
   return result
 }
 
