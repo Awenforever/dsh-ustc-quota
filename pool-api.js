@@ -26,7 +26,9 @@ function readBody(request) {
     request.on('data', (chunk) => {
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8')
       bytes += buffer.length
-      if (bytes > MAX_BODY) { finish(null); return }
+      // Stop buffering once the cap is passed: a local caller could otherwise keep the process
+      // holding an arbitrarily large body after we already refused it.
+      if (bytes > MAX_BODY) { chunks.length = 0; finish(null); return }
       chunks.push(buffer)
     })
     request.on('end', () => {
@@ -34,6 +36,17 @@ function readBody(request) {
       try { finish(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')) } catch { finish(null) }
     })
     request.on('error', () => { clearTimeout(timer); finish(null) })
+  })
+}
+
+/** Never let a rejected handler reach the process: the host treats that as fatal. */
+function catchAsync(response, promise) {
+  Promise.resolve(promise).catch((error) => {
+    try {
+      if (response.writableEnded || response.destroyed) return
+      if (!response.headersSent) response.writeHead(500, { 'content-type': 'application/json; charset=utf-8' })
+      response.end(JSON.stringify({ ok: false, reason: 'internal', detail: String(error && (error.message || error)).slice(0, 160) }))
+    } catch { /* socket gone */ }
   })
 }
 
@@ -52,11 +65,14 @@ export function idForLabel(label) {
 }
 
 /** Persist the key list to the plugin's own store. */
-export async function persistKeys(ctx, mutate) {
+export async function persistKeys(ctx, mutate, seed = null) {
   const locked = withKeyLock(() => {
     const current = readStoredKeys()
     if (current.ok === false) return { ok: false, reason: 'store-' + current.reason }
-    const next = mutate(current.keys.map((key) => Object.assign({}, key)))
+    // The first save must start from what the plugin config already declared, otherwise those
+    // keys vanish from the pool (and their rows get cleaned away) the moment the file appears.
+    const base35 = current.reason === 'absent' && Array.isArray(seed) && seed.length > 0 ? seed : current.keys
+    const next = mutate(base35.map((key) => Object.assign({}, key)))
     if (!Array.isArray(next)) return { ok: false, reason: 'mutation did not return a key list' }
     const written = writeStoredKeys(next)
     if (written.ok !== true) return { ok: false, reason: written.reason }
@@ -88,6 +104,7 @@ export function credentialOwner(ctx, ref, allowRow) {
 export function registerPoolApi(ctx, options) {
   const base = options && typeof options.routeBase === 'string' ? options.routeBase : '/plugins/dsh-ustc-quota'
   const readKeys = options && typeof options.readKeys === 'function' ? options.readKeys : () => []
+  const seedKeys = options && typeof options.seedKeys === 'function' ? options.seedKeys : () => []
   const changed = options && typeof options.onChange === 'function' ? options.onChange : () => {}
   // The host does not authenticate plugin routes, so every management route repeats the same
   // Host/peer check and a method whitelist: without it any loopback page could add or delete keys.
@@ -138,21 +155,34 @@ export function registerPoolApi(ctx, options) {
       json(response, { ok: false, reason: 'credential-in-use', owner: occupiedBy }, 409)
       return
     }
+    // Remember the previous state before the first destructive step.
+    let previousSecret = null
+    try {
+      if (store && typeof store.resolve === 'function') {
+        const current = await store.resolve(ref)
+        const value = current && typeof current.value === 'string' ? current.value : null
+        if (value !== null && value !== '') previousSecret = value
+      }
+    } catch { previousSecret = null }
+    const previousKeys = readStoredKeys().ok === true ? readStoredKeys().keys : []
     try { await store.set(ref, secret) } catch { json(response, { ok: false, reason: 'credential-write-failed' }, 500); return }
     const persisted = await persistKeys(ctx, (keys) => {
       const rest = keys.filter((key) => String(key.id) !== id && String(key.credential) !== ref)
       rest.push({ id, label, credential: ref })
       return rest
-    })
+    }, seedKeys())
+    // A failed save must restore what was there: removing the entry and unsetting the ref would
+    // destroy a working key while the user only tried to update it.
     const rollback = async () => {
-      try { if (typeof store.unset === 'function') await store.unset(ref) } catch { /* best effort */ }
+      try {
+        if (previousSecret !== null) await store.set(ref, previousSecret)
+        else if (typeof store.unset === 'function') await store.unset(ref)
+      } catch { /* best effort */ }
+      try { await persistKeys(ctx, () => previousKeys) } catch { /* best effort */ }
     }
     if (persisted.ok !== true) { await rollback(); json(response, { ok: false, reason: persisted.reason }, 500); return }
     const row = await syncKeyRow(ctx, { id, label, ref })
     if (row.ok !== true) {
-      // Undo the list entry and the secret so a failed save cannot leave a key that the pool
-      // advertises but no provider row serves.
-      await persistKeys(ctx, (keys) => keys.filter((key) => String(key.id) !== id))
       await rollback()
       json(response, { ok: false, reason: row.reason, key: { id, label, credential: ref } }, 500)
       return
@@ -174,7 +204,9 @@ export function registerPoolApi(ctx, options) {
     // An adopted key can live on a row the plugin did not write (apiKeyEnv: USTC_API_KEY), and
     // syncKeyRow leaves those alone; removing it explicitly is the only way to honour the delete.
     let row = await syncKeyRow(ctx, { id, label: target.label, ref: target.credential, remove: true })
-    if (row.ok !== true || row.keep === true) {
+    // An adopted key usually sits on a row the plugin did not write, and syncKeyRow deliberately
+    // leaves user rows alone. Deleting the key means deleting that row, so force it here.
+    if (row.ok !== true || row.keep === true || row.unchanged === true) {
       const forced = await removeProviderRow(ctx, 'ustc-' + id)
       row = Object.assign({}, row, { forced: forced.ok === true, forcedReason: forced.reason })
     }
@@ -241,8 +273,16 @@ export function registerPoolApi(ctx, options) {
     if (adopted.length > 0) {
       const persisted = await persistKeys(ctx, (keys) => keys.concat(adopted))
       if (persisted.ok !== true) { json(response, { ok: false, reason: persisted.reason }, 500); return }
-      for (const key of adopted) await syncKeyRow(ctx, { id: key.id, label: key.label, ref: key.credential })
+      const rowFailures = []
+      for (const key of adopted) {
+        const result = await syncKeyRow(ctx, { id: key.id, label: key.label, ref: key.credential })
+        if (result.ok !== true && result.unchanged !== true) rowFailures.push({ id: key.id, reason: result.reason })
+      }
       changed()
+      if (rowFailures.length > 0) {
+        json(response, { ok: false, reason: 'row-write-failed', adopted: adopted.map((key) => key.id), rowFailures }, 500)
+        return
+      }
     }
     json(response, { ok: true, adopted: adopted.map((key) => key.id) })
   }
@@ -250,24 +290,24 @@ export function registerPoolApi(ctx, options) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: base + '/keys',
-    handler: gate(['GET'], (request, response) => { void (async () => json(response, { ok: true, keys: await list() }))() }),
+    handler: gate(['GET'], (request, response) => { catchAsync(response, (async () => json(response, { ok: true, keys: await list() }))()) }),
   }), 'dsh-ustc-quota: key list')
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: base + '/key',
-    handler: gate(['POST'], (request, response) => { void saveKey(request, response) }),
+    handler: gate(['POST'], (request, response) => { catchAsync(response, saveKey(request, response)) }),
   }), 'dsh-ustc-quota: key save')
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: base + '/key/delete',
-    handler: gate(['POST'], (request, response) => { void deleteKey(request, response) }),
+    handler: gate(['POST'], (request, response) => { catchAsync(response, deleteKey(request, response)) }),
   }), 'dsh-ustc-quota: key delete')
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: base + '/key/import',
-    handler: gate(['POST'], (request, response) => { void importKeys(request, response) }),
+    handler: gate(['POST'], (request, response) => { catchAsync(response, importKeys(request, response)) }),
   }), 'dsh-ustc-quota: key import')
 }

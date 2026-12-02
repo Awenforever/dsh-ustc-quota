@@ -64,9 +64,10 @@ export function stripManifest(text) {
  */
 export function stripPatchEntry(text) {
   const lines = String(text).split(/\r?\n/)
-  const out = []
-  let removed = false
-  let dropping = false
+  const indentOf = (line) => {
+    const m = /^[ \t]*/.exec(line)
+    return m === null ? 0 : m[0].length
+  }
   const namesManager = (line) => {
     // Accept "- id: x", "-   id: x", "  id: x", quoted values and trailing comments.
     const id = /^\s*(?:-\s+)?(?:id|name):\s*['"]?([^'"\s#]+)['"]?/.exec(line)
@@ -74,21 +75,24 @@ export function stripPatchEntry(text) {
     const value = id[1]
     return value === MANAGER_PACKAGE || value === MANAGER_ENTRY_ID || value.endsWith('/' + MANAGER_ENTRY_ID)
   }
+  const out = []
+  let removed = false
+  let skipUntilIndent = null
   for (const line of lines) {
-    const isEntryStart = /^\s*-(\s|$)/.test(line) || /^\s*[A-Za-z0-9_-]+:\s*/.test(line)
-    if (dropping) {
-      // Continue inside the entry while the line is indented or blank; a new top-level entry or
-      // a non-indented key ends it.
-      if (line.trim() === '' || /^\s+/.test(line)) continue
-      dropping = false
+    const indent = indentOf(line)
+    if (skipUntilIndent !== null) {
+      // Keep dropping while the line is blank, or deeper than the entry that named the manager.
+      if (line.trim() === '') continue
+      if (indent > skipUntilIndent) continue
+      skipUntilIndent = null
     }
     if (namesManager(line)) {
-      // Keep the leading "- " only when the id/name is its own line; drop the whole entry.
-      dropping = true
       removed = true
+      // The entry's own block is everything indented deeper than this line. A sibling entry at
+      // the same indent (the usual shape inside `- insert:`) must be kept.
+      skipUntilIndent = indent
       continue
     }
-    if (isEntryStart) { /* fallthrough */ }
     out.push(line)
   }
   if (!removed) return null
@@ -161,7 +165,10 @@ export function retireManager(profileDir) {
       writeFileSync(backup, text, 'utf8')
       result.backups.push(backup)
       writeAtomic(patchPath, next)
-      if (!existsSync(patchPath)) throw new Error('patch write vanished')
+      const written = readFileSync(patchPath, 'utf8')
+      if (written !== next) throw new Error('patch write did not round-trip')
+      // A patch that lost its structure would break the next start, so refuse to leave it behind.
+      if (next.includes('ustc-provider-manager')) throw new Error('patch still references the manager')
       result.patch = true
     }
   } catch (error) { result.errors.push('patch:' + String(error && (error.message || error)).slice(0, 120)) }

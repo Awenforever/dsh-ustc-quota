@@ -10,7 +10,8 @@ window.__ModuleLoader__.load({
     const ENDPOINT = 'plugins/dsh-ustc-quota/snapshot';
     // Concurrency pressure lives in the pool plugin; the card colours its key labels
     // with it when that plugin is installed and stays untouched when it is not.
-    const POOL_ENDPOINT = '/plugins/dsh-ustc-provider-manager/state';
+    // The standalone pool plugin is retired; its state endpoint no longer exists.
+    const POOL_ENDPOINT = '';
 
     /** Pressure → colour for the key label only; null means "leave the theme alone". */
     function poolPressureColor(state) {
@@ -55,7 +56,7 @@ window.__ModuleLoader__.load({
         return 0;
       }
     }
-    const CLIENT_VERSION = '2.0.8';
+    const CLIENT_VERSION = '2.0.9';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;

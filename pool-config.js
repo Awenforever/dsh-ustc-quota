@@ -172,7 +172,9 @@ export async function syncKeyRow(ctx, action) {
     : {}
   const wanted = desiredProviderRow(currentProviders[providerId], action)
   if (wanted.skip !== null) return { ok: false, reason: wanted.skip }
-  if (wanted.keep === true) return { ok: true, unchanged: true }
+  // 'keep' means the row belongs to the user and was left alone. Collapsing it into ok:true made
+  // the caller believe a delete happened, so the flag has to survive.
+  if (wanted.keep === true) return { ok: false, unchanged: true, keep: true, reason: 'provider-route-owned-by-user' }
   if (wanted.remove === true) {
     if (currentProviders[providerId] === undefined) return { ok: true, unchanged: true }
   } else if (JSON.stringify(currentProviders[providerId]) === JSON.stringify(wanted.row)) {

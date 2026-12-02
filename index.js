@@ -21,18 +21,29 @@ import {
 } from './quota.js';
 import { UpdateService } from './update.js';
 import { fileURLToPath } from 'node:url';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { keysFromConfig, removeProviderRow, syncKeyRow } from './pool-config.js';
 import { readKeys as readStoredKeys } from './pool-store.js';
 import { registerPoolApi } from './pool-api.js';
-import { findProfile, profileDirFor, retireManager } from './retire.js';
+import { profileDirFor, retireManager } from './retire.js';
 
 const ROUTE_PATH = '/plugins/dsh-ustc-quota/snapshot'
-const POOL_CALL_PATH = '/plugins/dsh-ustc-quota/pool/last'
 const POOL_ROWS_PATH = '/plugins/dsh-ustc-quota/pool/rows'
 
 /** session -> key provider, so a conversation stays on the same key until it must move. */
 const poolSticky = new Map()
+const STICKY_LIMIT = 512
+
+/** Remember a conversation's key without letting the map grow forever. */
+export function setSticky(sessionId, provider) {
+  poolSticky.delete(sessionId)
+  poolSticky.set(sessionId, provider)
+  while (poolSticky.size > STICKY_LIMIT) {
+    const oldest = poolSticky.keys().next()
+    if (oldest.done === true) break
+    poolSticky.delete(oldest.value)
+  }
+}
 let poolLastCall = null
 
 /**
@@ -65,7 +76,7 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
   if (!delegated && healthy && worst < WALL_RATIO) {
     // Respect the key this conversation is already on: a manual choice must survive, and a
     // healthy key must not be abandoned just because another one is quieter.
-    if (typeof sessionId === 'string') poolSticky.set(sessionId, current.provider)
+    if (typeof sessionId === 'string') setSticky(sessionId, current.provider)
     return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'sticky' }
   }
   if (pick.provider === current.provider) return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: pick.reason }
@@ -120,7 +131,7 @@ export function pickPoolKey(keys, sessionId, allowed = null) {
     const score = worstOf(entry) ?? 0
     if (score < (worstOf(best) ?? 0)) best = entry
   }
-  if (typeof sessionId === 'string') poolSticky.set(sessionId, best.provider)
+  if (typeof sessionId === 'string') setSticky(sessionId, best.provider)
   return { provider: best.provider, reason: stickyProvider === undefined ? 'new' : 'migrate' }
 };
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
@@ -193,6 +204,9 @@ function runRoute(response, task) {
     .then(task)
     .catch((error) => {
       try {
+        // Ending a finished response emits an async error that would surface as an
+        // uncaughtException, which is the very failure this helper exists to prevent.
+        if (response.writableEnded || response.destroyed) return
         if (!response.headersSent) response.writeHead(500, ROUTE_HEADERS)
         response.end(JSON.stringify({ ok: false, reason: 'internal', detail: String(error && (error.message || error)).slice(0, 160) }))
       } catch { /* the socket is gone */ }
@@ -207,7 +221,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '2.0.8';
+const PLUGIN_VERSION = '2.0.9';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -225,11 +239,29 @@ export function apply(ctx, config) {
   // does not list as a provider makes the next model call fail.
   const poolProviders = () => {
     const configured = keysFromConfig({ keys: ownKeys() }).map((key) => 'ustc-' + key.id)
-    if (poolRowResults.length === 0) return new Set(configured)
-    const written = new Set(poolRowResults
-      .filter((entry) => entry.ok === true || entry.unchanged === true)
-      .map((entry) => 'ustc-' + entry.id))
-    return new Set(configured.filter((provider) => written.has(provider)))
+    // Read the provider table the host would use right now. A startup snapshot made every key
+    // added later unusable until a restart, and one failed sync could empty the pool for the
+    // whole process lifetime.
+    let live = null
+    try {
+      const editor = ctx.get('configEditor')
+      const rows = editor && typeof editor.configuration === 'function' ? editor.configuration() : null
+      if (Array.isArray(rows)) {
+        for (const row of rows) {
+          if (!row || !row.entry || !row.entry.options || row.entry.options.name !== '@deepseek-ai/dsh-llm-pi-ai') continue
+          const providers = row.entry.options.config && row.entry.options.config.providers
+          if (providers && typeof providers === 'object') { live = new Set(Object.keys(providers)); break }
+        }
+      }
+    } catch { live = null }
+    if (live === null) {
+      // No readable table (editor not ready): trust the sync results rather than nothing.
+      const written = new Set(poolRowResults
+        .filter((entry) => entry.ok === true || entry.unchanged === true)
+        .map((entry) => 'ustc-' + entry.id))
+      return written.size > 0 ? new Set(configured.filter((provider) => written.has(provider))) : new Set(configured)
+    }
+    return new Set(configured.filter((provider) => live.has(provider)))
   }
   // The file is authoritative once it exists: an explicitly empty list means "no keys", and
   // falling back to the plugin config would resurrect keys the user just deleted.
@@ -274,8 +306,12 @@ export function apply(ctx, config) {
   // record and pass through. Rewriting here is impossible (the host's fallback keeps the
   // original options), which is why selection happens through selectModel instead.
   let lastCall = null
+  let lastTurnError = null
   ctx.on('llm/stream', (options, next) => {
     try {
+      // A failed call is remembered per session: the probe must not read "a call happened" as
+      // "the call succeeded".
+      lastTurnError = null
       lastCall = {
         provider: options && typeof options.provider === 'string' ? options.provider : null,
         model: options && typeof options.model === 'string' ? options.model : null,
@@ -283,7 +319,32 @@ export function apply(ctx, config) {
         at: Date.now(),
       }
     } catch { /* never break a call */ }
-    return next()
+    const chained = next()
+    // The waterfall hands back a stream; watch it for a terminal failure without consuming it.
+    try {
+      if (chained && typeof chained[Symbol.asyncIterator] === 'function') {
+        const iterator = chained[Symbol.asyncIterator]()
+        return (async function* observed() {
+          for (;;) {
+            let step
+            try { step = await iterator.next() } catch (error) {
+              lastTurnError = { sessionId: lastCall !== null ? lastCall.sessionId : null, error: String(error && (error.message || error)).slice(0, 120) }
+              throw error
+            }
+            if (step.done === true) return
+            const chunk = step.value
+            if (chunk && chunk.type === 'finish' && chunk.reason && (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted')) {
+              lastTurnError = {
+                sessionId: lastCall !== null ? lastCall.sessionId : null,
+                error: String(chunk.reason.failure && chunk.reason.failure.message || chunk.reason.kind).slice(0, 120),
+              }
+            }
+            yield chunk
+          }
+        })()
+      }
+    } catch { /* fall through to the raw stream */ }
+    return chained
   })
   ctx.effect(() => {
     for (const key of keysFromConfig({ keys: ownKeys() })) {
@@ -295,6 +356,7 @@ export function apply(ctx, config) {
   registerPoolApi(ctx, {
     routeBase: '/plugins/dsh-ustc-quota',
     readKeys: ownKeys,
+    seedKeys: () => (config && Array.isArray(config.keys) ? config.keys : []),
     onChange: () => {},
     guard: guardRequest,
     reject: rejectGuard,
@@ -341,9 +403,13 @@ export function apply(ctx, config) {
   let lastRotation = null
   const rotateDefault = async () => {
     try {
+      lastRotation = null
       const snapshot = await reader.snapshot(false, 'zh')
       const pick = pickPoolKey(snapshot && snapshot.keys, null, poolProviders())
-      if (pick === null) return
+      if (pick === null) {
+        lastRotation = { pick: null, reason: 'no-usable-key', changed: false, error: 'no-usable-key', at: Date.now() }
+        return
+      }
       const editor = ctx.get('configEditor')
       if (!editor || typeof editor.configuration !== 'function' || typeof editor.edit !== 'function') return
       const rows = editor.configuration()
@@ -551,11 +617,21 @@ export function apply(ctx, config) {
             await new Promise((resolve) => setTimeout(resolve, 1000))
           }
           result.state = state
-          // Only a real completed turn proves the pool works: an unknown state (no agent record)
-          // or a missing outbound call means the probe learned nothing.
           result.last = lastCall !== null && lastCall.sessionId === sessionId ? lastCall : null
+          // 'A call was started and the agent is idle' also describes a 401. Only a turn that
+          // produced an assistant message without an error proves the pool serves traffic.
+          const turnError = lastTurnError !== null && lastTurnError.sessionId === sessionId ? lastTurnError.error : null
+          let assistant = false
+          try {
+            const live = ctx.sessions && typeof ctx.sessions.get === 'function' ? ctx.sessions.get(sessionId) : null
+            const header = live && typeof live.header === 'object' ? live.header : null
+            assistant = header !== null && header.turns !== undefined && Number.isFinite(header.turns) && header.turns > 0
+          } catch { assistant = false }
           const pool = poolProviders()
-          result.ok = result.accepted && state === 'idle' && result.last !== null && pool.has(result.last.provider)
+          result.turnError = turnError
+          result.assistantTurns = assistant
+          result.ok = result.accepted && state === 'idle' && turnError === null
+            && result.last !== null && pool.has(result.last.provider) && assistant
         } catch (error) {
           result.reason = String(error && (error.message || error)).slice(0, 160)
         }
@@ -598,7 +674,14 @@ export function apply(ctx, config) {
           const items = Array.isArray(envelope) ? envelope : []
           for (const item of items) {
             const selection = agentSelection(item && item.sessionId ? item.sessionId : null) || readSelection(item && item.projections)
-            if (selection === null) { lingering.push({ sessionId: item.sessionId, reason: 'unreadable' }); continue }
+            // A blank conversation has no selection at all and will start on the default model,
+            // so it cannot be pointing at the retired provider. Only an unreadable selection on a
+            // conversation that has content is a reason to refuse.
+            if (selection === null) {
+              if (item && item.blank === true) continue
+              lingering.push({ sessionId: item.sessionId, reason: 'unreadable' })
+              continue
+            }
             if (selection.provider === PROVIDER) lingering.push({ sessionId: item.sessionId, reason: 'legacy-provider' })
           }
         } catch (error) {
@@ -616,15 +699,19 @@ export function apply(ctx, config) {
         }
         // Retiring a profile this host is not running would edit a manifest whose sessions we
         // cannot see, so only the current one is verifiable.
-        const running = (() => { try { return resolve(fileURLToPath(import.meta.url), '..', '..') } catch { return null } })()
+        // import.meta.url names a FILE, so go up from its directory: two levels land on the
+        // profile root that contains node_modules/<plugin>.
+        const running = (() => { try { return resolve(dirname(fileURLToPath(import.meta.url)), '..', '..') } catch { return null } })()
         if (running !== null && profile.toLowerCase() !== running.toLowerCase()) {
           response.writeHead(409, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
           response.end(JSON.stringify({ ok: false, reason: 'not-running-profile', running }))
           return
         }
         const result = retireManager(profile)
-        response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-        response.end(JSON.stringify({ ok: result.manifest || result.patch || result.nodeModules, ...result }))
+        const errors = Array.isArray(result.errors) ? result.errors : []
+        const ok = errors.length === 0 && (result.manifest || result.patch || result.nodeModules)
+        response.writeHead(ok ? 200 : 500, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+        response.end(JSON.stringify({ ok, ...result }))
       })
     }, ['POST']),
   }), 'dsh-ustc-quota: retire legacy pool')

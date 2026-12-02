@@ -40,4 +40,13 @@ test('the patch entry is removed in the shapes the profile actually uses', () =>
     assert.ok(!out.includes('ustc-provider-manager'), 'must remove: ' + JSON.stringify(out))
   }
   assert.equal(stripPatchEntry('- id: other\n  config: {}\n'), null)
+
+test('a manager entry nested in an insert list keeps its siblings', () => {
+  const text = '- insert:\n    - id: plugin-a\n      config: {}\n    - id: ustc-provider-manager\n      config: {}\n    - id: plugin-b\n      config: {}\n'
+  const out = stripPatchEntry(text)
+  assert.ok(out !== null)
+  assert.ok(out.includes('plugin-a'), 'sibling before must survive')
+  assert.ok(out.includes('plugin-b'), 'sibling after must survive')
+  assert.ok(!out.includes('ustc-provider-manager'), 'the manager entry must be gone')
+})
 })
