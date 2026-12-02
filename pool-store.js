@@ -43,7 +43,10 @@ export function legacyKeys(globalFile) {
   const sources = []
   for (const name of names) {
     // Only the exact shape a released build used: a profile name, not "backup" or "old".
-    if (!/^dsh-ustc-quota\.[A-Za-z0-9._-]+\.keys\.json$/.test(name)) continue
+    // A real profile name only: "backup"/"old"/"copy" files are the user's, and adopting them
+    // would resurrect keys they had already given up on.
+    if (!/^dsh-ustc-quota\.[A-Za-z0-9_-]+\.keys\.json$/.test(name)) continue
+    if (/^(backup|old|bak|copy|tmp|orig)([._-]|$)/i.test(name.slice('dsh-ustc-quota.'.length))) continue
     try {
       const parsed = JSON.parse(readFileSync(join(dirname(globalFile), name), 'utf8'))
       if (!parsed || !Array.isArray(parsed.keys)) continue
@@ -107,11 +110,17 @@ export function writeKeys(keys) {
  * a lock the later writer silently replaces the earlier one's list, because the whole file is
  * rewritten. The lock is a sibling file created with O_EXCL and retried briefly.
  */
-export function withKeyLock(task, options = {}) {
+/**
+ * Run a read-modify-write of the key list under an exclusive lock file.
+ *
+ * The wait is asynchronous: a synchronous spin blocked the host's whole event loop for the
+ * timeout whenever another process held the lock.
+ */
+export async function withKeyLock(task, options = {}) {
   const keyFile = keysFilePath()
   try { mkdirSync(dirname(keyFile), { recursive: true }) } catch { /* reported below */ }
   const file = keyFile + '.lock'
-  const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 2000
+  const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 800
   // A random token makes "is this lock still mine?" answerable: reclaiming an old lock (or a
   // reclaim by a second writer) must never let the first holder delete someone else's lock.
   const token = process.pid + ':' + Date.now().toString(36) + ':' + Math.random().toString(36).slice(2, 10)
@@ -126,25 +135,34 @@ export function withKeyLock(task, options = {}) {
       const code = error && error.code ? error.code : ''
       if (code !== 'EEXIST') return { ok: false, reason: 'lock-unavailable:' + code, value: null }
       try {
-        const raw = readFileSync(file, 'utf8')
-        const holderPid = Number.parseInt(raw.split(':')[0], 10)
+        const seen = readFileSync(file, 'utf8')
+        const holderPid = Number.parseInt(seen.split(':')[0], 10)
         // A live process owned by another user answers EPERM, which means "alive"; treating it as
         // dead would hand the lock to a second writer.
         const alive = Number.isFinite(holderPid) && holderPid > 0 && (() => {
           try { process.kill(holderPid, 0); return true } catch (error) { return error && error.code === 'EPERM' }
         })()
         const age = Date.now() - statSync(file).mtimeMs
-        // Only a lock whose owner is gone may be reclaimed. A live writer is never scavenged: a
-        // slow save must not be overlapped, even if it takes minutes.
-        if (!alive && age > 15000) { try { unlinkSync(file) } catch { /* someone else won the race */ } }
+        // A crashed writer leaves the lock behind. Reclaiming is a compare-and-swap: renaming the
+        // stale file first means only one contender can win, and nobody ever unlinks a path that
+        // may have been taken over in the meantime.
+        const reclaimable = (!alive && age > 15000) || age > 120000
+        if (reclaimable) {
+          const parked = file + '.reclaim-' + token
+          try {
+            renameSync(file, parked)
+            // Only proceed if the file we grabbed is the one we judged stale.
+            if (readFileSync(parked, 'utf8') === seen) { try { unlinkSync(parked) } catch { /* ignore */ } }
+            else { try { renameSync(parked, file) } catch { /* ignore */ } }
+          } catch { /* someone else reclaimed it first */ }
+        }
       } catch { /* the lock vanished or is unreadable; retry */ }
       if (Date.now() - started > timeoutMs) return { ok: false, reason: 'lock-timeout', value: null }
-      const until = Date.now() + 25
-      while (Date.now() < until) { /* tiny spin; no timers in a lock helper */ }
+      await new Promise((resolve) => setTimeout(resolve, 15 + Math.floor(Math.random() * 20)))
     }
   }
   try {
-    return { ok: true, reason: 'ok', value: task() }
+    return { ok: true, reason: 'ok', value: await task() }
   } finally {
     try { closeSync(handle) } catch { /* ignore */ }
     // Delete the lock only while it still carries this holder's token.
@@ -171,20 +189,30 @@ export function readOwnedProviders() {
   }
 }
 
-export function writeOwnedProviders(ids) {
-  try {
-    // Atomic replace, and union with what is already on disk: two processes adding different
-    // providers must not erase each other, and a torn write must not empty the set.
-    const existing = readOwnedProviders()
-    for (const value of ids) if (typeof value === 'string') existing.add(value)
-    const list = [...existing].slice(0, 4096)
+export async function writeOwnedProviders(ids) {
+  // Same lock as the key list: two processes unioning outside it simply overwrite each other.
+  const locked = await withKeyLock(async () => {
     const file = ownedProvidersPath()
+    // A corrupt file must not be silently replaced by a smaller set: keep it for inspection and
+    // skip this write, so the ownership history is never erased by a torn read.
+    let existing = new Set()
+    if (existsSync(file)) {
+      try {
+        const parsed = JSON.parse(readFileSync(file, 'utf8'))
+        existing = new Set(Array.isArray(parsed) ? parsed.filter((value) => typeof value === 'string') : [])
+      } catch (error) {
+        try { renameSync(file, file + '.corrupt-' + Date.now()) } catch { /* ignore */ }
+        return { ok: false, reason: 'owned-corrupt' }
+      }
+    }
+    for (const value of ids) if (typeof value === 'string') existing.add(value)
+    // Keep the most recent ids: dropping the newest defeats the purpose of remembering them.
+    const list = [...existing].slice(-4096)
     mkdirSync(dirname(file), { recursive: true })
     const tmp = file + '.tmp-' + process.pid
     writeFileSync(tmp, JSON.stringify(list), 'utf8')
     renameSync(tmp, file)
     return { ok: true }
-  } catch (error) {
-    return { ok: false, reason: String(error && (error.message || error)).slice(0, 120) }
-  }
+  })
+  return locked.ok === true ? { ok: true } : { ok: false, reason: locked.reason }
 }

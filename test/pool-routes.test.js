@@ -106,6 +106,7 @@ async function mount(t, options = {}) {
       }
       if (name === 'agents') return { get: () => ({ model: { current: () => null, select: async () => {} } }) }
       if (name === 'profileContext') return { dir: join(home, 'profiles', 'desktop') }
+      if (name === 'connection') return options.noConnection === true ? undefined : { requestRejection: () => null }
       return undefined
     },
     webServer: { port: 1, getOrigin: () => 'http://127.0.0.1:1', register: (route) => { routes.set(route.path, route); return () => {} } },
@@ -236,4 +237,17 @@ test('migration never lands on a disabled or credential-less key', async (t) => 
     assert.notEqual(entry.provider, 'ustc-off', 'a disabled key must never be the migration target: ' + reply.body)
   }
   void providers
+})
+
+test('a write is refused when the host exposes no connection fence', async (t) => {
+  // Fail closed: without the host's fence there is no authentication at all, so a write must not
+  // run just because the caller reached the loopback port.
+  const { routes } = await mount(t, {
+    keys: [{ id: 'a', label: 'a', credential: 'USTC_POOL_A_API_KEY' }],
+    noConnection: true,
+  })
+  const reply = await call({ handler: routes.get('/plugins/dsh-ustc-quota/pool/sync').handler, method: 'POST', url: '/plugins/dsh-ustc-quota/pool/sync', body: '{}' })
+  assert.equal(reply.status, 403, reply.body)
+  const read = await call({ handler: routes.get('/plugins/dsh-ustc-quota/pool/rows').handler, method: 'GET', url: '/plugins/dsh-ustc-quota/pool/rows' })
+  assert.equal(read.status, 200, 'reads still work so the card can render: ' + read.body)
 })

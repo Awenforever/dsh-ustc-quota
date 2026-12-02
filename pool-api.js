@@ -69,7 +69,7 @@ export function idForLabel(label) {
 
 /** Persist the key list to the plugin's own store. */
 export async function persistKeys(ctx, mutate, seed = null) {
-  const locked = withKeyLock(() => {
+  const locked = await withKeyLock(async () => {
     const current = readStoredKeys()
     if (current.ok === false) return { ok: false, reason: 'store-' + current.reason }
     // The first save must start from what the plugin config already declared, otherwise those
@@ -180,14 +180,27 @@ export function registerPoolApi(ctx, options) {
   // Host/peer check and a method whitelist: without it any loopback page could add or delete keys.
   const guard = options && typeof options.guard === 'function' ? options.guard : null
   const deny = options && typeof options.reject === 'function' ? options.reject : null
+  const isJsonContentType = (headers) => /^application\/json(?:\s*;|$)/.test(String((headers && headers['content-type']) || '').toLowerCase())
+  // The same fence guarded() uses: loopback alone is not authentication, and having two copies of
+  // the rule is how these four routes ended up without any.
+  const admit = (request) => {
+    const connection = ctx.get('connection')
+    if (connection && typeof connection.requestRejection === 'function') {
+      let rejection = null
+      try { rejection = connection.requestRejection(request) } catch { return 403 }
+      if (rejection !== undefined && rejection !== null) return rejection
+    }
+    return null
+  }
+
   const gate = (methods, handler) => (request, response) => {
     // A write must be a real JSON request: text/plain and sendBeacon bodies are exactly what a
     // cross-site page can send without a preflight.
     const method0 = typeof request.method === 'string' ? request.method.toUpperCase() : 'GET'
-    if (method0 !== 'GET' && method0 !== 'HEAD') {
-      const type = String(request.headers['content-type'] || '').toLowerCase()
-      if (!type.startsWith('application/json')) { json(response, { ok: false, reason: 'json-required' }, 415); return }
-    }
+    const isWrite = method0 !== 'GET' && method0 !== 'HEAD'
+    if (isWrite && !isJsonContentType(request.headers)) { json(response, { ok: false, reason: 'json-required' }, 415); return }
+    const rejection = admit(request)
+    if (rejection !== null) { json(response, { ok: false, reason: 'unauthorized' }, rejection); return }
     if (guard !== null) {
       const reason = guard(request)
       if (reason !== null) { if (deny !== null) deny(response, reason); else json(response, { ok: false, reason }, 403); return }
@@ -396,6 +409,14 @@ export function registerPoolApi(ctx, options) {
       changed('import')
     }
     json(response, { ok: true, adopted: adopted.map((key) => key.id) })
+  }
+
+  // The store, not the fallback config, decides whether the list is trustworthy.
+  const readKeysState = options && typeof options.readKeysState === 'function' ? options.readKeysState : () => readStoredKeys()
+  const listWithState = async () => {
+    const stored = await readKeysState()
+    if (stored.ok === false) return { ok: false, reason: 'store-' + stored.reason, keyList: [] }
+    return { ok: true, keyList: await list() }
   }
 
   ctx.effect(() => ctx.webServer.register({

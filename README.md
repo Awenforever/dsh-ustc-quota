@@ -286,3 +286,14 @@ package. It refuses when the model scan fails, when a conversation is demonstrab
 - Per-step assignment happens at `agent/pre-step`, which the host evaluates *after* it has fixed
   the selection for that step. A conversation that has to move therefore runs one call on the old
   key and moves from the next one.
+
+## Trust boundary
+
+- The host does not authenticate plugin routes. On the **web** build this plugin additionally asks
+  the host's connection fence (`requestRejection`) and refuses writes when that service is absent.
+- On the **desktop** build the page is served from the app protocol and carries no browser session,
+  so the fence is skipped: **any local process can drive these routes**, exactly as it can already
+  read `$DSH_HOME\.credentials.yaml` and the key file directly. Remote clients are still refused
+  (socket peer + Host + Origin), and cross-site pages are refused (Sec-Fetch-Site + port match).
+- Write routes require `Content-Type: application/json`. Forcing a provider-row pass is a POST
+  (`/pool/sync`); no GET route writes.

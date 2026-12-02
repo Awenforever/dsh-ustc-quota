@@ -47,7 +47,7 @@ function rememberOwned(providers) {
   if (added !== true || ownedPersistTimer !== null) return
   ownedPersistTimer = setTimeout(() => {
     ownedPersistTimer = null
-    writeOwnedProviders(poolOwnedEver)
+    void writeOwnedProviders(poolOwnedEver).catch(() => { /* retried on the next change */ })
   }, 2000)
 }
 
@@ -167,16 +167,6 @@ const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
  * Comparing only the host let any other loopback page (another port) drive the destructive
  * routes; the port is part of the origin, so it must match too.
  */
-function originAllowed(rawOrigin, rawHost, protocol) {
-  if (typeof rawOrigin !== 'string' || rawOrigin === '' || rawOrigin === 'null') return false
-  let origin
-  try { origin = new URL(rawOrigin) } catch { return false }
-  if (typeof rawHost !== 'string' || rawHost === '') return false
-  const originPort = origin.port !== '' ? origin.port : (origin.protocol === 'https:' ? '443' : '80')
-  const hostPort = rawHost.includes(':') ? rawHost.slice(rawHost.lastIndexOf(':') + 1) : ''
-  if (origin.host.toLowerCase() !== rawHost.toLowerCase()) return false
-  return originPort === hostPort && (protocol === undefined || origin.protocol === protocol)
-}
 
 export function guardRequest(request) {
   const raw = request && request.headers ? request.headers.host : ''
@@ -210,8 +200,10 @@ export function guardRequest(request) {
     const originHost = (parsed.host.startsWith('[') ? parsed.host.slice(0, parsed.host.indexOf(']') + 1) : parsed.host.split(':')[0]).toLowerCase()
     if (!LOOPBACK_HOSTS.has(originHost) && !ownAddresses().has(bareAddress(originHost))) return 'cross-origin'
     if (parsed.host.toLowerCase() !== raw.toLowerCase()) return 'cross-origin'
-    // Also require the whole origin to match: userinfo or a path must not be tolerated.
+    // Require the whole origin, scheme included, and reject userinfo or a path.
     if (parsed.username !== '' || parsed.password !== '') return 'bad-origin'
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return 'bad-origin'
+    if (parsed.origin !== parsed.protocol + '//' + parsed.host) return 'bad-origin'
   }
   return null
 }
@@ -270,7 +262,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '2.7.0';
+const PLUGIN_VERSION = '2.8.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -367,17 +359,25 @@ export function apply(ctx, config) {
         return
       }
     }
+    // The desktop build loads its page from the app protocol and does not carry the browser
+    // session this fence checks, so the fence is skipped there. That is a real limitation: on
+    // the desktop build a local process can drive these routes (the host offers no plugin auth),
+    // and it is documented in the README rather than hidden behind a substring guess.
+    let rejection = null
     if (!isDesktopHost(ctx)) {
-      let rejection = null
+      let fence = 'present'
       try {
         const connection = ctx.get('connection')
         if (connection && typeof connection.requestRejection === 'function') rejection = connection.requestRejection(request)
+        else fence = 'absent'
       } catch { rejection = 403 }
-      if (rejection !== undefined && rejection !== null) {
-        response.writeHead(rejection, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-        response.end(JSON.stringify({ ok: false, reason: 'unauthorized' }))
-        return
-      }
+      // A missing fence service must not silently open writes.
+      if ((rejection === undefined || rejection === null) && fence === 'absent' && isWrite) rejection = 403
+    }
+    if (rejection !== null) {
+      response.writeHead(rejection, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+      response.end(JSON.stringify({ ok: false, reason: 'unauthorized' }))
+      return
     }
     const reason = guardRequest(request)
     if (reason !== null) { rejectGuard(response, reason); return }
@@ -558,6 +558,7 @@ export function apply(ctx, config) {
   registerPoolApi(ctx, {
     routeBase: '/plugins/dsh-ustc-quota',
     readKeys: ownKeys,
+    readKeysState: ownKeysState,
     seedKeys: () => (config && Array.isArray(config.keys) ? config.keys : []),
     // Any change invalidates the cached provider set; otherwise a freshly added key stays
     // unselectable and a deleted one stays selectable for the TTL.
