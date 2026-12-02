@@ -47,10 +47,15 @@ async function mount(t, options = {}) {
         entry: { options: { name: '@deepseek-ai/dsh-agent-default-model', config: state.defaultSelection } },
       }].concat(options.extraRows || [])
     },
-    edit: async (mutate) => {
+    edit: async (entry, mutate) => {
       if (options.editThrows === true) throw new Error('edit-failed')
-      const rows = editor.configuration()
-      await mutate(rows)
+      if (typeof options.editThrowsTimes === 'number' && options.editThrowsTimes > 0) {
+        options.editThrowsTimes -= 1
+        throw new Error('HMR transactions cannot be nested')
+      }
+      const next = mutate(entry.options.config)
+      providers.length = 0
+      for (const [id, definition] of Object.entries((next && next.providers) || {})) providers.push({ id, definition })
     },
   }
   const ctx = {
@@ -151,4 +156,21 @@ test('a migration restores the default model it had to overwrite', async (t) => 
   assert.ok(parsed.migrated.length > 0, 'the legacy session must actually migrate: ' + reply.body)
   assert.equal(parsed.defaultRestored, true, 'the route must report the restore: ' + reply.body)
   assert.deepEqual(state.defaultSelection, { provider: 'deepseek-account', model: 'deepseek-v4' }, 'the user default must survive')
+})
+
+test('a row the HMR transaction rejected is retried until it lands', async (t) => {
+  // The live failure: every editor.edit during apply is rejected with
+  // "HMR transactions cannot be nested", so a one-shot sync leaves the pool with no rows at all.
+  const { routes, state } = await mount(t, {
+    keys: [{ id: 'a', label: 'a', credential: 'USTC_POOL_A_API_KEY' }],
+    editThrowsTimes: 2,
+  })
+  state.credentialStore.set('USTC_POOL_A_API_KEY', 'sk-a')
+  // The route forces a sync pass; the first attempts are rejected, later ones succeed.
+  const first = JSON.parse((await call({ handler: routes.get('/plugins/dsh-ustc-quota/pool/rows').handler, method: 'GET', url: '/plugins/dsh-ustc-quota/pool/rows' })).body)
+  const second = JSON.parse((await call({ handler: routes.get('/plugins/dsh-ustc-quota/pool/rows').handler, method: 'GET', url: '/plugins/dsh-ustc-quota/pool/rows' })).body)
+  const third = JSON.parse((await call({ handler: routes.get('/plugins/dsh-ustc-quota/pool/rows').handler, method: 'GET', url: '/plugins/dsh-ustc-quota/pool/rows' })).body)
+  const finalRow = (third.rows || []).find((row) => row.id === 'a')
+  assert.ok(finalRow !== undefined, 'the key must still be tracked: ' + JSON.stringify(third))
+  assert.equal(finalRow.ok, true, 'the retry must eventually write the row: ' + JSON.stringify(third.rows))
 })
