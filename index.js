@@ -265,7 +265,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '2.3.0';
+const PLUGIN_VERSION = '2.3.1';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -493,7 +493,7 @@ export function apply(ctx, config) {
         const providers = row.entry.options.config && row.entry.options.config.providers
         if (!providers || typeof providers !== 'object') continue
         const definition = providers[providerId]
-        if (!definition || typeof definition !== 'object') return null
+        if (!definition || typeof definition !== 'object') continue
         const ids = new Set()
         for (const model of Array.isArray(definition.models) ? definition.models : []) {
           if (model && typeof model.id === 'string') ids.add(model.id)
@@ -597,7 +597,7 @@ export function apply(ctx, config) {
       // fails at model resolution.
       const targetModels = providerModelIds(pick.provider)
       const wantedModel = typeof composed.model === 'string' ? composed.model : ''
-      if (wantedModel !== '' && targetModels !== null && !targetModels.has(wantedModel)) {
+      if (wantedModel !== '' && (targetModels === null || !targetModels.has(wantedModel))) {
         lastRotation = { pick: pick.provider, defaultProvider: currentProvider, reason: 'model-not-offered', changed: false, error: null, at: Date.now() }
         return
       }
@@ -863,6 +863,20 @@ export function apply(ctx, config) {
             && result.last !== null && pool.has(result.last.provider) && assistant
         } catch (error) {
           result.reason = String(error && (error.message || error)).slice(0, 160)
+        }
+        // An acceptance run must not leave a conversation behind; deleting is best effort because
+        // the host may not expose it, but leaving it silently is what filled the sidebar before.
+        if (typeof result.sessionId === 'string') {
+          try {
+            const controller = ctx.get('sessionController')
+            for (const method of ['delete', 'remove', 'archive', 'discard']) {
+              if (controller && typeof controller[method] === 'function') {
+                await controller[method](result.sessionId)
+                result.sessionRemoved = method
+                break
+              }
+            }
+          } catch { result.sessionRemoved = false }
         }
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         response.end(JSON.stringify(result))
