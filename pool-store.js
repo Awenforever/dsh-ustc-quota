@@ -6,39 +6,15 @@
 
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
-
-/**
- * Name of the profile this plugin instance runs under, derived from its own install path
- * (<profile>/node_modules/<plugin>/index.js). Empty when that cannot be determined, which keeps
- * the historical single-file behaviour.
- */
-const PROFILE_SCOPE = (() => {
-  const explicit = typeof process.env.DSH_PROFILE === 'string' ? process.env.DSH_PROFILE.trim() : ''
-  if (explicit !== '') return explicit.replace(/[^A-Za-z0-9._-]+/g, '-')
-  try {
-    const here = dirname(fileURLToPath(import.meta.url))
-    const profile = basename(join(here, '..', '..'))
-    return profile === '' || profile === 'node_modules' ? '' : profile.replace(/[^A-Za-z0-9._-]+/g, '-')
-  } catch { return '' }
-})()
-
-/**
- * Profile identifier for the key file.
- *
- * The credentials store is global to DSH_HOME, but the provider rows this plugin writes are
- * local to a profile. Sharing one key list between profiles lets one of them delete a
- * credential the other still uses, so the list is namespaced by profile.
- */
-
+import { dirname, join } from 'node:path'
 
 export function keysFilePath() {
   const home = typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME !== ''
     ? process.env.DSH_HOME
     : join(homedir(), '.dsh')
-  const scope = PROFILE_SCOPE
-  return join(home, scope === '' ? 'dsh-ustc-quota.keys.json' : 'dsh-ustc-quota.' + scope + '.keys.json')
+  // One file per DSH_HOME. Scoping the name by profile looked tidy but orphaned every existing
+  // installation on upgrade, which loses real keys; sharing is the safer failure.
+  return join(home, 'dsh-ustc-quota.keys.json')
 }
 
 /**

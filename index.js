@@ -199,6 +199,27 @@ const ROUTE_HEADERS = Object.freeze({ 'content-type': 'application/json; charset
  * The host treats an unhandled rejection as fatal, so a broken session store or a full disk
  * would take the whole app down instead of failing one request.
  */
+/**
+ * Read the session list out of whatever envelope the controller returns.
+ *
+ * Returns null when the shape is unknown: treating an unknown shape as an empty list is how the
+ * retirement gate would silently pass with conversations still on the old provider.
+ */
+function unpackSessions(listed) {
+  if (Array.isArray(listed)) return listed
+  if (listed === null || typeof listed !== 'object') return null
+  if (Array.isArray(listed.items)) return listed.items
+  if (listed.ok !== undefined || listed.value !== undefined) {
+    const value = listed.ok === false ? null : listed.value
+    if (Array.isArray(value)) return value
+    if (value && Array.isArray(value.items)) return value.items
+    if (value && Array.isArray(value.sessions)) return value.sessions
+    return null
+  }
+  if (Array.isArray(listed.sessions)) return listed.sessions
+  return null
+}
+
 function runRoute(response, task) {
   Promise.resolve()
     .then(task)
@@ -221,7 +242,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '2.0.9';
+const PLUGIN_VERSION = '2.1.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -237,7 +258,13 @@ export function apply(ctx, config) {
   const settings = normalizeConfig(config);
   // Only providers whose row was confirmed written may be selected: choosing a key the host
   // does not list as a provider makes the next model call fail.
+  let providerCache = null
+  const providerCacheAt = { value: 0 }
   const poolProviders = () => {
+    // configuration() reloads and re-parses the whole profile, so doing it on every agent step
+    // is far too expensive; a short TTL keeps a new key usable within a second or two.
+    const now = Date.now()
+    if (providerCache !== null && now - providerCacheAt.value < 1500) return providerCache
     const configured = keysFromConfig({ keys: ownKeys() }).map((key) => 'ustc-' + key.id)
     // Read the provider table the host would use right now. A startup snapshot made every key
     // added later unusable until a restart, and one failed sync could empty the pool for the
@@ -261,7 +288,10 @@ export function apply(ctx, config) {
         .map((entry) => 'ustc-' + entry.id))
       return written.size > 0 ? new Set(configured.filter((provider) => written.has(provider))) : new Set(configured)
     }
-    return new Set(configured.filter((provider) => live.has(provider)))
+    const result = new Set(configured.filter((provider) => live.has(provider)))
+    providerCache = result
+    providerCacheAt.value = Date.now()
+    return result
   }
   // The file is authoritative once it exists: an explicitly empty list means "no keys", and
   // falling back to the plugin config would resurrect keys the user just deleted.
@@ -307,6 +337,7 @@ export function apply(ctx, config) {
   // original options), which is why selection happens through selectModel instead.
   let lastCall = null
   let lastTurnError = null
+  const probeTextSeen = new Set()
   ctx.on('llm/stream', (options, next) => {
     try {
       // A failed call is remembered per session: the probe must not read "a call happened" as
@@ -323,35 +354,60 @@ export function apply(ctx, config) {
     // The waterfall hands back a stream; watch it for a terminal failure without consuming it.
     try {
       if (chained && typeof chained[Symbol.asyncIterator] === 'function') {
-        const iterator = chained[Symbol.asyncIterator]()
         return (async function* observed() {
-          for (;;) {
-            let step
-            try { step = await iterator.next() } catch (error) {
-              lastTurnError = { sessionId: lastCall !== null ? lastCall.sessionId : null, error: String(error && (error.message || error)).slice(0, 120) }
-              throw error
-            }
-            if (step.done === true) return
-            const chunk = step.value
-            if (chunk && chunk.type === 'finish' && chunk.reason && (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted')) {
-              lastTurnError = {
-                sessionId: lastCall !== null ? lastCall.sessionId : null,
-                error: String(chunk.reason.failure && chunk.reason.failure.message || chunk.reason.kind).slice(0, 120),
+          // for-await propagates return()/throw() to the upstream generator, so an aborted turn
+          // still runs its cleanup; a hand-rolled next() loop silently leaked it.
+          const session = lastCall !== null ? lastCall.sessionId : null
+          try {
+            for await (const chunk of chained) {
+              if (chunk && (chunk.type === 'text-delta' || chunk.type === 'block-end') && typeof session === 'string') {
+                probeTextSeen.add(session)
               }
+              if (chunk && chunk.type === 'finish' && chunk.reason
+                && (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted')) {
+                lastTurnError = {
+                  sessionId: session,
+                  error: String((chunk.reason.failure && chunk.reason.failure.message) || chunk.reason.kind).slice(0, 120),
+                }
+              }
+              yield chunk
             }
-            yield chunk
+          } catch (error) {
+            lastTurnError = { sessionId: session, error: String(error && (error.message || error)).slice(0, 120) }
+            throw error
           }
         })()
       }
     } catch { /* fall through to the raw stream */ }
     return chained
   })
+  // Editing the profile from inside ctx.effect runs while the host still holds the HMR lock,
+  // which rejects it with "HMR transactions cannot be nested". Scheduling the work from a later
+  // task escapes the transaction, and the retries cover an editor that is not ready yet.
   ctx.effect(() => {
-    for (const key of keysFromConfig({ keys: ownKeys() })) {
-      void syncKeyRow(ctx, { id: key.id, label: key.label, ref: key.credential }).then((result) => {
-        poolRowResults.push({ id: key.id, credential: key.credential, ...result, at: Date.now() })
-      })
+    let cancelled = false
+    const timers = []
+    const attempt = (n) => {
+      if (cancelled) return
+      const keys = keysFromConfig({ keys: ownKeys() })
+      if (keys.length > 0) {
+        let pending = keys.length
+        for (const key of keys) {
+          void syncKeyRow(ctx, { id: key.id, label: key.label, ref: key.credential })
+            .then((result) => {
+              const record = { id: key.id, credential: key.credential, ...result, attempt: n, at: Date.now() }
+              const at = poolRowResults.findIndex((entry) => entry.id === key.id)
+              if (at >= 0) poolRowResults[at] = record
+              else poolRowResults.push(record)
+            })
+            .catch(() => { /* recorded below by the next attempt */ })
+            .finally(() => { pending -= 1 })
+        }
+      }
+      if (n < 3) timers.push(setTimeout(() => attempt(n + 1), 2000 * (n + 1)))
     }
+    timers.push(setTimeout(() => attempt(0), 50))
+    return () => { cancelled = true; for (const t of timers) clearTimeout(t) }
   }, 'dsh-ustc-quota: pool provider rows')
   registerPoolApi(ctx, {
     routeBase: '/plugins/dsh-ustc-quota',
@@ -536,12 +592,8 @@ export function apply(ctx, config) {
           const pick = pickPoolKey(snapshot && snapshot.keys, null, poolProviders())
           if (pick === null) throw new Error('no-usable-key')
           const listed = await controller.list(undefined)
-          const envelope = listed && typeof listed === 'object' && (listed.ok !== undefined || listed.value !== undefined)
-          ? (listed.ok === false ? null : listed.value)
-          : listed
-        const items = envelope && Array.isArray(envelope.items) ? envelope.items
-          : envelope && Array.isArray(envelope.sessions) ? envelope.sessions
-            : Array.isArray(envelope) ? envelope : []
+          const items = unpackSessions(listed)
+        if (items === null) throw new Error('unexpected-session-list-shape')
           for (const item of items) {
             const selection = agentSelection(item && item.sessionId ? item.sessionId : null) || readSelection(item && item.projections)
             const sessionId = item && item.sessionId ? item.sessionId : null
@@ -621,12 +673,9 @@ export function apply(ctx, config) {
           // 'A call was started and the agent is idle' also describes a 401. Only a turn that
           // produced an assistant message without an error proves the pool serves traffic.
           const turnError = lastTurnError !== null && lastTurnError.sessionId === sessionId ? lastTurnError.error : null
-          let assistant = false
-          try {
-            const live = ctx.sessions && typeof ctx.sessions.get === 'function' ? ctx.sessions.get(sessionId) : null
-            const header = live && typeof live.header === 'object' ? live.header : null
-            assistant = header !== null && header.turns !== undefined && Number.isFinite(header.turns) && header.turns > 0
-          } catch { assistant = false }
+          // Whether the turn produced output is observed from the stream itself: the session
+          // header carries no turn counter, so reading one always said "failed".
+          const assistant = probeTextSeen.has(sessionId) === true
           const pool = poolProviders()
           result.turnError = turnError
           result.assistantTurns = assistant
@@ -670,8 +719,8 @@ export function apply(ctx, config) {
           const controller = ctx.get('sessionController')
           if (!controller || typeof controller.list !== 'function') throw new Error('no-session-controller')
           const listed = await controller.list(undefined)
-          const envelope = listed && typeof listed === 'object' && listed.items !== undefined ? listed.items : listed
-          const items = Array.isArray(envelope) ? envelope : []
+          const items = unpackSessions(listed)
+          if (items === null) throw new Error('unexpected-session-list-shape')
           for (const item of items) {
             const selection = agentSelection(item && item.sessionId ? item.sessionId : null) || readSelection(item && item.projections)
             // A blank conversation has no selection at all and will start on the default model,
@@ -699,9 +748,15 @@ export function apply(ctx, config) {
         }
         // Retiring a profile this host is not running would edit a manifest whose sessions we
         // cannot see, so only the current one is verifiable.
-        // import.meta.url names a FILE, so go up from its directory: two levels land on the
-        // profile root that contains node_modules/<plugin>.
-        const running = (() => { try { return resolve(dirname(fileURLToPath(import.meta.url)), '..', '..') } catch { return null } })()
+        // The host knows which profile it loaded; deriving it from this file's path fails for
+        // link:/junction installs, where the real file lives outside the profile tree.
+        const running = (() => {
+          try {
+            const context = ctx.get('profileContext')
+            if (context && typeof context.dir === 'string' && context.dir !== '') return context.dir
+          } catch { /* fall through */ }
+          try { return resolve(dirname(fileURLToPath(import.meta.url)), '..', '..') } catch { return null }
+        })()
         if (running !== null && profile.toLowerCase() !== running.toLowerCase()) {
           response.writeHead(409, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
           response.end(JSON.stringify({ ok: false, reason: 'not-running-profile', running }))
@@ -730,7 +785,21 @@ export function apply(ctx, config) {
         // Normalized ids match the rows that were actually written, and the legacy bridge row is
         // kept until every conversation has moved off it.
         const keep = new Set(keysFromConfig({ keys: ownKeys() }).map((key) => 'ustc-' + key.id))
-        keep.add(PROVIDER)
+        // The legacy bridge row is only worth keeping while a conversation still selects it.
+        let legacyInUse = true
+        try {
+          const controller = ctx.get('sessionController')
+          if (controller && typeof controller.list === 'function') {
+            const items = unpackSessions(await controller.list(undefined))
+            legacyInUse = items === null
+              ? true
+              : items.some((item) => {
+                const selection = agentSelection(item && item.sessionId ? item.sessionId : null) || readSelection(item && item.projections)
+                return selection !== null && selection.provider === PROVIDER
+              })
+          }
+        } catch { legacyInUse = true }
+        if (legacyInUse) keep.add(PROVIDER)
         const editor = ctx.get('configEditor')
         let rows = []
         try { rows = editor && typeof editor.configuration === 'function' ? editor.configuration() : [] } catch { rows = [] }

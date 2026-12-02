@@ -82,6 +82,22 @@ export async function persistKeys(ctx, mutate, seed = null) {
   return locked.value
 }
 
+/** Whether the given provider row exists and points at this credential ref. */
+export function providerRowUsesRef(ctx, providerId, ref) {
+  try {
+    const editor = ctx.get('configEditor')
+    if (!editor || typeof editor.configuration !== 'function') return false
+    for (const row of editor.configuration()) {
+      if (!row || !row.entry || !row.entry.options || row.entry.options.name !== PI_AI_PLUGIN) continue
+      const providers = row.entry.options.config && row.entry.options.config.providers
+      if (!providers || typeof providers !== 'object') continue
+      const definition = providers[providerId]
+      if (definition && typeof definition === 'object' && definition.apiKeyEnv === ref) return true
+    }
+    return false
+  } catch { return false }
+}
+
 /** Which provider row (other than `allowRow`) already points at this credential ref. */
 export function credentialOwner(ctx, ref, allowRow) {
   try {
@@ -164,7 +180,9 @@ export function registerPoolApi(ctx, options) {
         if (value !== null && value !== '') previousSecret = value
       }
     } catch { previousSecret = null }
-    const previousKeys = readStoredKeys().ok === true ? readStoredKeys().keys : []
+    const priorStore = readStoredKeys()
+    const previousKeys = priorStore.ok === true ? priorStore.keys : []
+    const storeWasAbsent = priorStore.reason === 'absent'
     try { await store.set(ref, secret) } catch { json(response, { ok: false, reason: 'credential-write-failed' }, 500); return }
     const persisted = await persistKeys(ctx, (keys) => {
       const rest = keys.filter((key) => String(key.id) !== id && String(key.credential) !== ref)
@@ -178,6 +196,9 @@ export function registerPoolApi(ctx, options) {
         if (previousSecret !== null) await store.set(ref, previousSecret)
         else if (typeof store.unset === 'function') await store.unset(ref)
       } catch { /* best effort */ }
+      // Restoring an "empty file" would make it authoritative and hide the configured seeds;
+      // a store that did not exist before must not exist after a failed save either.
+      if (storeWasAbsent === true) return
       try { await persistKeys(ctx, () => previousKeys) } catch { /* best effort */ }
     }
     if (persisted.ok !== true) { await rollback(); json(response, { ok: false, reason: persisted.reason }, 500); return }
@@ -199,16 +220,23 @@ export function registerPoolApi(ctx, options) {
     const current = await list()
     const target = current.find((key) => key.id === id)
     if (target === undefined) { json(response, { ok: false, reason: 'unknown-key' }, 404); return }
-    const persisted = await persistKeys(ctx, (keys) => keys.filter((key) => String(key.id) !== id))
+    const persisted = await persistKeys(ctx, (keys) => keys.filter((key) => String(key.id) !== id), seedKeys())
     if (persisted.ok !== true) { json(response, { ok: false, reason: persisted.reason }, 500); return }
     // An adopted key can live on a row the plugin did not write (apiKeyEnv: USTC_API_KEY), and
     // syncKeyRow leaves those alone; removing it explicitly is the only way to honour the delete.
     let row = await syncKeyRow(ctx, { id, label: target.label, ref: target.credential, remove: true })
     // An adopted key usually sits on a row the plugin did not write, and syncKeyRow deliberately
     // leaves user rows alone. Deleting the key means deleting that row, so force it here.
-    if (row.ok !== true || row.keep === true || row.unchanged === true) {
-      const forced = await removeProviderRow(ctx, 'ustc-' + id)
-      row = Object.assign({}, row, { forced: forced.ok === true, forcedReason: forced.reason })
+    if (row.ok !== true || row.unchanged === true) {
+      // Only a row pointing at this very credential may be removed: a user's own ustc-<id> row
+      // happens to share the id but carries their ref, and deleting it would break their setup.
+      const owns = providerRowUsesRef(ctx, 'ustc-' + id, target.credential)
+      if (owns === true) {
+        const forced = await removeProviderRow(ctx, 'ustc-' + id)
+        row = Object.assign({}, row, { forced: forced.ok === true, forcedReason: forced.reason })
+      } else {
+        row = Object.assign({}, row, { forced: false, forcedReason: 'row-owned-by-user' })
+      }
     }
     // The secret must not stay behind: a deleted key whose credential still resolves can be
     // re-adopted by a later import and keep spending quota.
@@ -271,7 +299,7 @@ export function registerPoolApi(ctx, options) {
       adopted.push({ id, label: normalizeLabel(entry.label || bare), credential: entry.ref })
     }
     if (adopted.length > 0) {
-      const persisted = await persistKeys(ctx, (keys) => keys.concat(adopted))
+      const persisted = await persistKeys(ctx, (keys) => keys.concat(adopted), seedKeys())
       if (persisted.ok !== true) { json(response, { ok: false, reason: persisted.reason }, 500); return }
       const rowFailures = []
       for (const key of adopted) {

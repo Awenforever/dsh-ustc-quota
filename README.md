@@ -23,7 +23,7 @@
 - `POST /plugins/dsh-ustc-quota/key/import`：从现有 `ustc-*` provider 行导入
 - `POST /plugins/dsh-ustc-quota/key/delete`：删除（`{"id":"wmw"}`）
 - `GET  /plugins/dsh-ustc-quota/pool/sessions` / `POST /pool/migrate`：查看/迁移仍在旧 provider 上的会话
-- `GET  /plugins/dsh-ustc-quota/pool/probe`：无界面验收（建一个临时会话跑一轮真实消息）
+- `POST /plugins/dsh-ustc-quota/pool/probe`：无界面验收（建一个临时会话跑一轮真实消息）
 
 ## 支持的环境
 

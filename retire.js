@@ -164,11 +164,14 @@ export function retireManager(profileDir) {
       const backup = join(backupDir, 'cordis.patch.yml')
       writeFileSync(backup, text, 'utf8')
       result.backups.push(backup)
+      // Validate the text before touching the file: refusing after the write leaves a broken
+      // patch behind, which is worse than not acting.
+      if (String(next).includes('ustc-provider-manager')) throw new Error('patch still references the manager')
       writeAtomic(patchPath, next)
-      const written = readFileSync(patchPath, 'utf8')
-      if (written !== next) throw new Error('patch write did not round-trip')
-      // A patch that lost its structure would break the next start, so refuse to leave it behind.
-      if (next.includes('ustc-provider-manager')) throw new Error('patch still references the manager')
+      if (readFileSync(patchPath, 'utf8') !== next) {
+        writeAtomic(patchPath, text)
+        throw new Error('patch write did not round-trip')
+      }
       result.patch = true
     }
   } catch (error) { result.errors.push('patch:' + String(error && (error.message || error)).slice(0, 120)) }
