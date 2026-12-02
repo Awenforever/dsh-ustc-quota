@@ -56,7 +56,7 @@ window.__ModuleLoader__.load({
         return 0;
       }
     }
-    const CLIENT_VERSION = '2.2.0';
+    const CLIENT_VERSION = '2.2.1';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -395,7 +395,6 @@ window.__ModuleLoader__.load({
     };
 
     const STYLE = {
-      autoLine: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', padding: '2px 0' },
       root: {
         width: '100%',
         minWidth: 0,
@@ -1166,12 +1165,7 @@ function formatCountdown(iso, now) {
       }, []);
       activeRef.current = active;
       const [snapshot, setSnapshot] = React.useState(null);
-      const [, bumpAuto] = React.useState(0);
-      React.useEffect(() => {
-        const listener = () => bumpAuto((value) => value + 1);
-        autoSelectListeners.add(listener);
-        return () => { autoSelectListeners.delete(listener) };
-      }, []);
+
       const [poolKeys, setPoolKeys] = React.useState(null);
       const [error, setError] = React.useState(null);
       const [loading, setLoading] = React.useState(true);
@@ -1402,7 +1396,6 @@ function formatCountdown(iso, now) {
       }, [wideProp]);
 
 
-      const autoLine = lastAutoSelect === null ? null : h('div', { style: STYLE.autoLine, title: '自动选择结果' }, lastAutoSelect);
       const keys = snapshot && Array.isArray(snapshot.keys) ? snapshot.keys : [];
       const warnings = snapshot && Array.isArray(snapshot.warnings) ? snapshot.warnings : [];
       const defaultProvider = snapshot && typeof snapshot.defaultProvider === 'string' ? snapshot.defaultProvider : null;
@@ -1865,7 +1858,6 @@ function formatCountdown(iso, now) {
           : null,
         updateNotice ? h('span', { style: STYLE.versionNote }, updateNotice) : null
         ),
-        lastAutoSelect === null ? null : h('span', { style: STYLE.versionNote, title: '自动选择结果' }, lastAutoSelect),
         warnings.length > 0
           ? h('span', { style: STYLE.warn, title: warnings.join('\n'), 'aria-label': t('warnings') }, '!')
           : null,
@@ -2037,7 +2029,6 @@ function formatCountdown(iso, now) {
         onMouseLeave: () => { setCardHovered(false); setMarkHovered(false); },
       }),
       header,
-      autoLine,
       restartBanner,
       body,
       updateModal

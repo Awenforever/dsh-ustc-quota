@@ -23,7 +23,7 @@ import { UpdateService } from './update.js';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { keysFromConfig, removeProviderRow, syncKeyRow } from './pool-config.js';
-import { readKeys as readStoredKeys } from './pool-store.js';
+import { readKeys as readStoredKeys, readOwnedProviders, writeOwnedProviders } from './pool-store.js';
 import { registerPoolApi } from './pool-api.js';
 import { profileDirFor, retireManager } from './retire.js';
 
@@ -34,7 +34,22 @@ const POOL_ROWS_PATH = '/plugins/dsh-ustc-quota/pool/rows'
 const poolSticky = new Map()
 const STICKY_LIMIT = 512
 /** Providers this process has confirmed as pool-owned, so a removed one can still be migrated. */
-const poolOwnedEver = new Set()
+const poolOwnedEver = readOwnedProviders()
+let ownedPersistTimer = null
+/** Remember pool-owned providers across restarts, without writing on every step. */
+function rememberOwned(providers) {
+  let added = false
+  for (const provider of providers) {
+    if (poolOwnedEver.has(provider)) continue
+    poolOwnedEver.add(provider)
+    added = true
+  }
+  if (added !== true || ownedPersistTimer !== null) return
+  ownedPersistTimer = setTimeout(() => {
+    ownedPersistTimer = null
+    writeOwnedProviders(poolOwnedEver)
+  }, 2000)
+}
 
 /** Remember a conversation's key without letting the map grow forever. */
 export function setSticky(sessionId, provider) {
@@ -250,7 +265,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '2.2.0';
+const PLUGIN_VERSION = '2.2.1';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -302,7 +317,7 @@ export function apply(ctx, config) {
         .map((entry) => 'ustc-' + entry.id)
         .filter((provider) => credentials.has(provider)))
       : new Set([...credentials.keys()].filter((provider) => live.get(provider) === credentials.get(provider)))
-    for (const provider of result) poolOwnedEver.add(provider)
+    rememberOwned(result)
     providerCache = result
     providerCacheAt.value = Date.now()
     return result
@@ -370,7 +385,14 @@ export function apply(ctx, config) {
         sessionId: options && typeof options.sessionId === 'string' ? options.sessionId : null,
         at: Date.now(),
       }
-      if (callSession !== null) lastCallBySession.set(callSession, lastCall)
+      if (callSession !== null) {
+        lastCallBySession.set(callSession, lastCall)
+        while (lastCallBySession.size > 256) {
+          const oldest = lastCallBySession.keys().next()
+          if (oldest.done === true) break
+          lastCallBySession.delete(oldest.value)
+        }
+      }
     } catch { /* never break a call */ }
     const chained = next()
     // The waterfall hands back a stream; watch it for a terminal failure without consuming it.
@@ -379,7 +401,7 @@ export function apply(ctx, config) {
         return (async function* observed() {
           // for-await forwards return() to the upstream generator, so a cancelled turn still runs
           // its cleanup; it does not forward throw(), which is why the catch below is explicit.
-          const session = lastCall !== null ? lastCall.sessionId : null
+          const session = callSession
           try {
             for await (const chunk of chained) {
               if (chunk && (chunk.type === 'text-delta' || chunk.type === 'block-end') && typeof session === 'string') {
@@ -396,6 +418,7 @@ export function apply(ctx, config) {
             }
           } catch (error) {
             lastTurnError = { sessionId: session, error: String(error && (error.message || error)).slice(0, 120) }
+            if (typeof session === 'string') lastTurnErrorBySession.set(session, lastTurnError)
             throw error
           }
         })()
@@ -708,19 +731,33 @@ export function apply(ctx, config) {
         } catch (error) {
           failed.push({ reason: String(error && (error.message || error)).slice(0, 160) })
         }
-        // Restore the user's default only if this call changed it.
-        if (savedDefaultForRestore !== null) {
+        // The host saves every selectModel as the new global default and does it asynchronously,
+        // so a value read here still looks unchanged. Restore unconditionally when anything was
+        // migrated, then verify the write actually landed.
+        let defaultRestored = null
+        if (savedDefaultForRestore !== null && migrated.length > 0
+          && defaultsForRestore && typeof defaultsForRestore.saveSelection === 'function') {
           try {
-            const now = defaultsForRestore && typeof defaultsForRestore.currentSelection === 'function'
-              ? defaultsForRestore.currentSelection()
-              : null
-            const changed = now === null || now.provider !== savedDefaultForRestore.provider || now.model !== savedDefaultForRestore.model
-            if (changed && defaultsForRestore && typeof defaultsForRestore.saveSelection === 'function') {
+            await defaultsForRestore.saveSelection(savedDefaultForRestore)
+            const after = typeof defaultsForRestore.currentSelection === 'function' ? defaultsForRestore.currentSelection() : null
+            defaultRestored = after === null
+              || (after.provider === savedDefaultForRestore.provider && after.model === savedDefaultForRestore.model)
+            if (defaultRestored !== true) {
+              // One retry: the previous save may still have been in flight.
               await defaultsForRestore.saveSelection(savedDefaultForRestore)
             }
-          } catch { /* the default is best-effort */ }
+          } catch (error) {
+            defaultRestored = false
+            result.reason = 'default-restore-failed:' + String(error && (error.message || error)).slice(0, 80)
+          }
         }
-        const body = JSON.stringify({ ok: failed.length === 0 && skipped.length === 0, migrated, failed, skipped })
+        const body = JSON.stringify({
+          ok: failed.length === 0 && skipped.length === 0 && defaultRestored !== false,
+          migrated,
+          failed,
+          skipped,
+          defaultRestored,
+        })
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         response.end(body)
       })

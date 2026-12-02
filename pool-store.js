@@ -25,7 +25,6 @@ export function keysFilePath() {
  */
 function adoptLegacyFiles(globalFile) {
   const marker = globalFile + '.adopted'
-  if (existsSync(marker)) return null
   let names = []
   try { names = readdirSync(dirname(globalFile)) } catch { return { ok: false, keys: [], reason: 'adopt-unreadable' } }
   const merged = []
@@ -57,7 +56,15 @@ function adoptLegacyFiles(globalFile) {
   // truth: merging siblings into it resurrects keys they deleted, and a deleted imported key can
   // still resolve its credential, so it would start spending quota again.
   let existing = null
-  try { existing = JSON.parse(readFileSync(globalFile, 'utf8')) } catch { existing = null }
+  let malformed = false
+  try {
+    const raw = readFileSync(globalFile, 'utf8')
+    try { existing = JSON.parse(raw) } catch { malformed = true }
+  } catch (error) {
+    // ENOENT is "nothing to merge into"; anything else is a real read problem.
+    malformed = !(error && error.code === 'ENOENT')
+  }
+  if (malformed === true) return { ok: false, keys: [], reason: 'adopt-canonical-malformed' }
   const existingKeys = existing && Array.isArray(existing.keys) ? existing.keys : []
   if (existingKeys.length > 0) {
     try { writeFileSync(marker, 'skipped:' + sources.join(','), 'utf8') } catch { /* advisory */ }
@@ -169,5 +176,34 @@ export function withKeyLock(task, options = {}) {
   } finally {
     try { closeSync(handle) } catch { /* ignore */ }
     try { unlinkSync(file) } catch { /* ignore */ }
+  }
+}
+
+/**
+ * Providers this installation has confirmed as pool-owned.
+ *
+ * The in-memory set is empty after a restart, and then a conversation still selected on a key
+ * the user deleted cannot be migrated. Persisting the ids makes that recovery survive restarts.
+ */
+export function ownedProvidersPath() {
+  return keysFilePath() + '.owned'
+}
+
+export function readOwnedProviders() {
+  try {
+    const parsed = JSON.parse(readFileSync(ownedProvidersPath(), 'utf8'))
+    return new Set(Array.isArray(parsed) ? parsed.filter((value) => typeof value === 'string') : [])
+  } catch {
+    return new Set()
+  }
+}
+
+export function writeOwnedProviders(ids) {
+  try {
+    const list = [...ids].filter((value) => typeof value === 'string').slice(0, 512)
+    writeFileSync(ownedProvidersPath(), JSON.stringify(list), 'utf8')
+    return { ok: true }
+  } catch (error) {
+    return { ok: false, reason: String(error && (error.message || error)).slice(0, 120) }
   }
 }
