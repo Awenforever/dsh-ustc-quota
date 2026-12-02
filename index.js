@@ -58,10 +58,13 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
   if (current === null || typeof current !== 'object') return null
   const allowed = options.allowed === undefined ? null : options.allowed
   const delegated = options.delegated === true
+  // A provider this process confirmed as pool-owned stays migratable after its row disappears:
+  // otherwise deleting a key strands every conversation still selected on it.
+  const previouslyPooled = options.previouslyPooled instanceof Set && options.previouslyPooled.has(current.provider)
   const owned = typeof current.provider === 'string'
     && current.provider.startsWith('ustc-')
     && current.provider !== PROVIDER
-    && (allowed === null || allowed === undefined || allowed.has(current.provider))
+    && ((allowed === null || allowed === undefined || allowed.has(current.provider)) || previouslyPooled)
   if (!owned) return null
   const pick = pickPoolKey(keys, sessionId, allowed)
   if (pick === null) return null
@@ -212,6 +215,8 @@ function unpackSessions(listed) {
   if (listed === null || typeof listed !== 'object') return null
   // A failed envelope is an unknown answer, not an empty list.
   if (listed.ok === false) return null
+  // The controller answers { items: [...] }; dropping this branch made every consumer throw.
+  if (Array.isArray(listed.items)) return listed.items
   if (listed.ok !== undefined || listed.value !== undefined) {
     const value = listed.value
     if (Array.isArray(value)) return value
@@ -245,7 +250,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '2.1.1';
+const PLUGIN_VERSION = '2.1.2';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -422,6 +427,27 @@ export function apply(ctx, config) {
     timers.push(setTimeout(() => attempt(0), 50))
     return () => { cancelled = true; for (const t of timers) clearTimeout(t) }
   }, 'dsh-ustc-quota: pool provider rows')
+  /** Model ids the provider rows declare, so a rotation cannot point at a missing model. */
+  const providerModelIds = () => {
+    try {
+      const editor = ctx.get('configEditor')
+      const rows = editor && typeof editor.configuration === 'function' ? editor.configuration() : null
+      if (!Array.isArray(rows)) return null
+      for (const row of rows) {
+        if (!row || !row.entry || !row.entry.options || row.entry.options.name !== '@deepseek-ai/dsh-llm-pi-ai') continue
+        const providers = row.entry.options.config && row.entry.options.config.providers
+        if (!providers || typeof providers !== 'object') continue
+        const ids = new Set()
+        for (const definition of Object.values(providers)) {
+          for (const model of Array.isArray(definition && definition.models) ? definition.models : []) {
+            if (model && typeof model.id === 'string') ids.add(model.id)
+          }
+        }
+        return ids
+      }
+      return null
+    } catch { return null }
+  }
   const dropCache = () => { providerCache = null; providerCacheAt.value = 0 }
   registerPoolApi(ctx, {
     routeBase: '/plugins/dsh-ustc-quota',
@@ -449,7 +475,11 @@ export function apply(ctx, config) {
       const sessionId = agent && agent.session && typeof agent.session.id === 'string' ? agent.session.id : null
       const allowed = poolProviders()
       const depth = agent && agent.options && Number.isFinite(agent.options.subagentDepth) ? agent.options.subagentDepth : 0
-      const decision = nextSelectionFor(current, poolSnapshot === null ? [] : poolSnapshot.keys, sessionId, { allowed, delegated: depth > 0 })
+      const decision = nextSelectionFor(current, poolSnapshot === null ? [] : poolSnapshot.keys, sessionId, {
+        allowed,
+        delegated: depth > 0,
+        previouslyPooled: poolOwnedEver,
+      })
       if (decision !== null) {
         if (decision.changed) {
           agent.model.select({
@@ -495,6 +525,21 @@ export function apply(ctx, config) {
       const composed = entry.options && entry.options.config && Object.keys(entry.options.config).length > 0
         ? entry.options.config
         : (target.override || {})
+      // Only a default that already belongs to the pool (or the retired edge provider) may be
+      // rotated: silently redirecting a user's own provider choice sends their traffic elsewhere.
+      const currentProvider = typeof composed.provider === 'string' ? composed.provider : ''
+      if (currentProvider !== PROVIDER && poolProviders().has(currentProvider) === false && currentProvider !== '') {
+        lastRotation = { pick: pick.provider, defaultProvider: currentProvider, reason: 'not-pool-managed', changed: false, error: null, at: Date.now() }
+        return
+      }
+      // The target row must actually offer the model the default names, or every new conversation
+      // fails at model resolution.
+      const targetModels = providerModelIds()
+      const wantedModel = typeof composed.model === 'string' ? composed.model : ''
+      if (wantedModel !== '' && targetModels !== null && !targetModels.has(wantedModel)) {
+        lastRotation = { pick: pick.provider, defaultProvider: currentProvider, reason: 'model-not-offered', changed: false, error: null, at: Date.now() }
+        return
+      }
       const changed = composed.provider !== pick.provider
       let error = null
       if (changed) {
@@ -508,9 +553,12 @@ export function apply(ctx, config) {
     } catch { /* rotation must never break the host */ }
   }
   ctx.effect(() => {
-    void rotateDefault()
-    const timer = setInterval(() => { void rotateDefault() }, 5 * 60 * 1000)
-    return () => clearInterval(timer)
+    // The provider rows are written a moment after apply, so rotating immediately always found
+    // "no usable key" and then waited five minutes.
+    const kick = [1500, 4000, 10000, 30000]
+    const timers = kick.map((delay) => setTimeout(() => { void rotateDefault() }, delay))
+    const interval = setInterval(() => { void rotateDefault() }, 5 * 60 * 1000)
+    return () => { for (const t of timers) clearTimeout(t); clearInterval(interval) }
   }, 'dsh-ustc-quota: default model rotation')
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
@@ -751,11 +799,28 @@ export function apply(ctx, config) {
         } catch (error) {
           scanError = String(error && (error.message || error)).slice(0, 120)
         }
-        if (scanError !== null || lingering.length > 0 || confirmed !== true) {
+        // A default model still naming the retired provider would hand it to every new
+        // conversation, which the session scan cannot see.
+        let defaultProvider = ''
+        try {
+          const editor = ctx.get('configEditor')
+          const rows = editor && typeof editor.configuration === 'function' ? editor.configuration() : []
+          for (const row of Array.isArray(rows) ? rows : []) {
+            if (!row || !row.entry || !row.entry.options || row.entry.options.name !== '@deepseek-ai/dsh-agent-default-model') continue
+            const config2 = row.entry.options.config && Object.keys(row.entry.options.config).length > 0 ? row.entry.options.config : (row.override || {})
+            defaultProvider = typeof config2.provider === 'string' ? config2.provider : ''
+            break
+          }
+        } catch { defaultProvider = '' }
+        const defaultBlocking = defaultProvider === PROVIDER
+        if (scanError !== null || lingering.length > 0 || confirmed !== true || defaultBlocking) {
           response.writeHead(409, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
           response.end(JSON.stringify({
             ok: false,
-            reason: scanError !== null ? 'scan-failed' : lingering.length > 0 ? 'legacy-sessions-remain' : 'migration-not-confirmed',
+            reason: scanError !== null ? 'scan-failed'
+              : lingering.length > 0 ? 'legacy-sessions-remain'
+                : defaultBlocking ? 'default-model-uses-legacy-provider'
+                  : 'migration-not-confirmed',
             scanError,
             lingering,
           }))
@@ -817,7 +882,18 @@ export function apply(ctx, config) {
               })
           }
         } catch { legacyInUse = true }
-        if (legacyInUse) keep.add(PROVIDER)
+        let defaultUsesLegacy = false
+        try {
+          const editor = ctx.get('configEditor')
+          const rows = editor && typeof editor.configuration === 'function' ? editor.configuration() : []
+          for (const row of Array.isArray(rows) ? rows : []) {
+            if (!row || !row.entry || !row.entry.options || row.entry.options.name !== '@deepseek-ai/dsh-agent-default-model') continue
+            const config3 = row.entry.options.config && Object.keys(row.entry.options.config).length > 0 ? row.entry.options.config : (row.override || {})
+            defaultUsesLegacy = config3.provider === PROVIDER
+            break
+          }
+        } catch { defaultUsesLegacy = true }
+        if (legacyInUse || defaultUsesLegacy) keep.add(PROVIDER)
         const editor = ctx.get('configEditor')
         let rows = []
         try { rows = editor && typeof editor.configuration === 'function' ? editor.configuration() : [] } catch { rows = [] }
@@ -867,7 +943,14 @@ export function apply(ctx, config) {
         const key = keys[0]
         let result = { ok: false, reason: 'no-key' }
         if (key !== undefined) {
-          result = await syncKeyRow(ctx, { id: key.id, label: key.label, ref: key.credential, rowId: 'ustc-lb' })
+          result = await syncKeyRow(ctx, {
+            id: key.id,
+            label: key.label,
+            ref: key.credential,
+            rowId: PROVIDER,
+            // Force the real gateway: the legacy row's baseURL points at the retired proxy.
+            baseURL: 'https://api.llm.ustc.edu.cn/',
+          })
         }
         const body = JSON.stringify({ ok: result.ok === true || result.unchanged === true, row: result })
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })

@@ -87,7 +87,12 @@ export function desiredProviderRow(existing, action) {
   if (RESERVED_KEY_IDS.has(action.id) || 'ustc-' + action.id === PROVIDER) {
     return { remove: false, skip: 'provider-id-reserved', row: null }
   }
-  if (existing !== undefined && existing !== null && existing.apiKeyEnv !== action.ref) {
+  // The retired edge row is ours to replace: it points at the old proxy and must become a real
+  // USTC row, otherwise every conversation left on it stays broken.
+  const legacyTakeover = action.rowId === PROVIDER
+    && existing && typeof existing.apiKeyEnv === 'string'
+    && existing.apiKeyEnv.startsWith(POOL_REF_PREFIX)
+  if (existing !== undefined && existing !== null && existing.apiKeyEnv !== action.ref && !legacyTakeover) {
     return { remove: false, skip: 'provider-route-owned-by-user', row: null }
   }
   const base = existing && typeof existing === 'object' ? existing : {}

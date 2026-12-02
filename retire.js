@@ -77,8 +77,9 @@ export function stripPatchEntry(text) {
     return m === null ? 0 : m[0].length
   }
   const namesManager = (line) => {
-    // Accept "- id: x", "-   id: x", "  id: x", quoted values and trailing comments.
-    const id = /^\s*(?:-\s+)?(?:id|name):\s*['"]?([^'"\s#]+)['"]?/.exec(line)
+    // Only a list entry ("- id: x" / "- name: x") identifies an entry; a nested `config: { id: … }`
+    // field is data, and matching it truncated unrelated entries.
+    const id = /^\s*-\s+(?:id|name):\s*['"]?([^'"\s#]+)['"]?/.exec(line)
     if (id === null) return false
     const value = id[1]
     return value === MANAGER_PACKAGE || value === MANAGER_ENTRY_ID || value.endsWith('/' + MANAGER_ENTRY_ID)

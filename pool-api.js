@@ -75,7 +75,10 @@ export async function persistKeys(ctx, mutate, seed = null) {
     // The seed comes from raw plugin config; storing it verbatim lets un-normalized ids survive
     // next to their normalized twins, which makes them impossible to delete.
     const normalizedSeed = Array.isArray(seed) && seed.length > 0 ? keysFromConfig({ keys: seed }) : []
-    const base35 = current.reason === 'absent' && normalizedSeed.length > 0 ? normalizedSeed : current.keys
+    // Normalize what is already stored too: a file written before ids were normalized keeps ids
+    // the UI never shows, which makes those keys impossible to delete.
+    const storedNormalized = current.reason === 'absent' ? [] : keysFromConfig({ keys: current.keys })
+    const base35 = current.reason === 'absent' && normalizedSeed.length > 0 ? normalizedSeed : storedNormalized
     const next = mutate(base35.map((key) => Object.assign({}, key)))
     if (!Array.isArray(next)) return { ok: false, reason: 'mutation did not return a key list' }
     const written = writeStoredKeys(next)
@@ -206,7 +209,15 @@ export function registerPoolApi(ctx, options) {
       // file is authoritative and hides the configured seeds.
       if (storeWasAbsent === true) {
         if (storeCreated === true) {
-          try { rmSync(keysFilePath(), { force: true }) } catch { /* best effort */ }
+          // Only remove the file if it still holds exactly what this request wrote; another
+          // process may have saved a different list meanwhile.
+          try {
+            const now = readStoredKeys()
+            const mine = JSON.stringify(now.ok === true ? now.keys : [])
+            if (now.ok === true && mine === JSON.stringify(previousKeys.concat([{ id, label, credential: ref }]))) {
+              rmSync(keysFilePath(), { force: true })
+            }
+          } catch { /* best effort */ }
         }
         return
       }

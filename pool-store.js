@@ -24,13 +24,17 @@ export function keysFilePath() {
  * data during a migration is the one mistake that cannot be undone.
  */
 function adoptLegacyFiles(globalFile) {
+  const marker = globalFile + '.adopted'
+  if (existsSync(marker)) return null
   let names = []
-  try { names = readdirSync(dirname(globalFile)) } catch { return null }
+  try { names = readdirSync(dirname(globalFile)) } catch { return { ok: false, keys: [], reason: 'adopt-unreadable' } }
   const merged = []
   const seen = new Set()
   const sources = []
   for (const name of names) {
-    if (!/^dsh-ustc-quota\..+\.keys\.json$/.test(name)) continue
+    // Only the exact shape the released build used: a profile name, not "backup" or "old".
+    if (!/^dsh-ustc-quota\.[A-Za-z0-9._-]+\.keys\.json$/.test(name)) continue
+    if (name === 'dsh-ustc-quota.keys.json') continue
     try {
       const parsed = JSON.parse(readFileSync(join(dirname(globalFile), name), 'utf8'))
       if (!parsed || !Array.isArray(parsed.keys)) continue
@@ -44,9 +48,28 @@ function adoptLegacyFiles(globalFile) {
       }
     } catch { /* skip an unreadable sibling */ }
   }
-  if (sources.length === 0) return null
+  if (sources.length === 0) {
+    try { writeFileSync(marker, 'none', 'utf8') } catch { /* marker is advisory */ }
+    return null
+  }
+  // Never create an authoritative empty file: that would hide the configured seeds forever.
+  const existing = (() => {
+    try { return JSON.parse(readFileSync(globalFile, 'utf8')) } catch { return null }
+  })()
+  for (const key of (existing && Array.isArray(existing.keys) ? existing.keys : [])) {
+    const credential = key && typeof key.credential === 'string' ? key.credential : ''
+    const id = key && typeof key.id === 'string' ? key.id : ''
+    if (id === '' || seen.has(id + '\u0000' + credential)) continue
+    seen.add(id + '\u0000' + credential)
+    merged.push(key)
+  }
+  if (merged.length === 0) {
+    try { writeFileSync(marker, 'empty', 'utf8') } catch { /* advisory */ }
+    return null
+  }
   const written = writeKeys(merged)
   if (written.ok !== true) return { ok: false, keys: [], reason: 'adopt-failed:' + written.reason }
+  try { writeFileSync(marker, sources.join(','), 'utf8') } catch { /* advisory */ }
   return { ok: true, keys: merged, reason: 'adopted', adoptedFrom: sources }
 }
 
@@ -60,17 +83,15 @@ function adoptLegacyFiles(globalFile) {
 export function readKeys() {
   const file = keysFilePath()
   let raw
+  // A released build named the file per profile, so an installation that ran it may hold keys in
+  // a sibling even when the canonical file already exists. Merge those once, then leave a marker.
+  const adoptedNow = adoptLegacyFiles(file)
+  if (adoptedNow !== null && adoptedNow.ok === true) return adoptedNow
   try {
     raw = readFileSync(file, 'utf8')
   } catch (error) {
     const code = error && error.code ? error.code : ''
-    if (code === 'ENOENT') {
-      // A released build named this file per profile, so an installation that ran it keeps its
-      // keys in a sibling file. Adopt those instead of reporting an empty pool.
-      const adopted = adoptLegacyFiles(file)
-      if (adopted !== null) return adopted
-      return { ok: true, keys: [], reason: 'absent' }
-    }
+    if (code === 'ENOENT') return { ok: true, keys: [], reason: 'absent' }
     return { ok: false, keys: [], reason: 'unreadable:' + code }
   }
   try {
