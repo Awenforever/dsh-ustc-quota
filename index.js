@@ -270,7 +270,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '2.6.0';
+const PLUGIN_VERSION = '2.7.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -792,11 +792,32 @@ export function apply(ctx, config) {
           // usable row, fall back to a configured pool provider so old conversations can still
           // be moved off the retired one.
           let pick = pickPoolKey(snapshot && snapshot.keys, null, allowedProviders)
+          // The fallback may only offer keys that are enabled and whose credential actually
+          // resolves: migrating a conversation onto a disabled or credential-less key breaks it
+          // just as surely as leaving it on the retired provider.
+          const usableFallback = []
+          {
+            const store = ctx.get('credentials')
+            for (const provider of [...allowedProviders].sort()) {
+              const key = keysFromConfig({ keys: ownKeys() }).find((entry) => 'ustc-' + entry.id === provider)
+              if (key === undefined || key.enabled === false) continue
+              let resolves = false
+              try {
+                const resolved = store && typeof store.resolve === 'function' ? await store.resolve(key.credential) : null
+                const value = resolved && typeof resolved.value === 'string' ? resolved.value.trim() : ''
+                resolves = value !== ''
+              } catch { resolves = false }
+              if (!resolves) continue
+              const models = providerModelIds(provider)
+              if (models === null) continue
+              usableFallback.push({ provider, models })
+            }
+          }
           if (pick === null) {
             // Same shape as pickPoolKey's return value: a bare string here made callers read
             // pick.provider as undefined, and every session then failed model resolution.
-            const first = [...allowedProviders].sort()[0]
-            pick = first === undefined ? null : { provider: first }
+            const first = usableFallback[0]
+            pick = first === undefined ? null : { provider: first.provider }
           }
           const pickProvider = pick !== null && typeof pick.provider === 'string' ? pick.provider : null
           if (pickProvider === null) throw new Error('no-usable-key')
@@ -826,13 +847,18 @@ export function apply(ctx, config) {
             }
             if (selection.provider !== 'ustc-lb') continue
             try {
+              const wantedModel = selection.model || 'deepseek-flash'
+              // The chosen key must actually declare this model, or the host rejects the
+              // selection and the conversation stays on the retired provider.
+              const matching = usableFallback.find((candidate) => candidate.models.has(wantedModel))
+              const target = matching !== undefined ? matching.provider : pickProvider
               await controller.selectModel({
                 sessionId,
-                provider: pickProvider,
-                model: selection.model || 'deepseek-flash',
+                provider: target,
+                model: wantedModel,
                 ...(selection.reasoningEffort === null ? {} : { reasoningEffort: selection.reasoningEffort }),
               })
-              migrated.push({ sessionId, provider: pickProvider })
+              migrated.push({ sessionId, provider: target })
             } catch (error) {
               failed.push({ sessionId, reason: String(error && (error.message || error)).slice(0, 120) })
             }
@@ -862,8 +888,10 @@ export function apply(ctx, config) {
         }
         // Only a run that actually moved something proves anything; a later no-op must not erase
         // the proof of an earlier successful migration.
-        if (migrated.length > 0 && failed.length === 0) {
-          migrateProof = { at: Date.now(), migrated: migrated.length, failed: 0, skipped: skipped.length }
+        // Proof requires a clean run: one unreadable conversation is exactly what the alias
+        // gate would then mis-judge, so a partial migration must not authorise retirement.
+        if (migrated.length > 0 && failed.length === 0 && skipped.length === 0 && defaultRestored !== false) {
+          migrateProof = { at: Date.now(), migrated: migrated.length, failed: 0, skipped: 0 }
         }
         const body = JSON.stringify({
           ok: failed.length === 0 && skipped.length === 0 && defaultRestored !== false,
@@ -1038,14 +1066,20 @@ export function apply(ctx, config) {
           try {
             const store = ctx.get('credentials')
             const resolved = store && typeof store.resolve === 'function' ? await store.resolve(aliased.ref) : null
-            aliasCredentialOk = resolved !== null && resolved !== undefined
-              && !(typeof resolved.value === 'string' && resolved.value === '')
+            const value = resolved && typeof resolved.value === 'string' ? resolved.value.trim() : ''
+            aliasCredentialOk = value !== ''
           } catch { aliasCredentialOk = false }
+          // Every lingering conversation must be read in full: an unknown model cannot be proven
+          // covered, and an empty requirement set would make the check pass by accident.
           const wanted = new Set()
+          let readable = true
           for (const item of itemsForAlias) {
-            if (item && item.selection && typeof item.selection.model === 'string') wanted.add(item.selection.model)
+            const model = item && item.selection && typeof item.selection.model === 'string' ? item.selection.model : ''
+            if (model === '') { readable = false; continue }
+            wanted.add(model)
           }
-          aliasModelsOk = aliased.models instanceof Set && [...wanted].every((id) => aliased.models.has(id))
+          aliasModelsOk = readable && wanted.size > 0 && aliased.models instanceof Set
+            && [...wanted].every((id) => aliased.models.has(id))
         }
         const safeByAlias = aliasCredentialOk && aliasModelsOk
         // A query parameter is a claim, not proof: only a migration this process just performed

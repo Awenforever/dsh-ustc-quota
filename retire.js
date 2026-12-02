@@ -70,6 +70,18 @@ export function stripManifest(text) {
  * parser; so this walks the document line by line, recognises an entry whose id or name names
  * the manager, and drops that entry's whole block (including blank lines and nested items).
  */
+/** True when the text still has an entry (not a comment) naming the manager. */
+function hasManagerEntry(text) {
+  for (const line of String(text).split(/\r?\n/)) {
+    if (/^\s*#/.test(line)) continue
+    if (!/^\s*-\s+(?:id|name):/.test(line)) continue
+    if (line.includes(MANAGER_ENTRY_ID)) return true
+  }
+  // A flow-style entry also counts: refusing to act is better than missing it.
+  if (/^\s*-\s*\{[^}]*ustc-provider-manager/m.test(String(text))) return true
+  return false
+}
+
 export function stripPatchEntry(text) {
   const lines = String(text).split(/\r?\n/)
   const indentOf = (line) => {
@@ -168,12 +180,14 @@ export function retireManager(profileDir) {
     if (next === null) {
       // "Not found" is only success when the text really has no entry for the manager: a shape
       // this stripper cannot parse must not be reported as nothing to do.
-      if (patchText.includes(MANAGER_ENTRY_ID)) throw new Error('unsupported-patch-shape')
+      // Only an entry-shaped line counts: a comment or a block scalar that merely mentions the
+      // name must not block retirement.
+      if (hasManagerEntry(patchText)) throw new Error('unsupported-patch-shape')
     } else {
       const backup = join(backupDir, 'cordis.patch.yml')
       writeFileSync(backup, patchText, 'utf8')
       result.backups.push(backup)
-      if (String(next).includes(MANAGER_ENTRY_ID)) throw new Error('patch still references the manager')
+      if (hasManagerEntry(next)) throw new Error('patch still references the manager')
       writeAtomic(patchPath, next)
       if (readFileSync(patchPath, 'utf8') !== next) {
         writeAtomic(patchPath, patchText)
@@ -225,6 +239,14 @@ export function retireManager(profileDir) {
       try { writeAtomic(manifestPath, manifestText) } catch { /* best effort */ }
       result.manifest = false
     }
+  }
+  // Any failure after the patch was rewritten must put it back too: a half-retired profile
+  // (patch clean, manifest still declaring the package) is the state the next start cannot fix.
+  if (result.errors.length > 0 && result.patch === true && typeof patchText === 'string') {
+    try {
+      writeAtomic(patchPath, patchText)
+      result.patch = false
+    } catch { result.errors.push('patch-rollback:failed') }
   }
   result.changed = result.manifest || result.patch || result.nodeModules
   return result

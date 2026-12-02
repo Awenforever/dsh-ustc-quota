@@ -66,7 +66,10 @@ async function mount(t, options = {}) {
       if (name === 'configEditor') return editor
       if (name === 'credentials') {
         return {
-          resolve: async (ref) => state.credentialStore.get(ref) || null,
+          resolve: async (ref) => {
+            const value = state.credentialStore.get(ref)
+            return typeof value === 'string' ? { value } : null
+          },
           set: async (ref, value) => { state.credentialStore.set(ref, value) },
           unset: async (ref) => { state.credentialStore.delete(ref) },
         }
@@ -197,4 +200,40 @@ test('a row the HMR transaction rejected is retried until it lands', async (t) =
   const finalRow = (third.rows || []).find((row) => row.id === 'a')
   assert.ok(finalRow !== undefined, 'the key must still be tracked: ' + JSON.stringify(third))
   assert.equal(finalRow.ok, true, 'the retry must eventually write the row: ' + JSON.stringify(third.rows))
+})
+
+test('an unreadable conversation blocks the alias shortcut, so retirement is refused', async (t) => {
+  // A conversation whose selection cannot be read must never count as "covered" by the alias:
+  // the requirement set would be empty and every() would pass by accident.
+  const { routes, state, providers } = await mount(t, {
+    keys: [{ id: 'a', label: 'a', credential: 'USTC_POOL_A_API_KEY' }],
+    sessions: [{ sessionId: 's1', blank: false, projections: { values: {} } }],
+  })
+  state.credentialStore.set('USTC_POOL_A_API_KEY', 'sk-a')
+  // Install a well-formed alias row so only the model-coverage question remains.
+  providers.push({
+    id: 'ustc-lb',
+    definition: { apiKeyEnv: 'USTC_POOL_A_API_KEY', baseURL: 'https://api.llm.ustc.edu.cn/', models: [{ id: 'deepseek-v4' }] },
+  })
+  const reply = await call({ handler: routes.get('/plugins/dsh-ustc-quota/pool/retire-legacy').handler, method: 'POST', url: '/plugins/dsh-ustc-quota/pool/retire-legacy?migrated=1&profile=desktop', body: '{}' })
+  assert.equal(reply.status, 409, reply.body)
+})
+
+test('migration never lands on a disabled or credential-less key', async (t) => {
+  const { routes, state, providers } = await mount(t, {
+    keys: [
+      { id: 'off', label: 'off', credential: 'USTC_POOL_OFF_API_KEY', enabled: false },
+      { id: 'on', label: 'on', credential: 'USTC_POOL_ON_API_KEY' },
+    ],
+    sessions: [{ sessionId: 's1', blank: false, projections: { values: { modelSelection: { lastUsed: { provider: 'ustc-lb', model: 'deepseek-flash' } } } } }],
+  })
+  // Both credentials resolve; the disabled flag is the only reason to skip one.
+  state.credentialStore.set('USTC_POOL_ON_API_KEY', 'sk-on')
+  state.credentialStore.set('USTC_POOL_OFF_API_KEY', 'sk-off')
+  const reply = await call({ handler: routes.get('/plugins/dsh-ustc-quota/pool/migrate').handler, method: 'POST', url: '/plugins/dsh-ustc-quota/pool/migrate', body: '{}' })
+  const parsed = JSON.parse(reply.body)
+  for (const entry of parsed.migrated) {
+    assert.notEqual(entry.provider, 'ustc-off', 'a disabled key must never be the migration target: ' + reply.body)
+  }
+  void providers
 })
