@@ -128,3 +128,11 @@ export function retireManager(profileDir) {
   } catch { /* keep the copy if it cannot be moved */ }
   return result
 }
+
+/** Resolve an explicitly named profile directory, refusing anything that escapes profiles/. */
+export function profileDirFor(name, root = join(homedir(), '.dsh', 'profiles')) {
+  if (typeof name !== 'string' || name === '' || /[\\/]|\.\./.test(name)) return null
+  const dir = join(root, name)
+  if (!existsSync(join(dir, 'package.json'))) return null
+  return dir
+}

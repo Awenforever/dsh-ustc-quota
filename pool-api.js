@@ -52,7 +52,11 @@ export function idForLabel(label) {
 
 /** Persist the key list to the plugin's own store. */
 export async function persistKeys(ctx, mutate) {
-  const base = readStoredKeys()
+  const current = readStoredKeys()
+  // Never rewrite a file we could not read: that would replace every key with the mutation
+  // result and lose the credential refs the user already had.
+  if (current.ok === false) return { ok: false, reason: 'store-' + current.reason }
+  const base = current.keys
   const next = mutate(base.map((key) => Object.assign({}, key)))
   if (!Array.isArray(next)) return { ok: false, reason: 'mutation did not return a key list' }
   const written = writeStoredKeys(next)
@@ -64,6 +68,19 @@ export function registerPoolApi(ctx, options) {
   const base = options && typeof options.routeBase === 'string' ? options.routeBase : '/plugins/dsh-ustc-quota'
   const readKeys = options && typeof options.readKeys === 'function' ? options.readKeys : () => []
   const changed = options && typeof options.onChange === 'function' ? options.onChange : () => {}
+  // The host does not authenticate plugin routes, so every management route repeats the same
+  // Host/peer check and a method whitelist: without it any loopback page could add or delete keys.
+  const guard = options && typeof options.guard === 'function' ? options.guard : null
+  const deny = options && typeof options.reject === 'function' ? options.reject : null
+  const gate = (methods, handler) => (request, response) => {
+    if (guard !== null) {
+      const reason = guard(request)
+      if (reason !== null) { if (deny !== null) deny(response, reason); else json(response, { ok: false, reason }, 403); return }
+    }
+    const method = typeof request.method === 'string' ? request.method.toUpperCase() : 'GET'
+    if (!methods.includes(method)) { json(response, { ok: false, reason: 'method-not-allowed' }, 405); return }
+    return handler(request, response)
+  }
 
   const list = async () => keysFromConfig({ keys: readKeys() })
 
@@ -73,6 +90,12 @@ export function registerPoolApi(ctx, options) {
     const label = normalizeLabel(body.label ?? body.name ?? '')
     const secret = typeof body.secret === 'string' ? body.secret.trim() : ''
     if (label === '' || secret === '') { json(response, { ok: false, reason: 'label-and-secret-required' }, 400); return }
+    // A control character makes the credential unusable later: the Authorization header is built
+    // from it and fetch rejects invalid header values, so the key would silently never work.
+    if (/[\u0000-\u001f\u007f]/.test(secret) || secret.length > 4096) {
+      json(response, { ok: false, reason: 'invalid-secret' }, 400)
+      return
+    }
     const id = idForLabel(label)
     if (id === '') { json(response, { ok: false, reason: 'reserved-key-id' }, 400); return }
     const ref = refFor(label)
@@ -101,9 +124,17 @@ export function registerPoolApi(ctx, options) {
     if (target === undefined) { json(response, { ok: false, reason: 'unknown-key' }, 404); return }
     const persisted = await persistKeys(ctx, (keys) => keys.filter((key) => String(key.id) !== id))
     if (persisted.ok !== true) { json(response, { ok: false, reason: persisted.reason }, 500); return }
-    await syncKeyRow(ctx, { id, label: target.label, ref: target.credential, remove: true })
+    const row = await syncKeyRow(ctx, { id, label: target.label, ref: target.credential, remove: true })
+    // The secret must not stay behind: a deleted key whose credential still resolves can be
+    // re-adopted by a later import and keep spending quota.
+    let credentialRemoved = false
+    const store = ctx.get('credentials')
+    const ref = typeof target.credential === 'string' ? target.credential : ''
+    if (ref.startsWith('USTC_POOL_') && store && typeof store.unset === 'function') {
+      try { await store.unset(ref); credentialRemoved = true } catch { credentialRemoved = false }
+    }
     changed()
-    json(response, { ok: true, removed: id })
+    json(response, { ok: row.ok === true || row.keep === true, removed: id, credentialRemoved, row })
   }
 
   const importKeys = async (request, response) => {
@@ -125,6 +156,10 @@ export function registerPoolApi(ctx, options) {
         // whoever wrote it. Deriving the id from the credential ref turned USTC_API_KEY into
         // "api_key" and produced a second provider row for the same key.
         if (ref === '' || ref === 'USTC_POOL_LB_EDGE_TOKEN') continue
+        // Only providers that talk to the USTC gateway may be adopted: importing a row that
+        // points elsewhere would send that key to the USTC quota endpoints.
+        const baseUrl = definition && typeof definition.baseURL === 'string' ? definition.baseURL : ''
+        if (baseUrl !== '' && !/^https?:\/\/api\.llm\.ustc\.edu\.cn(?:\/|$)/i.test(baseUrl)) continue
         const bare = providerId.startsWith('ustc-') ? providerId.slice(5) : ''
         if (bare === '' || bare === 'lb') continue
         candidates.set(bare, { ref, label: definition && typeof definition.displayName === 'string' ? definition.displayName : bare })
@@ -154,24 +189,24 @@ export function registerPoolApi(ctx, options) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: base + '/keys',
-    handler: (request, response) => { void (async () => json(response, { ok: true, keys: await list() }))() },
+    handler: gate(['GET'], (request, response) => { void (async () => json(response, { ok: true, keys: await list() }))() }),
   }), 'dsh-ustc-quota: key list')
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: base + '/key',
-    handler: (request, response) => { void saveKey(request, response) },
+    handler: gate(['POST'], (request, response) => { void saveKey(request, response) }),
   }), 'dsh-ustc-quota: key save')
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: base + '/key/delete',
-    handler: (request, response) => { void deleteKey(request, response) },
+    handler: gate(['POST'], (request, response) => { void deleteKey(request, response) }),
   }), 'dsh-ustc-quota: key delete')
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: base + '/key/import',
-    handler: (request, response) => { void importKeys(request, response) },
+    handler: gate(['POST'], (request, response) => { void importKeys(request, response) }),
   }), 'dsh-ustc-quota: key import')
 }

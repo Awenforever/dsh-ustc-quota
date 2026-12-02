@@ -19,10 +19,10 @@ test('a label becomes a stable, non-reserved key id', () => {
 test('persisting a key survives a fresh read', async () => {
   const result = await persistKeys({}, (keys) => keys.concat([{ id: 'new', label: 'new', credential: 'USTC_POOL_NEW_API_KEY' }]))
   assert.equal(result.ok, true)
-  assert.deepEqual(readKeys().map((key) => key.id), ['new'])
+  assert.deepEqual(readKeys().keys.map((key) => key.id), ['new'])
 })
 
 test('a second write replaces the first without leaving duplicates', async () => {
   await persistKeys({}, (keys) => keys.concat([{ id: 'second', label: 'second', credential: 'USTC_POOL_SECOND_API_KEY' }]))
-  assert.deepEqual(readKeys().map((key) => key.id), ['new', 'second'])
+  assert.deepEqual(readKeys().keys.map((key) => key.id), ['new', 'second'])
 })

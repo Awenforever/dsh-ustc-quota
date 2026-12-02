@@ -23,7 +23,7 @@ import { UpdateService } from './update.js';
 import { keysFromConfig, removeProviderRow, syncKeyRow } from './pool-config.js';
 import { readKeys as readStoredKeys } from './pool-store.js';
 import { registerPoolApi } from './pool-api.js';
-import { findProfile, retireManager } from './retire.js';
+import { findProfile, profileDirFor, retireManager } from './retire.js';
 
 const ROUTE_PATH = '/plugins/dsh-ustc-quota/snapshot'
 const POOL_CALL_PATH = '/plugins/dsh-ustc-quota/pool/last'
@@ -56,7 +56,11 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
     .filter((entry) => entry && entry.provider === current.provider)
     .map((entry) => Math.max(0, ...(Array.isArray(entry.windows) ? entry.windows : []).map((window) => (window && typeof window.ratio === 'number' ? window.ratio : 0)), 0))
     .reduce((a, b) => Math.max(a, b), 0)
-  if (!delegated && worst < WALL_RATIO) {
+  const held = (Array.isArray(keys) ? keys : []).find((entry) => entry && entry.provider === current.provider)
+  // A key that is blocked, failing its quota probe or disabled must never be kept: sticky is a
+  // cache-affinity preference, not a promise to keep using a broken key.
+  const healthy = held !== undefined && held.blocked !== true && held.ok !== false && held.enabled !== false
+  if (!delegated && healthy && worst < WALL_RATIO) {
     // Respect the key this conversation is already on: a manual choice must survive, and a
     // healthy key must not be abandoned just because another one is quieter.
     if (typeof sessionId === 'string') poolSticky.set(sessionId, current.provider)
@@ -163,7 +167,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '2.0.5';
+const PLUGIN_VERSION = '2.0.6';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -178,9 +182,12 @@ export const inject = ['webServer'];
 export function apply(ctx, config) {
   const settings = normalizeConfig(config);
   const poolProviders = () => new Set(keysFromConfig({ keys: ownKeys() }).map((key) => 'ustc-' + key.id))
+  // The file is authoritative once it exists: an explicitly empty list means "no keys", and
+  // falling back to the plugin config would resurrect keys the user just deleted.
   const ownKeys = () => {
     const stored = readStoredKeys()
-    if (Array.isArray(stored) && stored.length > 0) return stored
+    if (stored.ok === false) return config && Array.isArray(config.keys) ? config.keys : []
+    if (stored.reason !== 'absent') return stored.keys
     return config && Array.isArray(config.keys) ? config.keys : []
   }
   const poolKeySource = createPoolKeySource(ctx, ownKeys);
@@ -234,6 +241,8 @@ export function apply(ctx, config) {
     routeBase: '/plugins/dsh-ustc-quota',
     readKeys: ownKeys,
     onChange: () => {},
+    guard: guardRequest,
+    reject: rejectGuard,
   })
   // Every agent — top-level or delegated child — gets its key here.
   //
@@ -278,7 +287,7 @@ export function apply(ctx, config) {
   const rotateDefault = async () => {
     try {
       const snapshot = await reader.snapshot(false, 'zh')
-      const pick = pickPoolKey(snapshot && snapshot.keys, null)
+      const pick = pickPoolKey(snapshot && snapshot.keys, null, poolProviders())
       if (pick === null) return
       const editor = ctx.get('configEditor')
       if (!editor || typeof editor.configuration !== 'function' || typeof editor.edit !== 'function') return
@@ -379,17 +388,11 @@ export function apply(ctx, config) {
           ok: true,
           rawKeys: listed && typeof listed === 'object' ? Object.keys(listed).slice(0, 12) : typeof listed,
           count: items.length,
-          sessions: items.slice(0, 50).map((item) => {
-            const proj = item && item.projections
-            return {
-              id: item && item.sessionId ? item.sessionId : null,
-              blank: item && item.blank === true,
-              selection: agentSelection(item && item.sessionId ? item.sessionId : null) || readSelection(proj),
-              projType: proj === null || proj === undefined ? String(proj) : (proj instanceof Map ? 'Map' : Object.prototype.toString.call(proj)),
-              projKeys: proj instanceof Map ? [...proj.keys()].slice(0, 8) : (proj && typeof proj === 'object' ? Object.keys(proj).slice(0, 8) : []),
-              projSample: (() => { try { return JSON.stringify(proj instanceof Map ? [...proj.values()] : proj).slice(0, 240) } catch { return 'unserializable' } })(),
-            }
-          }),
+          sessions: items.slice(0, 50).map((item) => ({
+            id: item && item.sessionId ? item.sessionId : null,
+            blank: item && item.blank === true,
+            selection: agentSelection(item && item.sessionId ? item.sessionId : null) || readSelection(item && item.projections),
+          })),
         })
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         response.end(body)
@@ -489,10 +492,20 @@ export function apply(ctx, config) {
     path: '/plugins/dsh-ustc-quota/pool/retire-legacy',
     handler: guarded((request, response) => {
       void (async () => {
-        const profile = findProfile()
-        const result = profile === null ? { profile: null, reason: 'profile-not-found' } : retireManager(profile)
+        // Retiring rewrites a profile manifest, so the caller must say which profile. Guessing
+        // from the filesystem hit a different profile in practice (a link: install makes the
+        // plugin directory ambiguous), which would damage an unrelated installation.
+        let requested = null
+        try { requested = new URL(request.url, 'http://127.0.0.1').searchParams.get('profile') } catch { requested = null }
+        const profile = requested === null ? null : profileDirFor(requested)
+        if (profile === null) {
+          response.writeHead(400, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          response.end(JSON.stringify({ ok: false, reason: 'profile-required', hint: 'append ?profile=<name>' }))
+          return
+        }
+        const result = retireManager(profile)
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-        response.end(JSON.stringify({ ok: profile !== null, ...result }))
+        response.end(JSON.stringify({ ok: result.manifest || result.patch || result.nodeModules, ...result }))
       })()
     }, ['POST']),
   }), 'dsh-ustc-quota: retire legacy pool')
@@ -502,7 +515,10 @@ export function apply(ctx, config) {
     path: '/plugins/dsh-ustc-quota/pool/cleanup',
     handler: guarded((request, response) => {
       void (async () => {
-        const keep = new Set(ownKeys().map((key) => 'ustc-' + String(key.id)))
+        // Normalized ids match the rows that were actually written, and the legacy bridge row is
+        // kept until every conversation has moved off it.
+        const keep = new Set(keysFromConfig({ keys: ownKeys() }).map((key) => 'ustc-' + key.id))
+        keep.add(PROVIDER)
         const editor = ctx.get('configEditor')
         let rows = []
         try { rows = editor && typeof editor.configuration === 'function' ? editor.configuration() : [] } catch { rows = [] }
@@ -521,7 +537,8 @@ export function apply(ctx, config) {
             removed.push({ providerId, ...result })
           }
         }
-        const body = JSON.stringify({ ok: true, removed })
+        const failed = removed.filter((entry) => entry.ok !== true && entry.reason !== 'not-pool-owned')
+        const body = JSON.stringify({ ok: failed.length === 0, removed })
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         response.end(body)
       })()
