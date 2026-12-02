@@ -3,7 +3,7 @@
 // The pool is no longer a proxy: a key is "using it" means the conversation selected the
 // native provider row this module writes. These routes only maintain that list.
 
-import { keysFilePath, markAdopted, readKeys as readStoredKeys, withKeyLock, writeKeys as writeStoredKeys } from './pool-store.js'
+import { keysFilePath, markAdopted, readRawKeysFile, readKeys as readStoredKeys, restoreRawKeysFile, withKeyLock, writeKeys as writeStoredKeys } from './pool-store.js'
 import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { defaultProfilesRoot } from './retire.js'
@@ -253,42 +253,22 @@ export function registerPoolApi(ctx, options) {
         if (value !== null && value !== '') previousSecret = value
       }
     } catch { previousSecret = null }
-    const priorStore = readStoredKeys()
-    const previousKeys = priorStore.ok === true ? priorStore.keys : []
-    const storeWasAbsent = priorStore.reason === 'absent'
-    let storeCreated = false
+    const rawBefore = readRawKeysFile()
     try { await store.set(ref, secret) } catch { json(response, { ok: false, reason: 'credential-write-failed' }, 500); return }
     const persisted = await persistKeys(ctx, (keys) => {
       const rest = keys.filter((key) => String(key.id) !== id && String(key.credential) !== ref)
       rest.push({ id, label, credential: ref })
       return rest
     }, seedKeys())
-    // A failed save must restore what was there: removing the entry and unsetting the ref would
-    // destroy a working key while the user only tried to update it.
+    // A failed save must restore what was there: recomputing the list from an in-memory snapshot
+    // overwrites whatever another process saved meanwhile, so the exact bytes are put back.
     const rollback = async () => {
       try {
         if (previousSecret !== null) await store.set(ref, previousSecret)
         else if (typeof store.unset === 'function') await store.unset(ref)
       } catch { /* best effort */ }
-      // A file that did not exist before must not exist after a failed save: an empty-but-present
-      // file is authoritative and hides the configured seeds.
-      if (storeWasAbsent === true) {
-        if (storeCreated === true) {
-          // Only remove the file if it still holds exactly what this request wrote; another
-          // process may have saved a different list meanwhile.
-          try {
-            const now = readStoredKeys()
-            const mine = JSON.stringify(now.ok === true ? now.keys : [])
-            if (now.ok === true && mine === JSON.stringify(previousKeys.concat([{ id, label, credential: ref }]))) {
-              rmSync(keysFilePath(), { force: true })
-            }
-          } catch { /* best effort */ }
-        }
-        return
-      }
-      try { await persistKeys(ctx, () => previousKeys) } catch { /* best effort */ }
+      restoreRawKeysFile(rawBefore)
     }
-    if (storeWasAbsent === true) storeCreated = true
     if (persisted.ok !== true) { await rollback(); json(response, { ok: false, reason: persisted.reason }, 500); return }
     const row = await syncKeyRow(ctx, { id, label, ref })
     if (row.ok !== true) {
@@ -296,7 +276,6 @@ export function registerPoolApi(ctx, options) {
       json(response, { ok: false, reason: row.reason, key: { id, label, credential: ref } }, 500)
       return
     }
-    if (storeWasAbsent === true) storeCreated = true
     changed('save')
     json(response, { ok: true, key: { id, label, credential: ref } })
   }
@@ -309,39 +288,58 @@ export function registerPoolApi(ctx, options) {
     const current = await list()
     const target = current.find((key) => key.id === id)
     if (target === undefined) { json(response, { ok: false, reason: 'unknown-key' }, 404); return }
-    const persisted = await persistKeys(ctx, (keys) => keys.filter((key) => String(key.id) !== id), seedKeys())
-    if (persisted.ok !== true) { json(response, { ok: false, reason: persisted.reason }, 500); return }
-    // The credential store is shared by every profile under this DSH home, so a ref another
-    // profile still points at must keep its secret; deleting it would break that profile.
+    const rawBefore = readRawKeysFile()
+    // Irreversible steps first: the provider row and the credential are what a running
+    // conversation depends on, so the list is only rewritten once they are settled.
     const sharedElsewhere = refUsedByOtherProfile(ctx, target.credential)
-    // An adopted key can live on a row the plugin did not write (apiKeyEnv: USTC_API_KEY), and
-    // syncKeyRow leaves those alone; removing it explicitly is the only way to honour the delete.
-    let row = await syncKeyRow(ctx, { id, label: target.label, ref: target.credential, remove: true })
-    // An adopted key usually sits on a row the plugin did not write, and syncKeyRow deliberately
-    // leaves user rows alone. Deleting the key means deleting that row, so force it here.
-    if (row.ok !== true || row.unchanged === true) {
-      // Only a row pointing at this very credential may be removed: a user's own ustc-<id> row
-      // happens to share the id but carries their ref, and deleting it would break their setup.
-      const owns = providerRowUsesRef(ctx, 'ustc-' + id, target.credential)
-      if (owns === null) {
-        row = Object.assign({}, row, { forced: false, forcedReason: 'ownership-unknown' })
-      } else if (owns === true) {
-        const forced = await removeProviderRow(ctx, 'ustc-' + id)
-        row = Object.assign({}, row, { forced: forced.ok === true, forcedReason: forced.reason })
-      } else {
-        row = Object.assign({}, row, { forced: false, forcedReason: 'row-owned-by-user' })
+    let row = { ok: true, unchanged: true }
+    const owns = providerRowUsesRef(ctx, 'ustc-' + id, target.credential)
+    if (owns === null) {
+      // Ownership unknown: deleting the row could break a user's own provider, so refuse.
+      json(response, { ok: false, reason: 'ownership-unknown', removed: null }, 503)
+      return
+    }
+    if (owns === true) {
+      const forced = await removeProviderRow(ctx, 'ustc-' + id)
+      row = Object.assign({}, row, { forced: forced.ok === true, forcedReason: forced.reason })
+      if (forced.ok !== true && forced.reason !== 'not-found') {
+        json(response, { ok: false, reason: 'row-remove-failed', detail: forced.reason }, 500)
+        return
       }
     }
-    // The secret must not stay behind: a deleted key whose credential still resolves can be
-    // re-adopted by a later import and keep spending quota.
-    let credentialRemoved = false
-    const store = ctx.get('credentials')
     const ref = typeof target.credential === 'string' ? target.credential : ''
+    const store = ctx.get('credentials')
+    let previousSecret = null
+    if (ref !== '' && store && typeof store.resolve === 'function') {
+      try {
+        const resolved = await store.resolve(ref)
+        const value = resolved && typeof resolved.value === 'string' ? resolved.value : ''
+        if (value !== '') previousSecret = value
+      } catch { previousSecret = null }
+    }
+    let credentialRemoved = false
     if (ref.startsWith('USTC_POOL_') && store && typeof store.unset === 'function' && sharedElsewhere !== true) {
       try { await store.unset(ref); credentialRemoved = true } catch { credentialRemoved = false }
     }
+    const persisted = await persistKeys(ctx, (keys) => keys.filter((key) => String(key.id) !== id), seedKeys())
+    if (persisted.ok !== true) {
+      // Put the credential and the list back: a half-deleted key is worse than a failed delete.
+      if (credentialRemoved === true && previousSecret !== null) {
+        try { await store.set(ref, previousSecret) } catch { /* best effort */ }
+      }
+      restoreRawKeysFile(rawBefore)
+      json(response, { ok: false, reason: persisted.reason }, 500)
+      return
+    }
     changed('delete')
-    json(response, { ok: row.ok === true || row.keep === true, removed: id, credentialRemoved, row })
+    json(response, {
+      ok: true,
+      removed: id,
+      credentialRemoved,
+      credentialShared: sharedElsewhere === true,
+      credentialOwnership: sharedElsewhere === 'unknown' ? 'unknown' : 'checked',
+      row,
+    })
   }
 
   const importKeys = async (request, response) => {
@@ -399,8 +397,10 @@ export function registerPoolApi(ctx, options) {
       // Write the provider rows first: persisting the list and then failing to write a row leaves
       // a key the pool advertises but the host cannot resolve.
       const rowFailures = []
+      const createdRows = []
       for (const key of adopted) {
         const result = await syncKeyRow(ctx, { id: key.id, label: key.label, ref: key.credential })
+        if (result.ok === true && result.unchanged !== true) createdRows.push('ustc-' + key.id)
         if (result.ok !== true && result.unchanged !== true) rowFailures.push({ id: key.id, reason: result.reason })
       }
       if (rowFailures.length > 0) {
@@ -409,6 +409,11 @@ export function registerPoolApi(ctx, options) {
       }
       const persisted = await persistKeys(ctx, (keys) => keys.concat(adopted), seedKeys())
       if (persisted.ok !== true) {
+        // The rows exist but the list does not: remove them so the host does not advertise a
+        // provider the pool will never select or clean.
+        for (const providerId of createdRows) {
+          try { await removeProviderRow(ctx, providerId) } catch { /* best effort */ }
+        }
         json(response, { ok: false, reason: persisted.reason }, 500)
         return
       }

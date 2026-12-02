@@ -87,6 +87,37 @@ export function readKeys() {
   }
 }
 
+/** Exact bytes of the key file, or null when it does not exist. */
+export function readRawKeysFile() {
+  try { return readFileSync(keysFilePath(), 'utf8') } catch (error) {
+    return error && error.code === 'ENOENT' ? null : undefined
+  }
+}
+
+/**
+ * Put the key file back exactly as it was.
+ *
+ * A rollback that recomputes the list from an in-memory snapshot overwrites whatever another
+ * process saved meanwhile; restoring the bytes we read is the only version that cannot.
+ */
+export function restoreRawKeysFile(raw) {
+  if (raw === undefined) return { ok: false, reason: 'unreadable-before' }
+  try {
+    if (raw === null) {
+      try { unlinkSync(keysFilePath()) } catch { /* already gone */ }
+      return { ok: true }
+    }
+    const file = keysFilePath()
+    mkdirSync(dirname(file), { recursive: true })
+    const tmp = file + '.tmp-' + process.pid
+    writeFileSync(tmp, raw, 'utf8')
+    renameSync(tmp, file)
+    return { ok: true }
+  } catch (error) {
+    return { ok: false, reason: String(error && (error.message || error)).slice(0, 120) }
+  }
+}
+
 /** True when a key file exists at all, regardless of whether it parses. */
 
 export function writeKeys(keys) {

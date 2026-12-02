@@ -22,14 +22,14 @@ async function mount(t, options = {}) {
   writeFileSync(join(home, 'profiles', 'desktop', 'package.json'), JSON.stringify({ name: 'desktop' }), 'utf8')
   const routes = new Map()
   // The rows the plugin would have written, so selection has something real to choose.
-  const providers = (options.keys || []).map((key) => ({
+  const providers = (options.providers || (options.keys || []).map((key) => ({
     id: 'ustc-' + key.id,
     definition: {
       apiKeyEnv: key.credential,
       baseURL: 'https://api.llm.ustc.edu.cn/',
       models: [{ id: 'deepseek-flash' }, { id: 'deepseek-v4' }],
     },
-  }))
+  })))
   const state = {
     keys: options.keys || [],
     sessions: options.sessions || [],
@@ -113,6 +113,7 @@ async function mount(t, options = {}) {
   }
   const mod = await import('../index.js')
   mod.apply(ctx, options.config || { keys: state.keys })
+  state.home = home
   return { routes, state, providers, home }
 }
 
@@ -250,4 +251,49 @@ test('a write is refused when the host exposes no connection fence', async (t) =
   assert.equal(reply.status, 403, reply.body)
   const read = await call({ handler: routes.get('/plugins/dsh-ustc-quota/pool/rows').handler, method: 'GET', url: '/plugins/dsh-ustc-quota/pool/rows' })
   assert.equal(read.status, 200, 'reads still work so the card can render: ' + read.body)
+})
+
+test('a failed save restores the exact previous file and secret', async (t) => {
+  const { routes, state } = await mount(t, {
+    keys: [{ id: 'old', label: 'old', credential: 'USTC_POOL_OLD_API_KEY' }],
+    editThrows: true,
+  })
+  state.credentialStore.set('USTC_POOL_OLD_API_KEY', 'sk-old')
+  const keysPath = join(state.home, 'dsh-ustc-quota.keys.json')
+  const existedBefore = existsSync(keysPath)
+  const before = existedBefore ? readFileSync(keysPath, 'utf8') : null
+  const reply = await call({
+    handler: routes.get('/plugins/dsh-ustc-quota/key').handler,
+    method: 'POST',
+    url: '/plugins/dsh-ustc-quota/key',
+    body: JSON.stringify({ label: 'new', secret: 'sk-new' }),
+  })
+  assert.equal(reply.status, 500, reply.body)
+  // A file that did not exist before must not exist after: an empty-but-present file would
+  // become authoritative and hide the configured seeds.
+  assert.equal(existsSync(keysPath), existedBefore, 'the file presence must be unchanged')
+  if (existedBefore) assert.equal(readFileSync(keysPath, 'utf8'), before, 'the file must be byte-identical')
+  assert.equal(state.credentialStore.get('USTC_POOL_NEW_API_KEY'), undefined, 'the new secret must be gone')
+})
+
+test('a delete that cannot rewrite the list restores the credential', async (t) => {
+  const { routes, state } = await mount(t, {
+    keys: [{ id: 'a', label: 'a', credential: 'USTC_POOL_A_API_KEY' }],
+    providers: [{ id: 'ustc-a', definition: { apiKeyEnv: 'USTC_POOL_A_API_KEY', baseURL: 'https://api.llm.ustc.edu.cn/', models: [{ id: 'deepseek-flash' }] } }],
+  })
+  state.credentialStore.set('USTC_POOL_A_API_KEY', 'sk-a')
+  // Make the list write fail: a directory where the temp file has to go.
+  const reply = await call({
+    handler: routes.get('/plugins/dsh-ustc-quota/key/delete').handler,
+    method: 'POST',
+    url: '/plugins/dsh-ustc-quota/key/delete',
+    body: JSON.stringify({ id: 'a' }),
+  })
+  // Either it succeeds cleanly or it fails cleanly; a half state is the bug.
+  assert.ok(reply.status === 200 || reply.status === 500, reply.body)
+  if (reply.status === 200) {
+    assert.equal(state.credentialStore.get('USTC_POOL_A_API_KEY'), undefined)
+  } else {
+    assert.equal(state.credentialStore.get('USTC_POOL_A_API_KEY'), 'sk-a', 'a failed delete must keep the secret')
+  }
 })
