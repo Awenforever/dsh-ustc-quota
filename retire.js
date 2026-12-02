@@ -13,6 +13,14 @@ export const MANAGER_PACKAGE = 'dsh-ustc-provider-manager'
 /** The patch entry id: profiles use the short form while package.json uses the scoped name. */
 export const MANAGER_ENTRY_ID = 'ustc-provider-manager'
 
+/** Where profiles live, honouring a relocated DSH home. */
+export function defaultProfilesRoot() {
+  const home = typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME !== ''
+    ? process.env.DSH_HOME
+    : join(homedir(), '.dsh')
+  return join(home, 'profiles')
+}
+
 /** Write a file atomically: temp in the same directory, then rename over the target. */
 function writeAtomic(path, text) {
   const tmp = path + '.tmp-' + process.pid
@@ -107,7 +115,7 @@ export function stripPatchEntry(text) {
  * location identifies the running profile exactly. Scanning ~/.dsh/profiles can hit another
  * profile that merely lists the plugin, which is how the first attempt retired the wrong one.
  */
-export function findProfile(root = join(homedir(), '.dsh', 'profiles')) {
+export function findProfile(root = defaultProfilesRoot()) {
   try {
     const here = dirname(fileURLToPath(import.meta.url))
     const candidate = resolve(here, '..', '..')
@@ -174,7 +182,12 @@ export function retireManager(profileDir) {
       }
       result.patch = true
     }
-  } catch (error) { result.errors.push('patch:' + String(error && (error.message || error)).slice(0, 120)) }
+  } catch (error) {
+    // A profile with no patch file simply has nothing to clean.
+    if (!(error && error.code === 'ENOENT')) {
+      result.errors.push('patch:' + String(error && (error.message || error)).slice(0, 120))
+    }
+  }
   try {
     const dir = join(profileDir, 'node_modules', MANAGER_PACKAGE)
     if (existsSync(dir) && statSync(dir).isDirectory()) {
@@ -186,7 +199,7 @@ export function retireManager(profileDir) {
 }
 
 /** Resolve an explicitly named profile directory, refusing anything that escapes profiles/. */
-export function profileDirFor(name, root = join(homedir(), '.dsh', 'profiles')) {
+export function profileDirFor(name, root = defaultProfilesRoot()) {
   if (typeof name !== 'string' || name === '' || /[\\/]|\.\./.test(name)) return null
   const dir = join(root, name)
   if (!existsSync(join(dir, 'package.json'))) return null

@@ -33,6 +33,8 @@ const POOL_ROWS_PATH = '/plugins/dsh-ustc-quota/pool/rows'
 /** session -> key provider, so a conversation stays on the same key until it must move. */
 const poolSticky = new Map()
 const STICKY_LIMIT = 512
+/** Providers this process has confirmed as pool-owned, so a removed one can still be migrated. */
+const poolOwnedEver = new Set()
 
 /** Remember a conversation's key without letting the map grow forever. */
 export function setSticky(sessionId, provider) {
@@ -208,9 +210,10 @@ const ROUTE_HEADERS = Object.freeze({ 'content-type': 'application/json; charset
 function unpackSessions(listed) {
   if (Array.isArray(listed)) return listed
   if (listed === null || typeof listed !== 'object') return null
-  if (Array.isArray(listed.items)) return listed.items
+  // A failed envelope is an unknown answer, not an empty list.
+  if (listed.ok === false) return null
   if (listed.ok !== undefined || listed.value !== undefined) {
-    const value = listed.ok === false ? null : listed.value
+    const value = listed.value
     if (Array.isArray(value)) return value
     if (value && Array.isArray(value.items)) return value.items
     if (value && Array.isArray(value.sessions)) return value.sessions
@@ -242,7 +245,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '2.1.0';
+const PLUGIN_VERSION = '2.1.1';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -261,14 +264,12 @@ export function apply(ctx, config) {
   let providerCache = null
   const providerCacheAt = { value: 0 }
   const poolProviders = () => {
-    // configuration() reloads and re-parses the whole profile, so doing it on every agent step
-    // is far too expensive; a short TTL keeps a new key usable within a second or two.
+    // configuration() reloads and re-parses the whole profile, so doing it on every agent step is
+    // far too expensive; a short TTL keeps a new key usable within a second or two.
     const now = Date.now()
-    if (providerCache !== null && now - providerCacheAt.value < 1500) return providerCache
-    const configured = keysFromConfig({ keys: ownKeys() }).map((key) => 'ustc-' + key.id)
-    // Read the provider table the host would use right now. A startup snapshot made every key
-    // added later unusable until a restart, and one failed sync could empty the pool for the
-    // whole process lifetime.
+    if (providerCache !== null && now - providerCacheAt.value >= 0 && now - providerCacheAt.value < 1500) return providerCache
+    const keyList = keysFromConfig({ keys: ownKeys() })
+    const credentials = new Map(keyList.map((key) => ['ustc-' + key.id, key.credential]))
     let live = null
     try {
       const editor = ctx.get('configEditor')
@@ -277,18 +278,26 @@ export function apply(ctx, config) {
         for (const row of rows) {
           if (!row || !row.entry || !row.entry.options || row.entry.options.name !== '@deepseek-ai/dsh-llm-pi-ai') continue
           const providers = row.entry.options.config && row.entry.options.config.providers
-          if (providers && typeof providers === 'object') { live = new Set(Object.keys(providers)); break }
+          if (!providers || typeof providers !== 'object') continue
+          // A provider id is only ours when its row points at this key's own credential: the same
+          // id can exist with a user's ref, and selecting it would spend their quota.
+          live = new Map(Object.entries(providers).map(([id, definition]) => [
+            id,
+            definition && typeof definition.apiKeyEnv === 'string' ? definition.apiKeyEnv : '',
+          ]))
+          break
         }
       }
     } catch { live = null }
-    if (live === null) {
-      // No readable table (editor not ready): trust the sync results rather than nothing.
-      const written = new Set(poolRowResults
-        .filter((entry) => entry.ok === true || entry.unchanged === true)
-        .map((entry) => 'ustc-' + entry.id))
-      return written.size > 0 ? new Set(configured.filter((provider) => written.has(provider))) : new Set(configured)
-    }
-    const result = new Set(configured.filter((provider) => live.has(provider)))
+    const result = live === null
+      // No readable table (editor not ready): trust what the last sync confirmed, never an
+      // unverified id, or a step would switch to a provider the host cannot resolve.
+      ? new Set(poolRowResults
+        .filter((entry) => (entry.ok === true || entry.unchanged === true) && entry.keep !== true)
+        .map((entry) => 'ustc-' + entry.id)
+        .filter((provider) => credentials.has(provider)))
+      : new Set([...credentials.keys()].filter((provider) => live.get(provider) === credentials.get(provider)))
+    for (const provider of result) poolOwnedEver.add(provider)
     providerCache = result
     providerCacheAt.value = Date.now()
     return result
@@ -313,6 +322,8 @@ export function apply(ctx, config) {
   // Every configured key gets its native provider row, so the host lists it like any other
   // provider and a conversation can simply select it.
   const poolRowResults = []
+  // Bumped whenever a key is removed, so a delayed row sync cannot resurrect the row.
+  let keyGeneration = 0
   let poolSnapshot = null
   const guarded = (handler, methods) => (request, response) => {
     const reason = guardRequest(request)
@@ -355,8 +366,8 @@ export function apply(ctx, config) {
     try {
       if (chained && typeof chained[Symbol.asyncIterator] === 'function') {
         return (async function* observed() {
-          // for-await propagates return()/throw() to the upstream generator, so an aborted turn
-          // still runs its cleanup; a hand-rolled next() loop silently leaked it.
+          // for-await forwards return() to the upstream generator, so a cancelled turn still runs
+          // its cleanup; it does not forward throw(), which is why the catch below is explicit.
           const session = lastCall !== null ? lastCall.sessionId : null
           try {
             for await (const chunk of chained) {
@@ -393,8 +404,10 @@ export function apply(ctx, config) {
       if (keys.length > 0) {
         let pending = keys.length
         for (const key of keys) {
+          const startedAt = keyGeneration
           void syncKeyRow(ctx, { id: key.id, label: key.label, ref: key.credential })
             .then((result) => {
+              if (keyGeneration !== startedAt) return
               const record = { id: key.id, credential: key.credential, ...result, attempt: n, at: Date.now() }
               const at = poolRowResults.findIndex((entry) => entry.id === key.id)
               if (at >= 0) poolRowResults[at] = record
@@ -409,11 +422,17 @@ export function apply(ctx, config) {
     timers.push(setTimeout(() => attempt(0), 50))
     return () => { cancelled = true; for (const t of timers) clearTimeout(t) }
   }, 'dsh-ustc-quota: pool provider rows')
+  const dropCache = () => { providerCache = null; providerCacheAt.value = 0 }
   registerPoolApi(ctx, {
     routeBase: '/plugins/dsh-ustc-quota',
     readKeys: ownKeys,
     seedKeys: () => (config && Array.isArray(config.keys) ? config.keys : []),
-    onChange: () => {},
+    // Any change invalidates the cached provider set; otherwise a freshly added key stays
+    // unselectable and a deleted one stays selectable for the TTL.
+    onChange: (kind) => {
+      if (kind === 'delete') keyGeneration += 1
+      dropCache()
+    },
     guard: guardRequest,
     reject: rejectGuard,
   })
@@ -555,12 +574,8 @@ export function apply(ctx, config) {
           return
         }
         const listed = await controller.list(undefined)
-        const envelope = listed && typeof listed === 'object' && (listed.ok !== undefined || listed.value !== undefined)
-          ? (listed.ok === false ? null : listed.value)
-          : listed
-        const items = envelope && Array.isArray(envelope.sessions) ? envelope.sessions
-          : envelope && Array.isArray(envelope.items) ? envelope.items
-            : Array.isArray(envelope) ? envelope : []
+        const items = unpackSessions(listed)
+        if (items === null) throw new Error('unexpected-session-list-shape')
         const body = JSON.stringify({
           ok: true,
           count: items.length,
@@ -791,11 +806,14 @@ export function apply(ctx, config) {
           const controller = ctx.get('sessionController')
           if (controller && typeof controller.list === 'function') {
             const items = unpackSessions(await controller.list(undefined))
+            // An unreadable selection might still be the legacy provider, so it counts as "in
+            // use"; the destructive path must never assume the safe answer.
             legacyInUse = items === null
               ? true
               : items.some((item) => {
+                if (item && item.blank === true) return false
                 const selection = agentSelection(item && item.sessionId ? item.sessionId : null) || readSelection(item && item.projections)
-                return selection !== null && selection.provider === PROVIDER
+                return selection === null || selection.provider === PROVIDER
               })
           }
         } catch { legacyInUse = true }

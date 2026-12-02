@@ -3,7 +3,8 @@
 // The pool is no longer a proxy: a key is "using it" means the conversation selected the
 // native provider row this module writes. These routes only maintain that list.
 
-import { readKeys as readStoredKeys, withKeyLock, writeKeys as writeStoredKeys } from './pool-store.js'
+import { keysFilePath, readKeys as readStoredKeys, withKeyLock, writeKeys as writeStoredKeys } from './pool-store.js'
+import { rmSync } from 'node:fs'
 import {
   PI_AI_PLUGIN,
   RESERVED_KEY_IDS,
@@ -71,7 +72,10 @@ export async function persistKeys(ctx, mutate, seed = null) {
     if (current.ok === false) return { ok: false, reason: 'store-' + current.reason }
     // The first save must start from what the plugin config already declared, otherwise those
     // keys vanish from the pool (and their rows get cleaned away) the moment the file appears.
-    const base35 = current.reason === 'absent' && Array.isArray(seed) && seed.length > 0 ? seed : current.keys
+    // The seed comes from raw plugin config; storing it verbatim lets un-normalized ids survive
+    // next to their normalized twins, which makes them impossible to delete.
+    const normalizedSeed = Array.isArray(seed) && seed.length > 0 ? keysFromConfig({ keys: seed }) : []
+    const base35 = current.reason === 'absent' && normalizedSeed.length > 0 ? normalizedSeed : current.keys
     const next = mutate(base35.map((key) => Object.assign({}, key)))
     if (!Array.isArray(next)) return { ok: false, reason: 'mutation did not return a key list' }
     const written = writeStoredKeys(next)
@@ -86,7 +90,8 @@ export async function persistKeys(ctx, mutate, seed = null) {
 export function providerRowUsesRef(ctx, providerId, ref) {
   try {
     const editor = ctx.get('configEditor')
-    if (!editor || typeof editor.configuration !== 'function') return false
+    // null means "could not tell": the caller must not destroy anything on an unknown answer.
+    if (!editor || typeof editor.configuration !== 'function') return null
     for (const row of editor.configuration()) {
       if (!row || !row.entry || !row.entry.options || row.entry.options.name !== PI_AI_PLUGIN) continue
       const providers = row.entry.options.config && row.entry.options.config.providers
@@ -95,7 +100,7 @@ export function providerRowUsesRef(ctx, providerId, ref) {
       if (definition && typeof definition === 'object' && definition.apiKeyEnv === ref) return true
     }
     return false
-  } catch { return false }
+  } catch { return null }
 }
 
 /** Which provider row (other than `allowRow`) already points at this credential ref. */
@@ -183,6 +188,7 @@ export function registerPoolApi(ctx, options) {
     const priorStore = readStoredKeys()
     const previousKeys = priorStore.ok === true ? priorStore.keys : []
     const storeWasAbsent = priorStore.reason === 'absent'
+    let storeCreated = false
     try { await store.set(ref, secret) } catch { json(response, { ok: false, reason: 'credential-write-failed' }, 500); return }
     const persisted = await persistKeys(ctx, (keys) => {
       const rest = keys.filter((key) => String(key.id) !== id && String(key.credential) !== ref)
@@ -196,11 +202,17 @@ export function registerPoolApi(ctx, options) {
         if (previousSecret !== null) await store.set(ref, previousSecret)
         else if (typeof store.unset === 'function') await store.unset(ref)
       } catch { /* best effort */ }
-      // Restoring an "empty file" would make it authoritative and hide the configured seeds;
-      // a store that did not exist before must not exist after a failed save either.
-      if (storeWasAbsent === true) return
+      // A file that did not exist before must not exist after a failed save: an empty-but-present
+      // file is authoritative and hides the configured seeds.
+      if (storeWasAbsent === true) {
+        if (storeCreated === true) {
+          try { rmSync(keysFilePath(), { force: true }) } catch { /* best effort */ }
+        }
+        return
+      }
       try { await persistKeys(ctx, () => previousKeys) } catch { /* best effort */ }
     }
+    if (storeWasAbsent === true) storeCreated = true
     if (persisted.ok !== true) { await rollback(); json(response, { ok: false, reason: persisted.reason }, 500); return }
     const row = await syncKeyRow(ctx, { id, label, ref })
     if (row.ok !== true) {
@@ -208,7 +220,8 @@ export function registerPoolApi(ctx, options) {
       json(response, { ok: false, reason: row.reason, key: { id, label, credential: ref } }, 500)
       return
     }
-    changed()
+    if (storeWasAbsent === true) storeCreated = true
+    changed('save')
     json(response, { ok: true, key: { id, label, credential: ref } })
   }
 
@@ -231,7 +244,9 @@ export function registerPoolApi(ctx, options) {
       // Only a row pointing at this very credential may be removed: a user's own ustc-<id> row
       // happens to share the id but carries their ref, and deleting it would break their setup.
       const owns = providerRowUsesRef(ctx, 'ustc-' + id, target.credential)
-      if (owns === true) {
+      if (owns === null) {
+        row = Object.assign({}, row, { forced: false, forcedReason: 'ownership-unknown' })
+      } else if (owns === true) {
         const forced = await removeProviderRow(ctx, 'ustc-' + id)
         row = Object.assign({}, row, { forced: forced.ok === true, forcedReason: forced.reason })
       } else {
@@ -246,7 +261,7 @@ export function registerPoolApi(ctx, options) {
     if (ref.startsWith('USTC_POOL_') && store && typeof store.unset === 'function') {
       try { await store.unset(ref); credentialRemoved = true } catch { credentialRemoved = false }
     }
-    changed()
+    changed('delete')
     json(response, { ok: row.ok === true || row.keep === true, removed: id, credentialRemoved, row })
   }
 
@@ -254,6 +269,7 @@ export function registerPoolApi(ctx, options) {
     const existing = await list()
     const store = ctx.get('credentials')
     const seen = new Set(existing.map((key) => key.credential))
+    const seenIds = new Set(existing.map((key) => String(key.id)))
     const editor = ctx.get('configEditor')
     let rows = []
     try { rows = editor && typeof editor.configuration === 'function' ? editor.configuration() : [] } catch { rows = [] }
@@ -295,7 +311,9 @@ export function registerPoolApi(ctx, options) {
       const id = idForLabel(bare)
       if (id === '') continue
       // Two rows can share one credential; adopting it twice makes deleting one key revoke the other.
+      if (seenIds.has(id)) continue
       seen.add(entry.ref)
+      seenIds.add(id)
       adopted.push({ id, label: normalizeLabel(entry.label || bare), credential: entry.ref })
     }
     if (adopted.length > 0) {
@@ -306,7 +324,7 @@ export function registerPoolApi(ctx, options) {
         const result = await syncKeyRow(ctx, { id: key.id, label: key.label, ref: key.credential })
         if (result.ok !== true && result.unchanged !== true) rowFailures.push({ id: key.id, reason: result.reason })
       }
-      changed()
+      changed('import')
       if (rowFailures.length > 0) {
         json(response, { ok: false, reason: 'row-write-failed', adopted: adopted.map((key) => key.id), rowFailures }, 500)
         return

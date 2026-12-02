@@ -4,7 +4,7 @@
 // restart discarded, which silently emptied the pool. A small JSON file next to the host's
 // home is boring and survives restarts.
 
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -15,6 +15,39 @@ export function keysFilePath() {
   // One file per DSH_HOME. Scoping the name by profile looked tidy but orphaned every existing
   // installation on upgrade, which loses real keys; sharing is the safer failure.
   return join(home, 'dsh-ustc-quota.keys.json')
+}
+
+/**
+ * Merge `dsh-ustc-quota.*.keys.json` siblings into the canonical file.
+ *
+ * Returns null when there is nothing to adopt. The old files are left in place: deleting user
+ * data during a migration is the one mistake that cannot be undone.
+ */
+function adoptLegacyFiles(globalFile) {
+  let names = []
+  try { names = readdirSync(dirname(globalFile)) } catch { return null }
+  const merged = []
+  const seen = new Set()
+  const sources = []
+  for (const name of names) {
+    if (!/^dsh-ustc-quota\..+\.keys\.json$/.test(name)) continue
+    try {
+      const parsed = JSON.parse(readFileSync(join(dirname(globalFile), name), 'utf8'))
+      if (!parsed || !Array.isArray(parsed.keys)) continue
+      sources.push(name)
+      for (const key of parsed.keys) {
+        const credential = key && typeof key.credential === 'string' ? key.credential : ''
+        const id = key && typeof key.id === 'string' ? key.id : ''
+        if (id === '' || seen.has(id + '\u0000' + credential)) continue
+        seen.add(id + '\u0000' + credential)
+        merged.push(key)
+      }
+    } catch { /* skip an unreadable sibling */ }
+  }
+  if (sources.length === 0) return null
+  const written = writeKeys(merged)
+  if (written.ok !== true) return { ok: false, keys: [], reason: 'adopt-failed:' + written.reason }
+  return { ok: true, keys: merged, reason: 'adopted', adoptedFrom: sources }
 }
 
 /**
@@ -31,7 +64,13 @@ export function readKeys() {
     raw = readFileSync(file, 'utf8')
   } catch (error) {
     const code = error && error.code ? error.code : ''
-    if (code === 'ENOENT') return { ok: true, keys: [], reason: 'absent' }
+    if (code === 'ENOENT') {
+      // A released build named this file per profile, so an installation that ran it keeps its
+      // keys in a sibling file. Adopt those instead of reporting an empty pool.
+      const adopted = adoptLegacyFiles(file)
+      if (adopted !== null) return adopted
+      return { ok: true, keys: [], reason: 'absent' }
+    }
     return { ok: false, keys: [], reason: 'unreadable:' + code }
   }
   try {
