@@ -328,18 +328,23 @@ export function registerPoolApi(ctx, options) {
       adopted.push({ id, label: normalizeLabel(entry.label || bare), credential: entry.ref })
     }
     if (adopted.length > 0) {
-      const persisted = await persistKeys(ctx, (keys) => keys.concat(adopted), seedKeys())
-      if (persisted.ok !== true) { json(response, { ok: false, reason: persisted.reason }, 500); return }
+      // Write the provider rows first: persisting the list and then failing to write a row leaves
+      // a key the pool advertises but the host cannot resolve.
       const rowFailures = []
       for (const key of adopted) {
         const result = await syncKeyRow(ctx, { id: key.id, label: key.label, ref: key.credential })
         if (result.ok !== true && result.unchanged !== true) rowFailures.push({ id: key.id, reason: result.reason })
       }
-      changed('import')
       if (rowFailures.length > 0) {
-        json(response, { ok: false, reason: 'row-write-failed', adopted: adopted.map((key) => key.id), rowFailures }, 500)
+        json(response, { ok: false, reason: 'row-write-failed', rowFailures }, 500)
         return
       }
+      const persisted = await persistKeys(ctx, (keys) => keys.concat(adopted), seedKeys())
+      if (persisted.ok !== true) {
+        json(response, { ok: false, reason: persisted.reason }, 500)
+        return
+      }
+      changed('import')
     }
     json(response, { ok: true, adopted: adopted.map((key) => key.id) })
   }

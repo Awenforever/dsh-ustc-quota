@@ -53,15 +53,20 @@ function adoptLegacyFiles(globalFile) {
     return null
   }
   // Never create an authoritative empty file: that would hide the configured seeds forever.
-  const existing = (() => {
-    try { return JSON.parse(readFileSync(globalFile, 'utf8')) } catch { return null }
-  })()
-  for (const key of (existing && Array.isArray(existing.keys) ? existing.keys : [])) {
-    const credential = key && typeof key.credential === 'string' ? key.credential : ''
+  // Only adopt into a missing or empty canonical file. A non-empty one is the user's current
+  // truth: merging siblings into it resurrects keys they deleted, and a deleted imported key can
+  // still resolve its credential, so it would start spending quota again.
+  let existing = null
+  try { existing = JSON.parse(readFileSync(globalFile, 'utf8')) } catch { existing = null }
+  const existingKeys = existing && Array.isArray(existing.keys) ? existing.keys : []
+  if (existingKeys.length > 0) {
+    try { writeFileSync(marker, 'skipped:' + sources.join(','), 'utf8') } catch { /* advisory */ }
+    return null
+  }
+  // Canonical (even empty) wins on an id clash; the legacy file only contributes new ids.
+  for (const key of merged) {
     const id = key && typeof key.id === 'string' ? key.id : ''
-    if (id === '' || seen.has(id + '\u0000' + credential)) continue
-    seen.add(id + '\u0000' + credential)
-    merged.push(key)
+    if (id !== '') seen.add(id)
   }
   if (merged.length === 0) {
     try { writeFileSync(marker, 'empty', 'utf8') } catch { /* advisory */ }

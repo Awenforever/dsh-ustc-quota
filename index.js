@@ -250,7 +250,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '2.1.2';
+const PLUGIN_VERSION = '2.2.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -351,6 +351,9 @@ export function apply(ctx, config) {
   // Observation only: the waterfall hands us the frozen options and the next() chain, so we
   // record and pass through. Rewriting here is impossible (the host's fallback keeps the
   // original options), which is why selection happens through selectModel instead.
+  // Per-session state: a single global slot made a probe read another conversation's call.
+  const lastCallBySession = new Map()
+  const lastTurnErrorBySession = new Map()
   let lastCall = null
   let lastTurnError = null
   const probeTextSeen = new Set()
@@ -358,6 +361,8 @@ export function apply(ctx, config) {
     try {
       // A failed call is remembered per session: the probe must not read "a call happened" as
       // "the call succeeded".
+      const callSession = options && typeof options.sessionId === 'string' ? options.sessionId : null
+      lastTurnErrorBySession.delete(callSession)
       lastTurnError = null
       lastCall = {
         provider: options && typeof options.provider === 'string' ? options.provider : null,
@@ -365,6 +370,7 @@ export function apply(ctx, config) {
         sessionId: options && typeof options.sessionId === 'string' ? options.sessionId : null,
         at: Date.now(),
       }
+      if (callSession !== null) lastCallBySession.set(callSession, lastCall)
     } catch { /* never break a call */ }
     const chained = next()
     // The waterfall hands back a stream; watch it for a terminal failure without consuming it.
@@ -427,8 +433,8 @@ export function apply(ctx, config) {
     timers.push(setTimeout(() => attempt(0), 50))
     return () => { cancelled = true; for (const t of timers) clearTimeout(t) }
   }, 'dsh-ustc-quota: pool provider rows')
-  /** Model ids the provider rows declare, so a rotation cannot point at a missing model. */
-  const providerModelIds = () => {
+  /** Model ids declared by one provider row, so a rotation cannot point at a missing model. */
+  const providerModelIds = (providerId) => {
     try {
       const editor = ctx.get('configEditor')
       const rows = editor && typeof editor.configuration === 'function' ? editor.configuration() : null
@@ -437,11 +443,11 @@ export function apply(ctx, config) {
         if (!row || !row.entry || !row.entry.options || row.entry.options.name !== '@deepseek-ai/dsh-llm-pi-ai') continue
         const providers = row.entry.options.config && row.entry.options.config.providers
         if (!providers || typeof providers !== 'object') continue
+        const definition = providers[providerId]
+        if (!definition || typeof definition !== 'object') return null
         const ids = new Set()
-        for (const definition of Object.values(providers)) {
-          for (const model of Array.isArray(definition && definition.models) ? definition.models : []) {
-            if (model && typeof model.id === 'string') ids.add(model.id)
-          }
+        for (const model of Array.isArray(definition.models) ? definition.models : []) {
+          if (model && typeof model.id === 'string') ids.add(model.id)
         }
         return ids
       }
@@ -528,13 +534,19 @@ export function apply(ctx, config) {
       // Only a default that already belongs to the pool (or the retired edge provider) may be
       // rotated: silently redirecting a user's own provider choice sends their traffic elsewhere.
       const currentProvider = typeof composed.provider === 'string' ? composed.provider : ''
-      if (currentProvider !== PROVIDER && poolProviders().has(currentProvider) === false && currentProvider !== '') {
+      // A default still naming a pool provider whose row is gone (the user deleted that key) has
+      // to move; leaving it means every new conversation starts on a provider the host cannot
+      // resolve. A provider that was never ours is still left alone.
+      const looksLikeOurs = currentProvider === PROVIDER
+        || (currentProvider.startsWith('ustc-') && (poolOwnedEver.has(currentProvider) || poolProviders().has(currentProvider)))
+      const vanished = currentProvider.startsWith('ustc-') && poolProviders().has(currentProvider) === false
+      if (currentProvider !== '' && currentProvider !== PROVIDER && !looksLikeOurs && !vanished) {
         lastRotation = { pick: pick.provider, defaultProvider: currentProvider, reason: 'not-pool-managed', changed: false, error: null, at: Date.now() }
         return
       }
       // The target row must actually offer the model the default names, or every new conversation
       // fails at model resolution.
-      const targetModels = providerModelIds()
+      const targetModels = providerModelIds(pick.provider)
       const wantedModel = typeof composed.model === 'string' ? composed.model : ''
       if (wantedModel !== '' && targetModels !== null && !targetModels.has(wantedModel)) {
         lastRotation = { pick: pick.provider, defaultProvider: currentProvider, reason: 'model-not-offered', changed: false, error: null, at: Date.now() }
@@ -647,6 +659,8 @@ export function apply(ctx, config) {
         const migrated = []
         const failed = []
         const skipped = []
+        let savedDefaultForRestore = null
+        let defaultsForRestore = null
         try {
           if (!controller || typeof controller.list !== 'function' || typeof controller.selectModel !== 'function') {
             throw new Error('no-session-controller')
@@ -654,6 +668,16 @@ export function apply(ctx, config) {
           const snapshot = await reader.snapshot(false, 'zh')
           const pick = pickPoolKey(snapshot && snapshot.keys, null, poolProviders())
           if (pick === null) throw new Error('no-usable-key')
+          // The host saves every selectModel as the new global default. Migrating a conversation
+          // must not redirect the user's own default, so snapshot it and put it back.
+          const defaults = ctx.get('agentDefaultModel')
+          defaultsForRestore = defaults
+          try {
+            if (defaults && typeof defaults.currentSelection === 'function') {
+              const current = defaults.currentSelection()
+              if (current && typeof current.provider === 'string') savedDefaultForRestore = current
+            }
+          } catch { savedDefaultForRestore = null }
           const listed = await controller.list(undefined)
           const items = unpackSessions(listed)
         if (items === null) throw new Error('unexpected-session-list-shape')
@@ -662,8 +686,9 @@ export function apply(ctx, config) {
             const sessionId = item && item.sessionId ? item.sessionId : null
             if (sessionId === null) continue
             if (selection === null) {
-              // An unreadable selection is not proof the conversation is safe: retiring the old
-              // row now would break its next turn. Report it so the caller can refuse to retire.
+              // A blank conversation has no selection at all and starts on the default model, so
+              // it cannot be pointing at the retired provider; only content sessions are unknown.
+              if (item && item.blank === true) continue
               skipped.push({ sessionId, reason: 'selection-unreadable' })
               continue
             }
@@ -682,6 +707,18 @@ export function apply(ctx, config) {
           }
         } catch (error) {
           failed.push({ reason: String(error && (error.message || error)).slice(0, 160) })
+        }
+        // Restore the user's default only if this call changed it.
+        if (savedDefaultForRestore !== null) {
+          try {
+            const now = defaultsForRestore && typeof defaultsForRestore.currentSelection === 'function'
+              ? defaultsForRestore.currentSelection()
+              : null
+            const changed = now === null || now.provider !== savedDefaultForRestore.provider || now.model !== savedDefaultForRestore.model
+            if (changed && defaultsForRestore && typeof defaultsForRestore.saveSelection === 'function') {
+              await defaultsForRestore.saveSelection(savedDefaultForRestore)
+            }
+          } catch { /* the default is best-effort */ }
         }
         const body = JSON.stringify({ ok: failed.length === 0 && skipped.length === 0, migrated, failed, skipped })
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
@@ -732,13 +769,16 @@ export function apply(ctx, config) {
             await new Promise((resolve) => setTimeout(resolve, 1000))
           }
           result.state = state
-          result.last = lastCall !== null && lastCall.sessionId === sessionId ? lastCall : null
+          const ownCall = lastCallBySession.get(sessionId)
+          result.last = ownCall !== undefined ? ownCall : null
           // 'A call was started and the agent is idle' also describes a 401. Only a turn that
           // produced an assistant message without an error proves the pool serves traffic.
-          const turnError = lastTurnError !== null && lastTurnError.sessionId === sessionId ? lastTurnError.error : null
+          const ownError = lastTurnErrorBySession.get(sessionId)
+          const turnError = ownError !== undefined ? ownError.error : null
           // Whether the turn produced output is observed from the stream itself: the session
           // header carries no turn counter, so reading one always said "failed".
           const assistant = probeTextSeen.has(sessionId) === true
+          probeTextSeen.delete(sessionId)
           const pool = poolProviders()
           result.turnError = turnError
           result.assistantTurns = assistant

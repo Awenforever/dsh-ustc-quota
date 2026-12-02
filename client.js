@@ -56,7 +56,7 @@ window.__ModuleLoader__.load({
         return 0;
       }
     }
-    const CLIENT_VERSION = '2.1.2';
+    const CLIENT_VERSION = '2.2.0';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -1135,120 +1135,10 @@ function formatCountdown(iso, now) {
     }
 
 
-    /**
-     * Pick the least-loaded pool key for a conversation and select its native provider row.
-     *
-     * The pool does not proxy traffic: "using a key" means the conversation's model selection
-     * names that key's provider row. This component only writes that selection.
-     */
-    function worstRatioOf(entry) {
-      if (!entry || !Array.isArray(entry.windows)) return null
-      let worst = null
-      for (const window of entry.windows) {
-        if (!window || typeof window.ratio !== 'number') continue
-        if (worst === null || window.ratio > worst) worst = window.ratio
-      }
-      return worst
-    }
-
-    function bestPoolEntry(keys) {
-      let best = null
-      for (const entry of Array.isArray(keys) ? keys : []) {
-        if (!entry || typeof entry.provider !== 'string' || !entry.provider.startsWith('ustc-')) continue
-        if (entry.blocked === true) continue
-        const worst = worstRatioOf(entry) ?? 0
-        if (best === null || worst < best.worst) best = { provider: entry.provider, worst }
-      }
-      return best
-    }
-
-    const AUTO_SELECT_THRESHOLD = 0.9
-    let lastAutoSelect = null
-    const autoSelectListeners = new Set()
-    function reportAutoSelect(text) {
-      lastAutoSelect = text
-      for (const listener of autoSelectListeners) listener()
-    }
-    // A blank conversation inherits the previous default selection; the pool must choose for
-    // it instead, otherwise "new conversation" keeps whatever key the last one used.
-    function isBlankSession(sessions, sessionId) {
-      try {
-        const binding = sessions.binding(sessionId)
-        const snapshot = binding && binding.session && typeof binding.session.getSnapshot === 'function'
-          ? binding.session.getSnapshot()
-          : null
-        return snapshot !== null && snapshot.blank === true
-      } catch { return false }
-    }
-
-    function PoolAutoSelect(props) {
-      const sessionId = props && typeof props.sessionId === 'string' ? props.sessionId : null
-      React.useEffect(() => {
-        if (sessionId === null || clientCtx === null) return undefined
-        let alive = true
-        const run = async () => {
-          try {
-            reportAutoSelect('AUTO run ' + sessionId.slice(0, 8))
-            const remote = clientCtx.remote && clientCtx.remote.session
-            if (!remote || typeof remote.selectModel !== 'function') { reportAutoSelect('AUTO no-remote'); return }
-            const sessions = typeof clientCtx.get === 'function' ? clientCtx.get('sessions') : null
-            if (!sessions || typeof sessions.binding !== 'function') { reportAutoSelect('AUTO no-sessions'); return }
-            const binding = sessions.binding(sessionId)
-            const projections = binding && binding.session ? binding.session.projections : null
-            const face = projections && typeof projections.faceOf === 'function' ? projections.faceOf('modelSelection') : null
-            const selection = face && typeof face.getSnapshot === 'function' ? face.getSnapshot() : null
-            const current = selection ? (selection.pending || selection.lastUsed) : null
-            const currentProvider = current && typeof current.provider === 'string' ? current.provider : null
-            // Never fight a manual choice: only act when nothing is selected, or when the
-            // conversation sits on one of our keys that is at (or past) the wall.
-            reportAutoSelect('AUTO cur=' + String(currentProvider))
-            if (currentProvider !== null && !currentProvider.startsWith('ustc-')) { reportAutoSelect('AUTO skip ' + String(currentProvider)); return }
-            const response = await fetch(ENDPOINT, { cache: 'no-store', headers: { accept: 'application/json' } })
-            if (!response.ok) return
-            const body = await response.json()
-            if (!alive) return
-            const keys = body && Array.isArray(body.keys) ? body.keys : []
-            const blank = isBlankSession(sessions, sessionId)
-            const currentEntry = currentProvider === null ? null : keys.find((entry) => entry && entry.provider === currentProvider)
-            const currentWorst = currentEntry === null ? null : worstRatioOf(currentEntry)
-            const overWall = currentProvider === null
-              || currentEntry === undefined
-              || currentEntry.blocked === true
-              || (currentWorst !== null && currentWorst >= AUTO_SELECT_THRESHOLD)
-            const mustMove = blank ? true : overWall
-            if (!mustMove) { reportAutoSelect('AUTO keep ' + String(currentProvider)); return }
-            const best = bestPoolEntry(keys)
-            if (best === null) { reportAutoSelect('AUTO no-key'); return }
-            if (best.provider === currentProvider) { reportAutoSelect('AUTO best ' + best.provider); return }
-            // Keep the conversation's model and effort; only the provider changes. A brand-new
-            // conversation may have no selection yet, so ask the catalog for the model id.
-            let model = current && typeof current.model === 'string' ? current.model : null
-            let effort = current && typeof current.reasoningEffort === 'string' ? current.reasoningEffort : null
-            if (model === null) {
-              const catalog = await remote.modelCatalog()
-              const groups = catalog && catalog.ok === true && catalog.value ? catalog.value.groups : null
-              const group = Array.isArray(groups) ? groups.find((item) => item && item.id === best.provider) : null
-              if (!group || !Array.isArray(group.models) || group.models.length === 0) return
-              model = group.models[0].id
-              effort = null
-            }
-            const result = await remote.selectModel({
-              sessionId,
-              provider: best.provider,
-              model,
-              ...(effort === null ? {} : { reasoningEffort: effort }),
-            })
-            reportAutoSelect('AUTO ' + (blank ? 'new' : 'move') + '→' + best.provider + ' ' + (result && result.ok === false ? 'ERR' : 'ok'))
-          } catch (error) {
-            reportAutoSelect('AUTO err ' + String(error && (error.message || error)).slice(0, 40))
-          }
-        }
-        void run()
-        const timer = setInterval(run, 60_000)
-        return () => { alive = false; clearInterval(timer) }
-      }, [sessionId])
-      return null
-    }
+    // Automatic key selection happens on the host (agent/pre-step), which assigns the key for
+    // the step about to run without touching the user's global default model. An earlier client
+    // picker called session.selectModel, and the host persists that as the default — it silently
+    // redirected every new conversation and could pick a provider that was not even a pool row.
 
     function QuotaStrip(props) {
       // Everything the card does not consume is forwarded to its root element, so
@@ -2285,7 +2175,7 @@ function formatCountdown(iso, now) {
     }
 
     return {
-      inject: ['slots', 'locale', 'remote', 'remote.session'],
+      inject: ['slots', 'locale'],
       apply(ctx) {
         clientCtx = ctx;
         reloadOnceAfterClientUpdate();
@@ -2297,11 +2187,6 @@ function formatCountdown(iso, now) {
           id: SESSION_PROBE_ID,
           order: -1000,
         }, SessionProbe));
-        ctx.slots.inject(SESSION_SLOT, () => ctx.slots.register({
-          name: SESSION_SLOT,
-          id: 'ustc-quota-auto-select',
-          order: -900,
-        }, PoolAutoSelect));
         ctx.slots.inject(SLOT, () => ctx.slots.register({
           name: SLOT,
           id: 'ustc-quota',
