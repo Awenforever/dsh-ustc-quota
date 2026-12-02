@@ -262,7 +262,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '2.8.0';
+const PLUGIN_VERSION = '2.8.1';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -559,6 +559,7 @@ export function apply(ctx, config) {
     routeBase: '/plugins/dsh-ustc-quota',
     readKeys: ownKeys,
     readKeysState: ownKeysState,
+    isDesktop: () => isDesktopHost(ctx),
     seedKeys: () => (config && Array.isArray(config.keys) ? config.keys : []),
     // Any change invalidates the cached provider set; otherwise a freshly added key stays
     // unselectable and a deleted one stays selectable for the TTL.

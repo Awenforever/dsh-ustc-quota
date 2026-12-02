@@ -183,14 +183,20 @@ export function registerPoolApi(ctx, options) {
   const isJsonContentType = (headers) => /^application\/json(?:\s*;|$)/.test(String((headers && headers['content-type']) || '').toLowerCase())
   // The same fence guarded() uses: loopback alone is not authentication, and having two copies of
   // the rule is how these four routes ended up without any.
-  const admit = (request) => {
+  const isDesktop = options && typeof options.isDesktop === 'function' ? options.isDesktop : () => false
+  const admit = (request, isWrite) => {
+    // Same rule as guarded(): the desktop build cannot present the browser session this fence
+    // checks, so it is skipped there and enforced everywhere else.
+    if (isDesktop()) return null
     const connection = ctx.get('connection')
     if (connection && typeof connection.requestRejection === 'function') {
       let rejection = null
       try { rejection = connection.requestRejection(request) } catch { return 403 }
       if (rejection !== undefined && rejection !== null) return rejection
+      return null
     }
-    return null
+    // No fence at all: reads may proceed so the card can render, writes may not.
+    return isWrite ? 403 : null
   }
 
   const gate = (methods, handler) => (request, response) => {
@@ -199,7 +205,7 @@ export function registerPoolApi(ctx, options) {
     const method0 = typeof request.method === 'string' ? request.method.toUpperCase() : 'GET'
     const isWrite = method0 !== 'GET' && method0 !== 'HEAD'
     if (isWrite && !isJsonContentType(request.headers)) { json(response, { ok: false, reason: 'json-required' }, 415); return }
-    const rejection = admit(request)
+    const rejection = admit(request, isWrite)
     if (rejection !== null) { json(response, { ok: false, reason: 'unauthorized' }, rejection); return }
     if (guard !== null) {
       const reason = guard(request)
