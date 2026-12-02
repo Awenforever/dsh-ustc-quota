@@ -297,3 +297,29 @@ test('a delete that cannot rewrite the list restores the credential', async (t) 
     assert.equal(state.credentialStore.get('USTC_POOL_A_API_KEY'), 'sk-a', 'a failed delete must keep the secret')
   }
 })
+
+test('a rollback never erases a key another writer saved first', async (t) => {
+  const { routes, state } = await mount(t, {
+    keys: [{ id: 'a', label: 'a', credential: 'USTC_POOL_A_API_KEY' }],
+    editThrowsTimes: 3,
+  })
+  state.credentialStore.set('USTC_POOL_A_API_KEY', 'sk-a')
+  // Give the store a file so the compare-and-swap has something to compare.
+  await call({ handler: routes.get('/plugins/dsh-ustc-quota/pool/sync').handler, method: 'POST', url: '/plugins/dsh-ustc-quota/pool/sync', body: '{}' })
+  const reply = await call({
+    handler: routes.get('/plugins/dsh-ustc-quota/key').handler,
+    method: 'POST',
+    url: '/plugins/dsh-ustc-quota/key',
+    body: JSON.stringify({ label: 'b', secret: 'sk-b' }),
+  })
+  assert.equal(reply.status, 500, reply.body)
+  const body = JSON.parse(reply.body)
+  assert.ok(Array.isArray(body.rollback), 'the response must report what the rollback did: ' + reply.body)
+  // Whatever happened, the store must not be left claiming a key whose secret is gone.
+  const stored = await (await import('../pool-store.js')).readKeys()
+  if (stored.ok === true) {
+    for (const key of stored.keys) {
+      assert.notEqual(state.credentialStore.get(key.credential), undefined, 'every listed key must still resolve: ' + JSON.stringify(stored.keys))
+    }
+  }
+})

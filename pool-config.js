@@ -224,6 +224,53 @@ export function keysFromConfig(config) {
 }
 
 /** Remove one provider row by id, whatever credential ref it carries. */
+/** Current definition of one provider row, so a failed change can be put back exactly. */
+export function snapshotProviderRow(ctx, providerId) {
+  try {
+    const editor = ctx.get('configEditor')
+    if (!editor || typeof editor.configuration !== 'function') return { ok: false, reason: 'no-config-editor' }
+    for (const row of Array.isArray(editor.configuration()) ? editor.configuration() : []) {
+      if (!row || !row.entry || !row.entry.options || row.entry.options.name !== PI_AI_PLUGIN) continue
+      const providers = row.entry.options.config && row.entry.options.config.providers
+      if (!providers || typeof providers !== 'object') continue
+      const definition = providers[providerId]
+      if (definition === undefined) return { ok: true, exists: false, definition: null }
+      return { ok: true, exists: true, definition: JSON.parse(JSON.stringify(definition)) }
+    }
+    return { ok: true, exists: false, definition: null }
+  } catch { return { ok: false, reason: 'snapshot-failed' } }
+}
+
+/** Put a row back exactly as it was (used when a multi-step change has to unwind). */
+export async function restoreProviderRow(ctx, providerId, definition) {
+  const editor = ctx.get('configEditor')
+  if (!editor || typeof editor.configuration !== 'function' || typeof editor.edit !== 'function') {
+    return { ok: false, reason: 'no-config-editor' }
+  }
+  let entry = null
+  try {
+    for (const row of Array.isArray(editor.configuration()) ? editor.configuration() : []) {
+      if (!row || !row.entry || !row.entry.options || row.entry.options.name !== PI_AI_PLUGIN) continue
+      entry = row.entry
+      break
+    }
+  } catch { return { ok: false, reason: 'no-pi-ai-row' } }
+  if (entry === null) return { ok: false, reason: 'no-pi-ai-entry' }
+  try {
+    await editor.edit(entry, (current) => {
+      const next = Object.assign({}, current)
+      const providers = Object.assign({}, next.providers && typeof next.providers === 'object' ? next.providers : {})
+      if (definition === null || definition === undefined) delete providers[providerId]
+      else providers[providerId] = definition
+      next.providers = providers
+      return next
+    })
+    return { ok: true }
+  } catch (error) {
+    return { ok: false, reason: String(error && (error.message || error)).slice(0, 120) }
+  }
+}
+
 export async function removeProviderRow(ctx, providerId) {
   const editor = ctx.get('configEditor')
   if (!editor || typeof editor.configuration !== 'function' || typeof editor.edit !== 'function') {

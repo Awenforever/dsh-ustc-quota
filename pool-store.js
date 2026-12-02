@@ -118,6 +118,25 @@ export function restoreRawKeysFile(raw) {
   }
 }
 
+/**
+ * Undo one write, but only if nobody else has written since.
+ *
+ * Restoring the previous bytes unconditionally is how a failed save erases a key another process
+ * saved in the meantime; the compare under the same lock makes the undo safe.
+ */
+export async function restoreKeysIfCurrent(rawBefore, expectedRaw) {
+  const locked = await withKeyLock(async () => {
+    let now
+    try { now = readFileSync(keysFilePath(), 'utf8') } catch (error) {
+      if (!(error && error.code === 'ENOENT')) return { ok: false, reason: 'unreadable-now' }
+      now = null
+    }
+    if (now !== expectedRaw) return { ok: false, reason: 'changed-since-write' }
+    return restoreRawKeysFile(rawBefore)
+  })
+  return locked.ok === true ? locked.value : { ok: false, reason: locked.reason }
+}
+
 /** True when a key file exists at all, regardless of whether it parses. */
 
 export function writeKeys(keys) {
@@ -128,7 +147,7 @@ export function writeKeys(keys) {
     const tmp = file + '.tmp-' + process.pid
     writeFileSync(tmp, body, 'utf8')
     renameSync(tmp, file)
-    return { ok: true, file }
+    return { ok: true, file, raw: body }
   } catch (error) {
     return { ok: false, reason: String(error && (error.message || error)).slice(0, 160) }
   }
