@@ -200,13 +200,18 @@ export function guardRequest(request) {
   if (site === 'same-site') return 'cross-origin'
   const origin = request.headers.origin
   if (origin === 'null') return 'null-origin'
-  if (typeof origin === 'string' && origin !== '') {
+  if (origin !== undefined && origin !== null && origin !== '') {
+    // A non-string Origin (an array from a Headers-like source) must never be read as "absent":
+    // that would skip the whole check.
+    if (typeof origin !== 'string') return 'bad-origin'
     let parsed = null
     try { parsed = new URL(origin) } catch { return 'bad-origin' }
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return 'bad-origin'
     const originHost = (parsed.host.startsWith('[') ? parsed.host.slice(0, parsed.host.indexOf(']') + 1) : parsed.host.split(':')[0]).toLowerCase()
     if (!LOOPBACK_HOSTS.has(originHost) && !ownAddresses().has(bareAddress(originHost))) return 'cross-origin'
     if (parsed.host.toLowerCase() !== raw.toLowerCase()) return 'cross-origin'
+    // Also require the whole origin to match: userinfo or a path must not be tolerated.
+    if (parsed.username !== '' || parsed.password !== '') return 'bad-origin'
   }
   return null
 }
@@ -265,7 +270,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '2.4.1';
+const PLUGIN_VERSION = '2.5.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -332,6 +337,9 @@ export function apply(ctx, config) {
     if (stored.reason === 'absent') return config && Array.isArray(config.keys) ? config.keys : []
     return stored.keys
   }
+  // The list route must not report "no keys" when the file is simply unreadable: that sends the
+  // user to add a key, which then fails with store-malformed.
+  const ownKeysState = () => readStoredKeys()
   const storeBroken = () => {
     const stored = readStoredKeys()
     return stored.ok === false ? stored.reason : null
@@ -346,6 +354,31 @@ export function apply(ctx, config) {
   let keyGeneration = 0
   let poolSnapshot = null
   const guarded = (handler, methods) => (request, response) => {
+    // Loopback alone is not authentication: any local process can reach this port without an
+    // Origin header. The host's own API additionally requires its connection fence, so the pool
+    // routes ask the same question when the host exposes it.
+    const method0 = (request && request.method ? String(request.method) : 'GET').toUpperCase()
+    const isWrite = method0 !== 'GET' && method0 !== 'HEAD'
+    if (isWrite) {
+      const type = String(request.headers['content-type'] || '').toLowerCase()
+      if (!/^application\/json(?:\s*;|$)/.test(type)) {
+        response.writeHead(415, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+        response.end(JSON.stringify({ ok: false, reason: 'json-required' }))
+        return
+      }
+    }
+    if (!isDesktopHost(ctx)) {
+      let rejection = null
+      try {
+        const connection = ctx.get('connection')
+        if (connection && typeof connection.requestRejection === 'function') rejection = connection.requestRejection(request)
+      } catch { rejection = 403 }
+      if (rejection !== undefined && rejection !== null) {
+        response.writeHead(rejection, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+        response.end(JSON.stringify({ ok: false, reason: 'unauthorized' }))
+        return
+      }
+    }
     const reason = guardRequest(request)
     if (reason !== null) { rejectGuard(response, reason); return }
     const method = typeof request.method === 'string' ? request.method.toUpperCase() : 'GET'
@@ -638,15 +671,27 @@ export function apply(ctx, config) {
     path: POOL_ROWS_PATH,
     handler: guarded((request, response) => {
       runRoute(response, async () => {
-        // This endpoint is the diagnostic for "why is the pool not selecting": force a sync so it
-        // reports the rows as they are now, not as they were at startup.
-        await ensureRows(true)
+        // Read-only on purpose: a GET may be triggered by a plain navigation, so it must not
+        // write the profile. Use POST /pool/sync when a fresh pass is wanted.
         const body = JSON.stringify({ ok: true, rows: poolRowResults, configured: ownKeys().length, rotation: lastRotation })
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         response.end(body)
       })
     }, ['GET']),
   }), 'dsh-ustc-quota: pool rows')
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: '/plugins/dsh-ustc-quota/pool/sync',
+    handler: guarded((request, response) => {
+      runRoute(response, async () => {
+        // Forcing a provider-row pass writes the profile, so it is a POST: never reachable by a
+        // plain navigation or an image load.
+        await ensureRows(true)
+        response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+        response.end(JSON.stringify({ ok: true, rows: poolRowResults }))
+      })
+    }, ['POST']),
+  }), 'dsh-ustc-quota: pool sync')
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/plugins/dsh-ustc-quota/pool/last',

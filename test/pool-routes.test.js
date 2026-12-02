@@ -166,9 +166,12 @@ test('a row the HMR transaction rejected is retried until it lands', async (t) =
     editThrowsTimes: 2,
   })
   state.credentialStore.set('USTC_POOL_A_API_KEY', 'sk-a')
-  // The route forces a sync pass; the first attempts are rejected, later ones succeed.
-  const first = JSON.parse((await call({ handler: routes.get('/plugins/dsh-ustc-quota/pool/rows').handler, method: 'GET', url: '/plugins/dsh-ustc-quota/pool/rows' })).body)
-  const second = JSON.parse((await call({ handler: routes.get('/plugins/dsh-ustc-quota/pool/rows').handler, method: 'GET', url: '/plugins/dsh-ustc-quota/pool/rows' })).body)
+  // POST /pool/sync forces a pass; the first attempts are rejected, a later one succeeds.
+  const sync = routes.get('/plugins/dsh-ustc-quota/pool/sync')
+  assert.ok(sync !== undefined, 'the forced-sync route must exist')
+  for (let i = 0; i < 3; i += 1) {
+    await call({ handler: sync.handler, method: 'POST', url: '/plugins/dsh-ustc-quota/pool/sync', body: '{}' })
+  }
   const third = JSON.parse((await call({ handler: routes.get('/plugins/dsh-ustc-quota/pool/rows').handler, method: 'GET', url: '/plugins/dsh-ustc-quota/pool/rows' })).body)
   const finalRow = (third.rows || []).find((row) => row.id === 'a')
   assert.ok(finalRow !== undefined, 'the key must still be tracked: ' + JSON.stringify(third))

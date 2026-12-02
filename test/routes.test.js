@@ -33,3 +33,23 @@ test('the session envelope accepts the shape the host actually returns', async (
   assert.ok(/Array\.isArray\(listed\)/.test(host), 'a bare array must still be handled')
   assert.equal(typeof mod.apply, 'function')
 })
+
+test('a write without the host fence is refused, even from loopback without an Origin', () => {
+  // Loopback is not authentication: any local process reaches the port with no Origin header.
+  assert.ok(/requestRejection\(request\)/.test(host), 'guarded() must consult the host connection fence')
+  assert.ok(/isDesktopHost\(ctx\)/.test(host), 'the desktop host is exempted explicitly, not implicitly')
+})
+
+test('every write route requires a real JSON content type', () => {
+  assert.ok(/\^application\\\/json/.test(host), 'the strict JSON gate lives in guarded()')
+})
+
+test('the forced provider-row sync is a POST, never a GET', () => {
+  const syncAt = host.indexOf("path: '/plugins/dsh-ustc-quota/pool/sync'")
+  assert.ok(syncAt > 0, 'the sync route must exist')
+  const block = host.slice(syncAt, syncAt + 900)
+  assert.ok(/\['POST'\]/.test(block), 'sync must be POST-only')
+  const rowsAt = host.indexOf('path: POOL_ROWS_PATH')
+  const rowsBlock = host.slice(rowsAt, rowsAt + 900)
+  assert.equal(/ensureRows\(true\)/.test(rowsBlock), false, 'the rows GET must not write')
+})

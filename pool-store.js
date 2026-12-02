@@ -8,6 +8,15 @@ import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, 
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
+/** Record that the per-profile files were merged, so adoption never runs twice. */
+export function markAdopted(sources) {
+  try {
+    const file = keysFilePath() + '.adopted'
+    if (existsSync(file)) return
+    writeFileSync(file, Array.isArray(sources) && sources.length > 0 ? sources.join(',') : 'none', 'utf8')
+  } catch { /* advisory */ }
+}
+
 export function keysFilePath() {
   const home = typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME !== ''
     ? process.env.DSH_HOME
@@ -18,22 +27,23 @@ export function keysFilePath() {
 }
 
 /**
- * Merge `dsh-ustc-quota.*.keys.json` siblings into the canonical file.
+ * Keys a released build left in per-profile files.
  *
- * Returns null when there is nothing to adopt. The old files are left in place: deleting user
- * data during a migration is the one mistake that cannot be undone.
+ * Read-only on purpose: reading used to write the canonical file, so every read could resurrect
+ * a key the user had just deleted and could overwrite a concurrent save. Adoption now happens
+ * exactly once, inside the write lock, when the canonical file does not exist yet.
  */
-function adoptLegacyFiles(globalFile) {
+export function legacyKeys(globalFile) {
   const marker = globalFile + '.adopted'
+  try { if (existsSync(marker)) return { ok: true, keys: [], sources: [] } } catch { /* advisory */ }
   let names = []
-  try { names = readdirSync(dirname(globalFile)) } catch { return { ok: false, keys: [], reason: 'adopt-unreadable' } }
+  try { names = readdirSync(dirname(globalFile)) } catch { return { ok: false, keys: [], sources: [] } }
   const merged = []
   const seen = new Set()
   const sources = []
   for (const name of names) {
-    // Only the exact shape the released build used: a profile name, not "backup" or "old".
+    // Only the exact shape a released build used: a profile name, not "backup" or "old".
     if (!/^dsh-ustc-quota\.[A-Za-z0-9._-]+\.keys\.json$/.test(name)) continue
-    if (name === 'dsh-ustc-quota.keys.json') continue
     try {
       const parsed = JSON.parse(readFileSync(join(dirname(globalFile), name), 'utf8'))
       if (!parsed || !Array.isArray(parsed.keys)) continue
@@ -45,66 +55,25 @@ function adoptLegacyFiles(globalFile) {
         seen.add(id + '\u0000' + credential)
         merged.push(key)
       }
-    } catch { /* skip an unreadable sibling */ }
+    } catch { /* an unreadable sibling must not block the others */ }
   }
-  if (sources.length === 0) {
-    try { writeFileSync(marker, 'none', 'utf8') } catch { /* marker is advisory */ }
-    return null
-  }
-  // Never create an authoritative empty file: that would hide the configured seeds forever.
-  // Only adopt into a missing or empty canonical file. A non-empty one is the user's current
-  // truth: merging siblings into it resurrects keys they deleted, and a deleted imported key can
-  // still resolve its credential, so it would start spending quota again.
-  let existing = null
-  let malformed = false
-  try {
-    const raw = readFileSync(globalFile, 'utf8')
-    try { existing = JSON.parse(raw) } catch { malformed = true }
-  } catch (error) {
-    // ENOENT is "nothing to merge into"; anything else is a real read problem.
-    malformed = !(error && error.code === 'ENOENT')
-  }
-  if (malformed === true) return { ok: false, keys: [], reason: 'adopt-canonical-malformed' }
-  const existingKeys = existing && Array.isArray(existing.keys) ? existing.keys : []
-  if (existingKeys.length > 0) {
-    try { writeFileSync(marker, 'skipped:' + sources.join(','), 'utf8') } catch { /* advisory */ }
-    return null
-  }
-  // Canonical (even empty) wins on an id clash; the legacy file only contributes new ids.
-  for (const key of merged) {
-    const id = key && typeof key.id === 'string' ? key.id : ''
-    if (id !== '') seen.add(id)
-  }
-  if (merged.length === 0) {
-    try { writeFileSync(marker, 'empty', 'utf8') } catch { /* advisory */ }
-    return null
-  }
-  const written = writeKeys(merged)
-  if (written.ok !== true) return { ok: false, keys: [], reason: 'adopt-failed:' + written.reason }
-  try { writeFileSync(marker, sources.join(','), 'utf8') } catch { /* advisory */ }
-  return { ok: true, keys: merged, reason: 'adopted', adoptedFrom: sources }
+  return { ok: true, keys: merged, sources }
 }
 
-/**
- * Read the stored key list.
- *
- * "No file yet" and "the file is broken" must not look the same: treating a parse or permission
- * failure as an empty pool silently rewrites it with nothing on the next save. Returns
- * `{ ok, keys, reason }`; only ENOENT is an ordinary empty list.
- */
 export function readKeys() {
   const file = keysFilePath()
   let raw
-  // A released build named the file per profile, so an installation that ran it may hold keys in
-  // a sibling even when the canonical file already exists. Merge those once, then leave a marker.
-  const adoptedNow = adoptLegacyFiles(file)
-  if (adoptedNow !== null && adoptedNow.ok === true) return adoptedNow
   try {
     raw = readFileSync(file, 'utf8')
   } catch (error) {
     const code = error && error.code ? error.code : ''
-    if (code === 'ENOENT') return { ok: true, keys: [], reason: 'absent' }
-    return { ok: false, keys: [], reason: 'unreadable:' + code }
+    if (code !== 'ENOENT') return { ok: false, keys: [], reason: 'unreadable:' + code }
+    // No canonical file yet: a previous build may have kept the list per profile. This is a
+    // read only; the adoption is written by the first save, under the lock.
+    const legacy = legacyKeys(file)
+    if (legacy.ok !== true) return { ok: false, keys: [], reason: 'legacy-unreadable' }
+    if (legacy.keys.length > 0) return { ok: true, keys: legacy.keys, reason: 'legacy', adoptedFrom: legacy.sources }
+    return { ok: true, keys: [], reason: 'absent' }
   }
   try {
     const parsed = JSON.parse(raw)
@@ -143,29 +112,32 @@ export function withKeyLock(task, options = {}) {
   try { mkdirSync(dirname(keyFile), { recursive: true }) } catch { /* reported below */ }
   const file = keyFile + '.lock'
   const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 2000
+  // A random token makes "is this lock still mine?" answerable: reclaiming an old lock (or a
+  // reclaim by a second writer) must never let the first holder delete someone else's lock.
+  const token = process.pid + ':' + Date.now().toString(36) + ':' + Math.random().toString(36).slice(2, 10)
   const started = Date.now()
   let handle = null
   for (;;) {
     try {
       handle = openSync(file, 'wx')
-      try { writeSync(handle, String(process.pid)) } catch { /* informational only */ }
+      try { writeSync(handle, token) } catch { /* informational only */ }
       break
     } catch (error) {
       const code = error && error.code ? error.code : ''
       if (code !== 'EEXIST') return { ok: false, reason: 'lock-unavailable:' + code, value: null }
-      // A crashed writer leaves the lock behind; treat a stale one as reclaimable.
       try {
-        // Only reclaim a lock whose owner is gone; a live writer may hold it longer than 15 s.
-        const holder = Number.parseInt(readFileSync(file, 'utf8'), 10)
+        const raw = readFileSync(file, 'utf8')
+        const holderPid = Number.parseInt(raw.split(':')[0], 10)
         // A live process owned by another user answers EPERM, which means "alive"; treating it as
         // dead would hand the lock to a second writer.
-        const alive = Number.isFinite(holder) && holder > 0 && (() => {
-          try { process.kill(holder, 0); return true } catch (error) { return error && error.code === 'EPERM' }
+        const alive = Number.isFinite(holderPid) && holderPid > 0 && (() => {
+          try { process.kill(holderPid, 0); return true } catch (error) { return error && error.code === 'EPERM' }
         })()
-        const aged = Date.now() - statSync(file).mtimeMs > 15000
-        // A reused PID can pin the lock forever, so an aged lock is reclaimable either way.
-        if ((!alive && aged) || Date.now() - statSync(file).mtimeMs > 120000) { try { unlinkSync(file) } catch { /* ignore */ } }
-      } catch { /* ignore */ }
+        const age = Date.now() - statSync(file).mtimeMs
+        // Only a lock whose owner is gone may be reclaimed. A live writer is never scavenged: a
+        // slow save must not be overlapped, even if it takes minutes.
+        if (!alive && age > 15000) { try { unlinkSync(file) } catch { /* someone else won the race */ } }
+      } catch { /* the lock vanished or is unreadable; retry */ }
       if (Date.now() - started > timeoutMs) return { ok: false, reason: 'lock-timeout', value: null }
       const until = Date.now() + 25
       while (Date.now() < until) { /* tiny spin; no timers in a lock helper */ }
@@ -175,7 +147,8 @@ export function withKeyLock(task, options = {}) {
     return { ok: true, reason: 'ok', value: task() }
   } finally {
     try { closeSync(handle) } catch { /* ignore */ }
-    try { unlinkSync(file) } catch { /* ignore */ }
+    // Delete the lock only while it still carries this holder's token.
+    try { if (readFileSync(file, 'utf8') === token) unlinkSync(file) } catch { /* ignore */ }
   }
 }
 
@@ -200,8 +173,16 @@ export function readOwnedProviders() {
 
 export function writeOwnedProviders(ids) {
   try {
-    const list = [...ids].filter((value) => typeof value === 'string').slice(0, 512)
-    writeFileSync(ownedProvidersPath(), JSON.stringify(list), 'utf8')
+    // Atomic replace, and union with what is already on disk: two processes adding different
+    // providers must not erase each other, and a torn write must not empty the set.
+    const existing = readOwnedProviders()
+    for (const value of ids) if (typeof value === 'string') existing.add(value)
+    const list = [...existing].slice(0, 4096)
+    const file = ownedProvidersPath()
+    mkdirSync(dirname(file), { recursive: true })
+    const tmp = file + '.tmp-' + process.pid
+    writeFileSync(tmp, JSON.stringify(list), 'utf8')
+    renameSync(tmp, file)
     return { ok: true }
   } catch (error) {
     return { ok: false, reason: String(error && (error.message || error)).slice(0, 120) }

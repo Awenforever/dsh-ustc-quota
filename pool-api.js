@@ -3,9 +3,9 @@
 // The pool is no longer a proxy: a key is "using it" means the conversation selected the
 // native provider row this module writes. These routes only maintain that list.
 
-import { keysFilePath, readKeys as readStoredKeys, withKeyLock, writeKeys as writeStoredKeys } from './pool-store.js'
+import { keysFilePath, markAdopted, readKeys as readStoredKeys, withKeyLock, writeKeys as writeStoredKeys } from './pool-store.js'
 import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { defaultProfilesRoot } from './retire.js'
 import {
   PI_AI_PLUGIN,
@@ -79,12 +79,19 @@ export async function persistKeys(ctx, mutate, seed = null) {
     const normalizedSeed = Array.isArray(seed) && seed.length > 0 ? keysFromConfig({ keys: seed }) : []
     // Normalize what is already stored too: a file written before ids were normalized keeps ids
     // the UI never shows, which makes those keys impossible to delete.
+    // A per-profile file from an older build is a real starting point, but only until the first
+    // canonical write: after that an empty list means "the user deleted everything".
     const storedNormalized = current.reason === 'absent' ? [] : keysFromConfig({ keys: current.keys })
-    const base35 = current.reason === 'absent' && normalizedSeed.length > 0 ? normalizedSeed : storedNormalized
+    const legacyBase = current.reason === 'legacy' ? keysFromConfig({ keys: current.keys }) : []
+    const base35 = legacyBase.length > 0
+      ? legacyBase
+      : current.reason === 'absent' && normalizedSeed.length > 0 ? normalizedSeed : storedNormalized
     const next = mutate(base35.map((key) => Object.assign({}, key)))
     if (!Array.isArray(next)) return { ok: false, reason: 'mutation did not return a key list' }
     const written = writeStoredKeys(next)
     if (written.ok !== true) return { ok: false, reason: written.reason }
+    // The canonical file is now authoritative; record that the per-profile files were merged.
+    if (current.reason === 'legacy' || current.reason === 'absent') markAdopted(current.adoptedFrom)
     return { ok: true, keys: next }
   })
   if (locked.ok !== true) return { ok: false, reason: locked.reason }
@@ -99,27 +106,33 @@ export async function persistKeys(ctx, mutate, seed = null) {
  */
 export function refUsedByOtherProfile(ctx, ref) {
   if (typeof ref !== 'string' || ref === '') return false
+  // Match the YAML line itself: a bare substring test both missed quoted forms and matched
+  // comments or longer refs that merely share a prefix, and the wrong answer either leaks a
+  // secret or deletes one another profile still needs.
+  const escaped = ref.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const lineMatch = new RegExp('^\\s*apiKeyEnv:\\s*[\'"]?' + escaped + '[\'"]?\\s*(?:#.*)?$', 'm')
   try {
     const root = defaultProfilesRoot()
     if (!existsSync(root)) return false
     let own = ''
     try {
       const context = ctx.get('profileContext')
-      if (context && typeof context.dir === 'string') own = context.dir.toLowerCase()
+      if (context && typeof context.dir === 'string') own = resolve(context.dir).toLowerCase()
     } catch { own = '' }
-    for (const name of readdirSync(root)) {
-      const dir = join(root, name)
-      if (own !== '' && dir.toLowerCase() === own) continue
-      const patch = join(dir, 'cordis.patch.yml')
-      if (!existsSync(patch)) continue
-      const text = readFileSync(patch, 'utf8')
-      if (text.includes('apiKeyEnv: ' + ref) || text.includes('apiKeyEnv: "' + ref + '"')) return true
-      // The installed plugin manifest may carry the same row when the patch omits it.
-      const manifest = join(dir, 'cordis.yml')
-      if (existsSync(manifest) && readFileSync(manifest, 'utf8').includes(ref)) return true
+    const roots = [root, dirname(root)]
+    for (const base of roots) {
+      for (const name of readdirSync(base)) {
+        const dir = join(base, name)
+        if (own !== '' && resolve(dir).toLowerCase() === own) continue
+        for (const file of ['cordis.patch.yml', 'cordis.yml']) {
+          const candidate = join(dir, file)
+          if (!existsSync(candidate)) continue
+          if (lineMatch.test(readFileSync(candidate, 'utf8'))) return true
+        }
+      }
     }
     return false
-  } catch { return true }
+  } catch { return 'unknown' }
 }
 
 /** Whether the given provider row exists and points at this credential ref. */
@@ -388,7 +401,13 @@ export function registerPoolApi(ctx, options) {
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: base + '/keys',
-    handler: gate(['GET'], (request, response) => { catchAsync(response, (async () => json(response, { ok: true, keys: await list() }))()) }),
+    handler: gate(['GET'], (request, response) => {
+      catchAsync(response, (async () => {
+        const state = await listWithState()
+        if (state.ok !== true) { json(response, { ok: false, reason: state.reason }, 503); return }
+        json(response, { ok: true, keys: state.keyList })
+      })())
+    }),
   }), 'dsh-ustc-quota: key list')
 
   ctx.effect(() => ctx.webServer.register({
