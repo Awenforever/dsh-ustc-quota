@@ -423,3 +423,20 @@ test('a GitHub failure still answers when npm knows the version', async () => {
   assert.equal(result.ok, true, JSON.stringify(result))
   assert.equal(result.latestVersion, '2.0.0')
 })
+
+test('a cold network is retried once instead of reporting a failed check', async () => {
+  let attempt = 0
+  const fetchImpl = async (url) => {
+    attempt += 1
+    // Every request fails on the first pass, then the registry answers.
+    if (attempt <= 2) throw new Error('network warming up')
+    if (String(url).includes('registry.npmjs.org')) {
+      return new Response(JSON.stringify({ version: '5.0.0' }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    throw new Error('still down')
+  }
+  const service = new UpdateService(ctxWith(), { currentVersion: '1.0.0', fetchImpl, now: () => 9000, timeoutMs: 500 })
+  const result = await service.check(true)
+  assert.equal(result.ok, true, 'a transient failure must not surface as a failed check: ' + JSON.stringify(result))
+  assert.equal(result.latestVersion, '5.0.0')
+})

@@ -416,17 +416,26 @@ export class UpdateService {
       // Registry first: `listVersions` answers locally through the carrier and
       // works on networks that cannot reach GitHub. The release feed is only a
       // fallback, so a GitHub failure must not discard a registry answer.
-      const registryHit = await discoverRegistryUpdate(this.ctx, this.currentVersion);
-
-      let release = null;
-      let releaseError = null;
-      try {
-        release = await fetchLatestRelease(this.fetchImpl, {
-          repository: this.repository,
-          timeoutMs: this.timeoutMs,
-        });
-      } catch (error) {
-        releaseError = error;
+      const gather = async () => {
+        const registryHit = await discoverRegistryUpdate(this.ctx, this.currentVersion);
+        let release = null;
+        let releaseError = null;
+        try {
+          release = await fetchLatestRelease(this.fetchImpl, {
+            repository: this.repository,
+            timeoutMs: this.timeoutMs,
+          });
+        } catch (error) {
+          releaseError = error;
+        }
+        return { registryHit, release, releaseError };
+      };
+      let { registryHit, release, releaseError } = await gather();
+      // Right after a restart every source can fail for a moment while the host network stack
+      // warms up; one retry keeps the first user-visible check honest.
+      if (!registryHit && !release) {
+        await new Promise((resolve) => setTimeout(resolve, 800));
+        ({ registryHit, release, releaseError } = await gather());
       }
 
       // The carrier lookup only works for registry installs, so ask npm directly otherwise.
