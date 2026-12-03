@@ -3,11 +3,10 @@
 // The pool is no longer a proxy: a key is "using it" means the conversation selected the
 // native provider row this module writes. These routes only maintain that list.
 
-import { existsSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { defaultProfilesRoot } from './retire.js'
 import {
-  keysFilePath,
   markAdopted,
   readRawKeysFile,
   readKeys as readStoredKeys,
@@ -265,7 +264,6 @@ export function registerPoolApi(ctx, options) {
         if (value !== null && value !== '') previousSecret = value
       }
     } catch { previousSecret = null }
-    const rawBefore = readRawKeysFile()
     try { await store.set(ref, secret) } catch { json(response, { ok: false, reason: 'credential-write-failed' }, 500); return }
     const persisted = await persistKeys(ctx, (keys) => {
       const rest = keys.filter((key) => String(key.id) !== id && String(key.credential) !== ref)
@@ -283,14 +281,30 @@ export function registerPoolApi(ctx, options) {
       const notes = []
       let owned = true
       if (written !== undefined) {
-        const restored = await restoreKeysIfCurrent(written.previousRaw, written.raw)
+        let restored = await restoreKeysIfCurrent(written.previousRaw, written.raw)
+        // A lock timeout or an unreadable file is not evidence that somebody else owns the state;
+        // retry once before drawing that conclusion.
+        if (restored.ok !== true && restored.reason !== 'changed-since-write') {
+          await new Promise((resolve) => setTimeout(resolve, 120))
+          restored = await restoreKeysIfCurrent(written.previousRaw, written.raw)
+        }
         notes.push(restored.ok === true ? 'file-restored' : 'file-' + restored.reason)
-        // If the file is no longer ours, another writer owns this key now: reverting the secret
-        // and the row would tear that writer's state apart.
-        if (restored.ok !== true) owned = false
+        if (restored.ok !== true && restored.reason === 'changed-since-write') owned = false
       }
       if (owned !== true) {
+        // Another writer owns the file. Whether it also owns the credential is a separate
+        // question: if nothing in the list references this ref any more, the secret is an orphan
+        // and leaving it behind means a deleted key keeps spending quota.
         notes.push('left-to-other-writer')
+        try {
+          const current = await list()
+          if (!current.some((key) => key.credential === ref) && typeof store.unset === 'function') {
+            await store.unset(ref)
+            notes.push('orphan-secret-removed')
+          } else {
+            notes.push('secret-still-referenced')
+          }
+        } catch { notes.push('secret-check-failed') }
         return notes
       }
       try {
@@ -393,6 +407,18 @@ export function registerPoolApi(ctx, options) {
         credentialKept = 'key-reappeared'
       } else {
         try { await store.unset(ref); credentialRemoved = true } catch { credentialRemoved = false }
+        if (credentialRemoved === true && previousSecret !== null) {
+          // A concurrent save writes its secret BEFORE its list entry, so the pre-check above can
+          // miss it. Re-reading after the unset closes the window from the other side.
+          const later = await list()
+          if (later.some((key) => key.credential === ref)) {
+            try {
+              await store.set(ref, previousSecret)
+              credentialRemoved = false
+              credentialKept = 'key-reappeared-after-unset'
+            } catch { credentialKept = 'restore-failed' }
+          }
+        }
       }
     }
     changed('delete')
