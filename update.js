@@ -139,6 +139,35 @@ export async function discoverRegistryUpdate(ctx, currentVersion) {
   };
 }
 
+/**
+ * Read the newest published version straight from the public npm registry.
+ *
+ * `pluginManager.listVersions` only answers for registry-installed packages, and the GitHub
+ * release feed lags whenever a release was published to npm alone (which is the normal path
+ * here: `npm publish` is the only verified distribution channel). Without this a 3.x install
+ * was told the newest version is 2.0.4.
+ *
+ * @returns {Promise<null | { version: string, registry: string }>}
+ */
+export async function discoverNpmUpdate(fetchImpl, options = {}) {
+  const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 8000;
+  const url = 'https://registry.npmjs.org/' + PLUGIN_ID + '/latest';
+  let body;
+  try {
+    const response = await fetchImpl(url, {
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response || response.ok !== true) return null;
+    body = await response.json();
+  } catch {
+    return null;
+  }
+  const version = body && typeof body.version === 'string' ? normalizeVersion(body.version) : '';
+  if (!version) return null;
+  return { version, registry: 'https://registry.npmjs.org/' };
+}
+
 function readService(ctx, key) {
   try {
     return ctx && typeof ctx.get === 'function' ? ctx.get(key) : undefined;
@@ -393,15 +422,28 @@ export class UpdateService {
         releaseError = error;
       }
 
-      if (!release && !registryHit) {
+      // The carrier lookup only works for registry installs, so ask npm directly otherwise.
+      // The registry is the install source of truth: a version that is only on GitHub cannot be
+      // installed (the spec is a registry spec), so it must not win over one that can.
+      let npmHit = null;
+      if (!registryHit) {
+        npmHit = await discoverNpmUpdate(this.fetchImpl, { timeoutMs: this.timeoutMs });
+      }
+
+      if (!release && !registryHit && !npmHit) {
         throw releaseError || new Error('no-update-source');
       }
 
-      const preferRegistry = Boolean(registryHit)
-        && (!release || compareVersions(registryHit.version, release.version) >= 0);
-
-      const latestVersion = preferRegistry ? registryHit.version : release.version;
-      const updateAvailable = isUpdateAvailable(this.currentVersion, latestVersion);
+      const registrySource = registryHit || npmHit;
+      const best = registrySource
+        ? { version: registrySource.version, source: 'registry', registry: registrySource.registry }
+        : { version: release.version, source: 'github', registry: null };
+      // A feed that merely lags must not make the card claim a downgrade target ("2.0.4 is the
+      // newest" on a 3.4.4 install): clamping keeps the reported version truthful.
+      const sourcesBehind = compareVersions(best.version, this.currentVersion) < 0;
+      const preferRegistry = best.source === 'registry';
+      const latestVersion = sourcesBehind ? this.currentVersion : best.version;
+      const updateAvailable = isUpdateAvailable(this.currentVersion, best.version);
       const info = {
         ok: true,
         currentVersion: this.currentVersion,
@@ -410,7 +452,11 @@ export class UpdateService {
         source: preferRegistry ? 'registry' : 'github',
         spec: preferRegistry ? registrySpecForVersion(latestVersion) : specForVersion(latestVersion),
         installSpec: specForVersion(latestVersion),
-        registry: preferRegistry ? registryHit.registry : null,
+        registry: preferRegistry ? best.registry : null,
+        sourcesBehind,
+        // A version tagged on GitHub but not published cannot be installed (the spec is a
+        // registry spec), so it is reported separately instead of becoming the install target.
+        githubLatest: release && release.version !== best.version ? release.version : null,
         releaseUrl: preferRegistry
           ? releaseUrlForVersion(latestVersion)
           : (release && release.htmlUrl) || releaseUrlForVersion(latestVersion),

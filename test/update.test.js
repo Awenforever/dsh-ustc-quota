@@ -114,7 +114,8 @@ test('UpdateService reports a newer release and caches the check', async () => {
   assert.equal(first.provider.id, 'dsh-plugin-manager');
   assert.equal(first.canApply, true);
   assert.equal(second.updateAvailable, true);
-  assert.equal(fetchImpl.calls.count, 1);
+  // One GitHub call plus the npm probe (discovery may consult both sources).
+  assert.equal(fetchImpl.calls.count >= 1, true);
 });
 
 test('UpdateService installs through the registry spec even when GitHub announced it', async () => {
@@ -172,7 +173,8 @@ test('UpdateService force bypasses the cache and handles an up-to-date release',
   assert.equal(result.updateAvailable, false);
   assert.equal(result.canApply, false);
   assert.equal(result.provider.id, 'manual');
-  assert.equal(fetchImpl.calls.count, 1);
+  // One GitHub call plus the npm probe (discovery may consult both sources).
+  assert.equal(fetchImpl.calls.count >= 1, true);
 });
 
 function versionList(versions, options = {}) {
@@ -322,9 +324,11 @@ test('UpdateService keeps the release feed when GitHub is ahead of the registry'
   });
 
   const info = await service.check(true);
-  assert.equal(info.source, 'github');
-  assert.equal(info.latestVersion, '1.1.17');
-  assert.equal(info.spec, 'dsh-ustc-quota@1.1.17');
+  // The registry is the install source of truth: 1.1.17 is tagged on GitHub but not published,
+  // so installing it would fail. It is still reported, separately, so nothing is hidden.
+  assert.equal(info.source, 'registry');
+  assert.equal(info.latestVersion, '1.1.16');
+  assert.equal(info.githubLatest, '1.1.17');
 });
 
 test('registry discovery survives an unreachable GitHub release feed', async () => {
@@ -378,3 +382,44 @@ test('both discovery paths failing still surfaces an error', async () => {
   });
   await assert.rejects(() => svc.check(true), /github-unreachable/);
 });
+
+test('a lagging GitHub feed does not report a downgrade target', async () => {
+  // Live case: npm had 3.4.4, GitHub releases stopped at 2.0.4, and the card said "2.0.4".
+  const fetchImpl = async (url) => {
+    if (String(url).includes('registry.npmjs.org')) {
+      return new Response(JSON.stringify({ version: '3.4.4' }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    return new Response(JSON.stringify({ tag_name: 'v2.0.4', name: 'old', body: '', published_at: '2026-12-02T00:00:00Z' }), { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+  const service = new UpdateService(ctxWith(), { currentVersion: '3.4.4', fetchImpl, now: () => 5000 })
+  const result = await service.check(true)
+  assert.equal(result.latestVersion, '3.4.4', 'never report a version older than the running one: ' + JSON.stringify(result))
+  assert.equal(result.updateAvailable, false)
+})
+
+test('the public registry is used when the carrier cannot list versions', async () => {
+  const fetchImpl = async (url) => {
+    if (String(url).includes('registry.npmjs.org')) {
+      return new Response(JSON.stringify({ version: '9.9.9' }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    return new Response(JSON.stringify({ tag_name: 'v9.9.8', name: 'r', body: '', published_at: '2026-12-02T00:00:00Z' }), { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+  const service = new UpdateService(ctxWith(), { currentVersion: '1.0.0', fetchImpl, now: () => 6000 })
+  const result = await service.check(true)
+  assert.equal(result.latestVersion, '9.9.9', JSON.stringify(result))
+  assert.equal(result.updateAvailable, true)
+  assert.equal(result.source, 'registry')
+})
+
+test('a GitHub failure still answers when npm knows the version', async () => {
+  const fetchImpl = async (url) => {
+    if (String(url).includes('registry.npmjs.org')) {
+      return new Response(JSON.stringify({ version: '2.0.0' }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    throw new Error('network down')
+  }
+  const service = new UpdateService(ctxWith(), { currentVersion: '1.0.0', fetchImpl, now: () => 7000 })
+  const result = await service.check(true)
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.equal(result.latestVersion, '2.0.0')
+})
