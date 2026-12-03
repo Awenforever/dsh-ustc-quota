@@ -152,17 +152,24 @@ export async function discoverRegistryUpdate(ctx, currentVersion) {
 export async function discoverNpmUpdate(fetchImpl, options = {}) {
   const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 8000;
   const url = 'https://registry.npmjs.org/' + PLUGIN_ID + '/latest';
-  let body;
-  try {
+  const once = async () => {
     const response = await fetchImpl(url, {
       headers: { accept: 'application/json' },
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response || response.ok !== true) return null;
-    body = await response.json();
+    return response.json();
+  };
+  let body = null;
+  try {
+    body = await once();
   } catch {
-    return null;
+    // The first request after a restart can fail while the host network stack is still warming
+    // up; a single retry turns that into a working check instead of a false "no update".
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    try { body = await once(); } catch { return null; }
   }
+  if (body === null) return null;
   const version = body && typeof body.version === 'string' ? normalizeVersion(body.version) : '';
   if (!version) return null;
   return { version, registry: 'https://registry.npmjs.org/' };
