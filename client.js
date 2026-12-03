@@ -56,7 +56,7 @@ window.__ModuleLoader__.load({
         return 0;
       }
     }
-    const CLIENT_VERSION = '3.4.1';
+    const CLIENT_VERSION = '3.4.2';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -293,6 +293,7 @@ window.__ModuleLoader__.load({
       stale: '上次查询',
       staleData: '数据可能已过期',
       limited: '已达限额',
+      quotaUnknown: '额度不可读',
     concurrencyPressure: '并发',
       retry: '重试',
       unavailable: '额度服务不可用',
@@ -1714,7 +1715,7 @@ function formatCountdown(iso, now) {
         const label = typeof key.label === 'string' && key.label ? key.label : key.provider;
         const displayLabel = key.provider === 'ustc-llm' && label === 'TokenWorks' ? t('tokenworksRow') : label;
         const keyError = key.ok === false ? errorText(key.error, key.errorDetail) : null;
-        const issue = keyError || (limited ? t('limited') : null);
+        const issue = keyError || (limited ? t('limited') : (key.quotaKnown === false ? t('quotaUnknown') : null));
         const poolState = typeof pressureOf === 'function' ? pressureOf(key.provider) : null;
         const pressureColor = poolPressureColor(poolState);
         const pressureTitle = poolPressureTitle(poolState, t);

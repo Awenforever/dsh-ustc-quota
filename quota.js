@@ -407,7 +407,13 @@ export function mergeQuota({ keyInfo, userInfo, lastKnown, now = Date.now() } = 
   // tell "no quota configured" from "we understood nothing".
   // A window we could not understand is a gap in knowledge, not a broken key.
   const unknownWindows = Array.isArray(keyInfo && keyInfo.budget_limits)
-    ? keyInfo.budget_limits.filter((limit) => limit && typeof limit === 'object' && canonicalWindow(limit.budget_duration) === null).length
+    ? keyInfo.budget_limits.filter((limit) => {
+      if (!limit || typeof limit !== 'object') return true
+      // Either an unknown duration or an unusable max: both mean "this window was not understood".
+      if (canonicalWindow(limit.budget_duration) === null) return true
+      const max = numeric(limit.max_budget)
+      return max === null || max <= 0
+    }).length
     : 0
   const parsedCount = windows.filter((window) =>
     (window.source === 'key' || window.source === 'user')

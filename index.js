@@ -262,7 +262,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.4.1';
+const PLUGIN_VERSION = '3.4.2';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1771,8 +1771,10 @@ async function fetchJson(url, key, timeoutMs) {
   let text;
   try {
     text = await response.text();
-  } catch {
-    throw quotaError('network');
+  } catch (error) {
+    // The body read carries the same AbortSignal, so a timeout here is still a timeout.
+    const name = error && typeof error === 'object' ? error.name : '';
+    throw quotaError(name === 'TimeoutError' || name === 'AbortError' ? 'timeout' : 'network');
   }
   try {
     return JSON.parse(text);

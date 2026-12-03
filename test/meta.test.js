@@ -309,3 +309,32 @@ test('a 2xx with no quota fields is not rescued by an earlier success', async ()
     globalThis.fetch = realFetch
   }
 })
+
+test('a timeout while reading the body is reported as a timeout', async () => {
+  const { createReader } = await import('../index.js')
+  const rows = [{ entry: { options: { name: '@deepseek-ai/dsh-llm-pi-ai', config: {} } },
+    override: { providers: { 'ustc-slow': { displayName: 'slow', baseURL: 'https://api.llm.ustc.edu.cn/', apiKeyEnv: 'USTC_SLOW_API_KEY' } } } }]
+  const store = { async resolve() { return { value: 'sk-x' } }, async describe() { return { configured: true } } }
+  const ctx = { get(name) { return name === 'credentials' ? store : (name === 'configEditor' ? { configuration: () => rows } : undefined) }, webServer: { port: 1, getOrigin: () => 'http://127.0.0.1:1' } }
+  const settings = { baseURLs: ['https://api.llm.ustc.edu.cn'], includeUser: false, includeKeys: true, cacheTtlMs: 1, errorCacheTtlMs: 1, requestTimeoutMs: 5_000 }
+  const realFetch = globalThis.fetch
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls += 1
+    return {
+      ok: true,
+      status: 200,
+      async text() { const error = new Error('timed out'); error.name = 'TimeoutError'; throw error },
+    }
+  }
+  try {
+    const reader = createReader(ctx, settings, null)
+    const snap = await reader.snapshot(true, 'zh')
+    const row = (snap.keys || []).find((entry) => entry && entry.provider === 'ustc-slow')
+    assert.equal(row && row.ok, false, 'a body timeout is a failure: ' + JSON.stringify(row))
+    assert.ok(calls > 0, 'the fake fetch must have been used, otherwise this test proves nothing')
+    assert.equal(row && row.error, 'timeout', 'the code must say timeout, not network: ' + JSON.stringify(row))
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})
