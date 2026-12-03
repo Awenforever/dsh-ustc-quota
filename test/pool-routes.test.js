@@ -31,6 +31,8 @@ async function mount(t, options = {}) {
     },
   })))
   const state = {
+    createdSessions: 0,
+    sessionsCreated: [],
     keys: options.keys || [],
     sessions: options.sessions || [],
     defaultSelection: options.defaultSelection || { provider: 'deepseek-account', model: 'deepseek-v4' },
@@ -77,6 +79,14 @@ async function mount(t, options = {}) {
       if (name === 'sessionController') {
         return {
           list: async () => ({ items: state.sessions }),
+          create: async () => {
+            state.createdSessions += 1
+            const sessionId = 'probe-session-' + state.createdSessions
+            state.sessions.push({ sessionId, blank: true })
+            state.sessionsCreated.push(sessionId)
+            return { sessionId }
+          },
+          prompt: async () => true,
           // The real controller takes one request object and rejects a selection whose provider
           // does not exist or whose model the provider does not declare.
           selectModel: async (request) => {
@@ -104,7 +114,18 @@ async function mount(t, options = {}) {
           },
         }
       }
-      if (name === 'agents') return { get: () => ({ model: { current: () => null, select: async () => {} } }) }
+      if (name === 'agents') {
+        return {
+          get: (id) => ({
+            status: 'idle',
+            model: {
+              current: () => null,
+              select: async () => {},
+            },
+            __probe: id,
+          }),
+        }
+      }
       if (name === 'profileContext') return { dir: join(home, 'profiles', 'desktop') }
       if (name === 'connection') return options.noConnection === true ? undefined : { requestRejection: () => null }
       return undefined
@@ -346,4 +367,20 @@ test('a failed persist reports its reason instead of throwing an internal error'
   assert.notEqual(body.reason, 'internal', 'the route must report a structured reason: ' + reply.body)
   assert.equal(/before initialization/.test(JSON.stringify(body)), false, 'no TDZ: ' + reply.body)
   assert.ok(Array.isArray(body.rollback), 'the rollback outcome must be reported: ' + reply.body)
+})
+
+test('the probe reuses one conversation when the host cannot delete sessions', async (t) => {
+  // The live host exposes no delete/remove/archive/discard, so a probe per run left a trail of
+  // conversations. Reuse keeps at most one.
+  const { routes, state } = await mount(t, {
+    keys: [{ id: 'a', label: 'a', credential: 'USTC_POOL_A_API_KEY' }],
+    probeModel: true,
+  })
+  state.credentialStore.set('USTC_POOL_A_API_KEY', 'sk-a')
+  const first = JSON.parse((await call({ handler: routes.get('/plugins/dsh-ustc-quota/pool/probe').handler, method: 'POST', url: '/plugins/dsh-ustc-quota/pool/probe', body: '{}' })).body)
+  const second = JSON.parse((await call({ handler: routes.get('/plugins/dsh-ustc-quota/pool/probe').handler, method: 'POST', url: '/plugins/dsh-ustc-quota/pool/probe', body: '{}' })).body)
+  assert.equal(typeof first.sessionId, 'string', JSON.stringify(first))
+  assert.equal(second.sessionId, first.sessionId, 'the second probe must reuse the conversation: ' + JSON.stringify(second))
+  assert.equal(second.reusedSession, true, JSON.stringify(second))
+  assert.equal(state.createdSessions, 1, 'only one conversation may be created: ' + state.createdSessions)
 })

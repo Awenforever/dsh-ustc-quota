@@ -33,6 +33,8 @@ const POOL_ROWS_PATH = '/plugins/dsh-ustc-quota/pool/rows'
 /** session -> key provider, so a conversation stays on the same key until it must move. */
 const poolSticky = new Map()
 const STICKY_LIMIT = 512
+/** The conversation a probe reuses, so repeated acceptance runs do not pile up sessions. */
+let probeSessionId = null
 /** Providers this process has confirmed as pool-owned, so a removed one can still be migrated. */
 const poolOwnedEver = readOwnedProviders()
 let ownedPersistTimer = null
@@ -262,7 +264,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.4.7';
+const PLUGIN_VERSION = '3.4.8';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -929,8 +931,23 @@ export function apply(ctx, config) {
           const probeText = typeof request.headers['x-probe-b64'] === 'string' && request.headers['x-probe-b64'] !== ''
             ? Buffer.from(request.headers['x-probe-b64'], 'base64').toString('utf8')
             : '自动验收：请只回复 OK'
-          const created = await controller.create({})
-          const sessionId = created && created.sessionId ? created.sessionId : null
+          // Reuse one conversation across probes: this host exposes no delete/archive, so a
+          // fresh session per run would leave a trail in the sidebar forever.
+          let sessionId = null
+          if (probeSessionId !== null && typeof controller.list === 'function') {
+            try {
+              const listed = await controller.list(undefined)
+              const items = Array.isArray(listed) ? listed : (listed && Array.isArray(listed.items) ? listed.items : [])
+              if (items.some((item) => item && item.sessionId === probeSessionId)) sessionId = probeSessionId
+            } catch { sessionId = null }
+          }
+          if (sessionId !== null) {
+            result.reusedSession = true
+          } else {
+            const created = await controller.create({})
+            sessionId = created && created.sessionId ? created.sessionId : null
+            probeSessionId = sessionId
+          }
           if (sessionId === null) throw new Error('create-returned-no-session')
           result.sessionId = sessionId
           const accepted = await controller.prompt({
@@ -981,6 +998,7 @@ export function apply(ctx, config) {
               if (controller && typeof controller[method] === 'function') {
                 await controller[method](result.sessionId)
                 result.sessionRemoved = method
+                if (probeSessionId === result.sessionId) probeSessionId = null
                 break
               }
             }
