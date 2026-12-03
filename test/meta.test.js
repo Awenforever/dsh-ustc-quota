@@ -279,3 +279,30 @@ test('the pool supplies keys even when the profile declares only the edge provid
     globalThis.fetch = realFetch
   }
 })
+
+test('a 2xx with no quota fields is not rescued by an earlier success', async () => {
+  // parsedCount must describe THIS response; counting cached windows let a key stay ok forever.
+  const { createReader } = await import('../index.js')
+  const rows = [{ entry: { options: { name: '@deepseek-ai/dsh-llm-pi-ai', config: {} } },
+    override: { providers: { 'ustc-junk': { displayName: 'junk', baseURL: 'https://api.llm.ustc.edu.cn/', apiKeyEnv: 'USTC_JUNK_API_KEY' } } } }]
+  const store = { async resolve() { return { value: 'sk-x' } }, async describe() { return { configured: true } } }
+  const ctx = { get(name) { return name === 'credentials' ? store : (name === 'configEditor' ? rows && { configuration: () => rows } : undefined) }, webServer: { port: 1, getOrigin: () => 'http://127.0.0.1:1' } }
+  const settings = { baseURLs: ['https://api.llm.ustc.edu.cn'], includeUser: false, includeKeys: true, cacheTtlMs: 1, errorCacheTtlMs: 1, requestTimeoutMs: 5_000 }
+  const realFetch = globalThis.fetch
+  let body = JSON.stringify({ info: { max_budget: 10, budget_duration: '24h', budget_reset_at: new Date(Date.now() + 3_600_000).toISOString(), spend: 1 } })
+  globalThis.fetch = async () => new Response(body, { status: 200, headers: { 'content-type': 'application/json' } })
+  try {
+    const reader = createReader(ctx, settings, null)
+    const first = await reader.snapshot(true, 'zh')
+    const firstRow = (first.keys || []).find((row) => row && row.provider === 'ustc-junk')
+    assert.equal(firstRow && firstRow.ok, true, 'a real answer is healthy: ' + JSON.stringify(firstRow))
+    // Now the upstream answers 200 with a body it cannot understand.
+    body = JSON.stringify({ hello: 'world' })
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    const second = await reader.snapshot(true, 'zh')
+    const secondRow = (second.keys || []).find((row) => row && row.provider === 'ustc-junk')
+    assert.equal(secondRow && secondRow.ok, false, 'junk must not inherit health: ' + JSON.stringify(secondRow))
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})

@@ -402,7 +402,7 @@ export function mergeQuota({ keyInfo, userInfo, lastKnown, now = Date.now() } = 
   // A 2xx response with no parsable window is not a healthy key: the caller needs the count to
   // tell "no quota configured" from "we understood nothing".
   const parsedCount = windows.filter((window) =>
-    (window.source === 'key' || window.source === 'user' || window.source === 'cache')
+    (window.source === 'key' || window.source === 'user')
     && window.limit !== null).length
   return { windows, blocked, stale, liveWindows, parsedCount };
 }
