@@ -323,3 +323,27 @@ test('a rollback never erases a key another writer saved first', async (t) => {
     }
   }
 })
+
+test('a failed persist reports its reason instead of throwing an internal error', async (t) => {
+  // 3.1.0 called rollback before declaring the row snapshot, so every persist failure became
+  // "Cannot access 'rowSnapshot' before initialization" and lost the real reason.
+  const { routes, state } = await mount(t, {
+    keys: [{ id: 'a', label: 'a', credential: 'USTC_POOL_A_API_KEY' }],
+  })
+  state.credentialStore.set('USTC_POOL_A_API_KEY', 'sk-a')
+  await call({ handler: routes.get('/plugins/dsh-ustc-quota/pool/sync').handler, method: 'POST', url: '/plugins/dsh-ustc-quota/pool/sync', body: '{}' })
+  // Make the key file unwritable by turning it into a directory.
+  const keysPath = join(state.home, 'dsh-ustc-quota.keys.json')
+  const { rmSync, mkdirSync } = await import('node:fs')
+  try { rmSync(keysPath, { force: true }); mkdirSync(keysPath, { recursive: true }) } catch {}
+  const reply = await call({
+    handler: routes.get('/plugins/dsh-ustc-quota/key').handler,
+    method: 'POST',
+    url: '/plugins/dsh-ustc-quota/key',
+    body: JSON.stringify({ label: 'b', secret: 'sk-b' }),
+  })
+  const body = JSON.parse(reply.body)
+  assert.notEqual(body.reason, 'internal', 'the route must report a structured reason: ' + reply.body)
+  assert.equal(/before initialization/.test(JSON.stringify(body)), false, 'no TDZ: ' + reply.body)
+  assert.ok(Array.isArray(body.rollback), 'the rollback outcome must be reported: ' + reply.body)
+})

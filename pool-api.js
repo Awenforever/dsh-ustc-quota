@@ -276,13 +276,22 @@ export function registerPoolApi(ctx, options) {
     // overwrites whatever another process saved meanwhile, so the exact bytes are put back.
     // Undo only what this request did: the file is put back only if it still holds our write, and
     // the secret only if it still holds our value. Otherwise another request owns the state now.
+    let rowSnapshot = { ok: false, reason: 'not-taken' }
     // Undo only what this request did. The file is restored only if it still holds exactly what
     // this request wrote, compared against the pre-image taken under the same lock.
     const rollback = async (written) => {
       const notes = []
+      let owned = true
       if (written !== undefined) {
         const restored = await restoreKeysIfCurrent(written.previousRaw, written.raw)
         notes.push(restored.ok === true ? 'file-restored' : 'file-' + restored.reason)
+        // If the file is no longer ours, another writer owns this key now: reverting the secret
+        // and the row would tear that writer's state apart.
+        if (restored.ok !== true) owned = false
+      }
+      if (owned !== true) {
+        notes.push('left-to-other-writer')
+        return notes
       }
       try {
         const now = await store.resolve(ref)
@@ -310,7 +319,7 @@ export function registerPoolApi(ctx, options) {
       return
     }
     // Snapshot before the row is written, not after: a failed sync must be undoable too.
-    const rowSnapshot = snapshotProviderRow(ctx, 'ustc-' + id)
+    rowSnapshot = snapshotProviderRow(ctx, 'ustc-' + id)
     if (rowSnapshot.ok !== true) {
       const notes = await rollback(persisted)
       json(response, { ok: false, reason: 'row-snapshot-failed', rollback: notes }, 503)
@@ -375,9 +384,16 @@ export function registerPoolApi(ctx, options) {
     }
     // Remove the secret only after the list no longer references it: if this fails the key is
     // already gone from the pool, and a leftover secret is recoverable while a lost one is not.
+    // A save that re-added the same key in the meantime owns the credential now.
     let credentialRemoved = false
+    let credentialKept = null
     if (wantsSecret) {
-      try { await store.unset(ref); credentialRemoved = true } catch { credentialRemoved = false }
+      const after = await list()
+      if (after.some((key) => key.credential === ref)) {
+        credentialKept = 'key-reappeared'
+      } else {
+        try { await store.unset(ref); credentialRemoved = true } catch { credentialRemoved = false }
+      }
     }
     changed('delete')
     json(response, {
@@ -385,6 +401,7 @@ export function registerPoolApi(ctx, options) {
       removed: id,
       credentialRemoved,
       credentialShared: sharedElsewhere === true,
+      credentialKept,
       row,
     })
   }
