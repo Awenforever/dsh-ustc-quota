@@ -384,3 +384,17 @@ test('the probe reuses one conversation when the host cannot delete sessions', a
   assert.equal(second.reusedSession, true, JSON.stringify(second))
   assert.equal(state.createdSessions, 1, 'only one conversation may be created: ' + state.createdSessions)
 })
+
+test('a key whose credential is gone can still be deleted', async (t) => {
+  // Live case: keys.json held {id:"new"} while USTC_POOL_NEW_API_KEY did not exist, and the
+  // delete preflight refused with credential-missing, so nothing could remove it.
+  const { routes, state, providers } = await mount(t, {
+    keys: [{ id: 'ghost', label: 'ghost', credential: 'USTC_POOL_GHOST_API_KEY' }],
+    providers: [{ id: 'ustc-ghost', definition: { apiKeyEnv: 'USTC_POOL_GHOST_API_KEY', baseURL: 'https://api.llm.ustc.edu.cn/', models: [{ id: 'deepseek-flash' }] } }],
+  })
+  const reply = await call({ handler: routes.get('/plugins/dsh-ustc-quota/key/delete').handler, method: 'POST', url: '/plugins/dsh-ustc-quota/key/delete', body: JSON.stringify({ id: 'ghost' }) })
+  assert.equal(reply.status, 200, reply.body)
+  const stored = JSON.parse(reply.body)
+  assert.equal(stored.removed, 'ghost')
+  assert.equal(providers.some((p) => p.id === 'ustc-ghost'), false, 'the provider row must go too')
+})

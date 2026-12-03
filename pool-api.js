@@ -381,8 +381,9 @@ export function registerPoolApi(ctx, options) {
       try {
         const resolved = await store.resolve(ref)
         const value = resolved && typeof resolved.value === 'string' ? resolved.value : ''
-        if (value === '') { json(response, { ok: false, reason: 'credential-missing' }, 409); return }
-        previousSecret = value
+        // An absent credential is not a reason to refuse: there is nothing to restore, and
+        // refusing made a leftover key impossible to remove. An UNREADABLE store still refuses.
+        previousSecret = value === '' ? null : value
       } catch { json(response, { ok: false, reason: 'credential-unreadable' }, 503); return }
     }
     const owns = providerRowUsesRef(ctx, 'ustc-' + id, target.credential)
