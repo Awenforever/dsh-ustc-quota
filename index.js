@@ -262,7 +262,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.4.3';
+const PLUGIN_VERSION = '3.4.4';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -406,10 +406,13 @@ export function apply(ctx, config) {
   let lastTurnError = null
   const probeTextSeen = new Set()
   ctx.on('llm/stream', (options, next) => {
+    // Declared in the handler scope on purpose: the generator returned below is created outside
+    // the try block, so a `const` declared inside it would be invisible there (ReferenceError).
+    let callSession = null
     try {
       // A failed call is remembered per session: the probe must not read "a call happened" as
       // "the call succeeded".
-      const callSession = options && typeof options.sessionId === 'string' ? options.sessionId : null
+      callSession = options && typeof options.sessionId === 'string' ? options.sessionId : null
       lastTurnErrorBySession.delete(callSession)
       lastTurnError = null
       lastCall = {
