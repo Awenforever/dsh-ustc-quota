@@ -57,8 +57,15 @@ export function isUpdateAvailable(currentVersion, latestVersion) {
   return compareVersions(latestVersion, currentVersion) > 0;
 }
 
+/**
+ * Install spec for a version.
+ *
+ * This is the registry spec on purpose. A release tarball URL carries no digest, so nothing
+ * verifies that the bytes belong to the tag that was announced; the registry publishes an
+ * integrity hash that the package manager enforces. GitHub stays a *discovery* source only.
+ */
 export function specForVersion(version) {
-  return `${UPDATE_ARCHIVE_BASE}/v${normalizeVersion(version)}.tar.gz`;
+  return registrySpecForVersion(version);
 }
 
 /** The registry spec a user would paste into the plugin page. */
@@ -298,6 +305,17 @@ export class UpdateService {
 
     if (!result) {
       attempt = 'install';
+      // Only the registry can be verified (its integrity hash is enforced by the package
+      // manager). A release tarball URL carries no digest, so installing it would hand the host
+      // arbitrary code if the repository or the release feed were compromised.
+      if (info.source !== 'registry') {
+        return {
+          ok: false,
+          error: 'unverified-source',
+          spec: info.spec,
+          message: 'this version is not on the registry; refusing to install an unverified tarball',
+        };
+      }
       try {
         result = await provider.apply(specForVersion(info.latestVersion), { version: info.latestVersion });
       } catch (error) {
@@ -313,6 +331,9 @@ export class UpdateService {
     const flat = attempt === 'registry' ? unwrapUpdateResult(result) : result;
     if (!flat) {
       return { ok: false, error: 'apply-failed', spec: info.spec };
+    }
+    if (attempt !== 'registry' && resultFailed(flat)) {
+      return { ok: false, error: 'apply-failed', spec: info.spec, result, attempt };
     }
     if (flat.application === 'failed' || flat.application === 'cancelled' || flat.error) {
       return { ok: false, error: 'apply-failed', spec: info.spec, result, attempt };

@@ -45,7 +45,7 @@ test('version normalization and comparison handle the release tags we use', () =
   assert.equal(compareVersions('1.1.1', '1.1.0'), 1);
   assert.equal(compareVersions('1.1.0', '1.1.0'), 0);
   assert.equal(compareVersions('1.0.9', '1.1.0'), -1);
-  assert.equal(specForVersion('v1.1.1'), 'https://github.com/Awenforever/dsh-ustc-quota/archive/refs/tags/v1.1.1.tar.gz');
+  assert.equal(specForVersion('v1.1.1'), 'dsh-ustc-quota@1.1.1');
 });
 
 test('parseGitHubRelease keeps stable release metadata and rejects malformed payloads', () => {
@@ -110,14 +110,16 @@ test('UpdateService reports a newer release and caches the check', async () => {
   const second = await service.check(false);
   assert.equal(first.updateAvailable, true);
   assert.equal(first.latestVersion, '1.1.1');
-  assert.equal(first.spec, 'https://github.com/Awenforever/dsh-ustc-quota/archive/refs/tags/v1.1.1.tar.gz');
+  assert.equal(first.spec, 'dsh-ustc-quota@1.1.1');
   assert.equal(first.provider.id, 'dsh-plugin-manager');
   assert.equal(first.canApply, true);
   assert.equal(second.updateAvailable, true);
   assert.equal(fetchImpl.calls.count, 1);
 });
 
-test('UpdateService applies the latest tarball through the plugin manager', async () => {
+test('UpdateService refuses to install a release that is not on the registry', async () => {
+  // A GitHub tarball URL carries no digest, so installing it would trust whatever the
+  // repository serves. Only the registry publishes an integrity hash the package manager checks.
   const calls = [];
   const manager = {
     async installBundle(spec, options) {
@@ -132,16 +134,17 @@ test('UpdateService applies the latest tarball through the plugin manager', asyn
     now: () => 2000,
   });
   const result = await service.apply();
-  assert.equal(result.ok, true);
-  assert.equal(result.spec, 'https://github.com/Awenforever/dsh-ustc-quota/archive/refs/tags/v1.1.2.tar.gz');
-  assert.equal(result.provider.id, 'dsh-plugin-manager');
-  assert.deepEqual(calls[0], {
-    spec: 'https://github.com/Awenforever/dsh-ustc-quota/archive/refs/tags/v1.1.2.tar.gz',
-    options: { saveExact: true },
-  });
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'unverified-source');
+  assert.equal(calls.length, 0, 'nothing may be installed from an unverified source');
 });
 
-test('UpdateService treats a no-op manager result as a successful no-op', async () => {
+test('the install spec is always the registry spec', () => {
+  assert.equal(specForVersion('1.1.2'), 'dsh-ustc-quota@1.1.2');
+  assert.equal(specForVersion('v1.1.2'), 'dsh-ustc-quota@1.1.2');
+});
+
+test('UpdateService still refuses an unverified source when the manager would no-op', async () => {
   const fetchImpl = fetchWith(release('1.1.2'));
   const service = new UpdateService(ctxWith({
     pluginManager: {
@@ -153,10 +156,8 @@ test('UpdateService treats a no-op manager result as a successful no-op', async 
     now: () => 2000,
   });
   const result = await service.apply();
-  assert.equal(result.ok, true);
-  assert.equal(result.changed, false);
-  assert.equal(result.error, undefined);
-  assert.equal(result.provider.id, 'dsh-plugin-manager');
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'unverified-source');
 });
 
 test('UpdateService force bypasses the cache and handles an up-to-date release', async () => {
@@ -269,7 +270,7 @@ test('UpdateService prefers the official registry version when it is newest', as
   assert.equal(info.source, 'registry');
   assert.equal(info.latestVersion, '1.1.16');
   assert.equal(info.spec, 'dsh-ustc-quota@1.1.16');
-  assert.equal(info.installSpec, 'https://github.com/Awenforever/dsh-ustc-quota/archive/refs/tags/v1.1.16.tar.gz');
+  assert.equal(info.installSpec, 'dsh-ustc-quota@1.1.16');
 
   const applied = await service.apply({ spec: info.spec });
   assert.equal(applied.ok, true);
@@ -303,7 +304,7 @@ test('UpdateService falls back to the release tarball when the registry update i
   assert.equal(applied.ok, true);
   assert.equal(applied.attempt, 'install');
   assert.equal(applied.fallbackReason, 'registry-refused');
-  assert.equal(installs[0].spec, 'https://github.com/Awenforever/dsh-ustc-quota/archive/refs/tags/v1.1.16.tar.gz');
+  assert.equal(installs[0].spec, 'dsh-ustc-quota@1.1.16');
 });
 
 test('UpdateService keeps the release feed when GitHub is ahead of the registry', async () => {
@@ -322,7 +323,7 @@ test('UpdateService keeps the release feed when GitHub is ahead of the registry'
   const info = await service.check(true);
   assert.equal(info.source, 'github');
   assert.equal(info.latestVersion, '1.1.17');
-  assert.equal(info.spec, 'https://github.com/Awenforever/dsh-ustc-quota/archive/refs/tags/v1.1.17.tar.gz');
+  assert.equal(info.spec, 'dsh-ustc-quota@1.1.17');
 });
 
 test('registry discovery survives an unreachable GitHub release feed', async () => {
