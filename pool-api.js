@@ -289,7 +289,9 @@ export function registerPoolApi(ctx, options) {
           restored = await restoreKeysIfCurrent(written.previousRaw, written.raw)
         }
         notes.push(restored.ok === true ? 'file-restored' : 'file-' + restored.reason)
-        if (restored.ok !== true && restored.reason === 'changed-since-write') owned = false
+        // Anything but a clean restore means the list may still contain this key: touching the
+        // secret then produces "listed key without a credential", which nothing converges.
+        if (restored.ok !== true) owned = false
       }
       if (owned !== true) {
         // Another writer owns the file. Whether it also owns the credential is a separate
@@ -332,6 +334,14 @@ export function registerPoolApi(ctx, options) {
       json(response, { ok: false, reason: persisted.reason, rollback: notes }, 500)
       return
     }
+    // A delete that ran after our set but before our list write would leave the key listed with
+    // no credential; re-assert the value now that the list is committed.
+    let secretReasserted = false
+    try {
+      const now = await store.resolve(ref)
+      const nowValue = now && typeof now.value === 'string' ? now.value : null
+      if (nowValue !== secret) { await store.set(ref, secret); secretReasserted = true }
+    } catch { /* the row sync below still reports a usable error */ }
     // Snapshot before the row is written, not after: a failed sync must be undoable too.
     rowSnapshot = snapshotProviderRow(ctx, 'ustc-' + id)
     if (rowSnapshot.ok !== true) {
@@ -346,7 +356,7 @@ export function registerPoolApi(ctx, options) {
       return
     }
     changed('save')
-    json(response, { ok: true, key: { id, label, credential: ref } })
+    json(response, { ok: true, secretReasserted, key: { id, label, credential: ref } })
   }
 
   const deleteKey = async (request, response) => {
