@@ -262,7 +262,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.2.1';
+const PLUGIN_VERSION = '3.2.2';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1627,6 +1627,11 @@ async function readProvider(ctx, settings, provider, cache, force, now, defaultP
     return failure(provider, cache, now, 'invalid-response', defaultProvider);
   }
 
+  // A 2xx response whose body carries no window we could read is not proof the key works. Without
+  // this the pool happily selects a key that will answer 401 on the next call.
+  if (!Number.isFinite(merged.parsedCount) || merged.parsedCount === 0) {
+    return failure(provider, cache, now, 'no-quota-fields', defaultProvider);
+  }
   const result = {
     provider: provider.provider,
     label: provider.label,

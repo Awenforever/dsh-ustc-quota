@@ -149,7 +149,13 @@ test('the snapshot cache answers a second poll inside the TTL', async () => {
   const realFetch = globalThis.fetch
   globalThis.fetch = async () => {
     calls += 1
-    return new Response(JSON.stringify({ data: { key_info: [{ key_alias: 'k', used: 1, limit: 10, reset_at: new Date(Date.now() + 3_600_000).toISOString() }] } }),
+    // The host unwraps `info`; a body without it is the "2xx with nothing usable" case.
+    return new Response(JSON.stringify({ info: {
+      max_budget: 10,
+      budget_duration: '24h',
+      budget_reset_at: new Date(Date.now() + 3_600_000).toISOString(),
+      spend: 1,
+    } }),
       { status: 200, headers: { 'content-type': 'application/json' } })
   }
   try {

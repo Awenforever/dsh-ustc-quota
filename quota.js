@@ -384,7 +384,12 @@ export function mergeQuota({ keyInfo, userInfo, lastKnown, now = Date.now() } = 
   const blocked = parsed.blocked || windows.some((window) =>
     (window.state === 'active' || window.state === 'stale')
     && window.ratio !== null
-    && window.ratio >= 1);
+    && window.ratio >= 1)
+    // A window whose reset time already passed still counts as blocked while the spend is at the
+    // limit: the upstream reset may simply be late, and treating it as free is how a key that
+    // answers 429 stays selected.
+    || windows.some((window) => window.state === 'resetting'
+      && window.used !== null && window.limit !== null && window.used >= window.limit);
 
   const stale = windows.some((window) => window.state === 'stale');
   const liveWindows = windows
@@ -394,7 +399,12 @@ export function mergeQuota({ keyInfo, userInfo, lastKnown, now = Date.now() } = 
       && window.limit !== null)
     .map((window) => ({ ...window, state: 'active' }));
 
-  return { windows, blocked, stale, liveWindows };
+  // A 2xx response with no parsable window is not a healthy key: the caller needs the count to
+  // tell "no quota configured" from "we understood nothing".
+  const parsedCount = windows.filter((window) =>
+    (window.source === 'key' || window.source === 'user' || window.source === 'cache')
+    && window.limit !== null).length
+  return { windows, blocked, stale, liveWindows, parsedCount };
 }
 
 /**
@@ -542,7 +552,16 @@ export function discoverProvidersFromRows(rows, config) {
         warnings.push(`兜底 provider ${provider} 没有可用的 apiKeyEnv，已跳过`);
         continue;
       }
-      const baseURL = readStaticString(value.baseURL) || settings.baseURLs[0];
+      // An ABSENT baseURL keeps the documented default. A baseURL that is present but not a plain
+      // string (a `!!js` expression, a number) must not silently become the first configured
+      // site: that sends a key belonging elsewhere to the USTC gateway. Skip it, like the main
+      // branch does.
+      const declared = Object.prototype.hasOwnProperty.call(value, 'baseURL')
+      const configured = readStaticString(value.baseURL)
+      // readStaticString answers null for an absent value, so "declared but not a plain string"
+      // is the only case that must be skipped.
+      if (declared && (configured === null || configured === undefined)) continue
+      const baseURL = configured === null || configured === undefined ? settings.baseURLs[0] : configured;
       if (!baseURL) continue;
       found.set(provider, {
         provider,
