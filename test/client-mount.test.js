@@ -116,3 +116,12 @@ test('the client never selects a model', () => {
   assert.equal(/selectModel\s*\(/.test(source), false)
   assert.equal(/PoolAutoSelect/.test(source), false)
 })
+
+test('the card never renders a raw i18n key in either language', () => {
+  // quotaUnknown was added to the zh dictionary only, so English cards showed the literal key.
+  const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  for (const key of ['quotaUnknown', 'limited', 'staleData']) {
+    const hits = source.match(new RegExp('\\b' + key + ':\\s*\'', 'g'))
+    assert.ok(hits !== null && hits.length >= 2, key + ' must exist in both dictionaries, found ' + (hits === null ? 0 : hits.length))
+  }
+})
