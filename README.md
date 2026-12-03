@@ -297,3 +297,10 @@ package. It refuses when the model scan fails, when a conversation is demonstrab
   (socket peer + Host + Origin), and cross-site pages are refused (Sec-Fetch-Site + port match).
 - Write routes require `Content-Type: application/json`. Forcing a provider-row pass is a POST
   (`/pool/sync`); no GET route writes.
+
+## How updates are installed
+
+
+Check: GitHub release + npm registry (discovery only). Apply: the registry spec
+(`dsh-ustc-quota@x.y.z`), so the package manager verifies the published integrity hash.
+A bare release tarball is never installed: it carries no digest.

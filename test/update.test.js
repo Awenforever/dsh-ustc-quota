@@ -117,7 +117,7 @@ test('UpdateService reports a newer release and caches the check', async () => {
   assert.equal(fetchImpl.calls.count, 1);
 });
 
-test('UpdateService refuses to install a release that is not on the registry', async () => {
+test('UpdateService installs through the registry spec even when GitHub announced it', async () => {
   // A GitHub tarball URL carries no digest, so installing it would trust whatever the
   // repository serves. Only the registry publishes an integrity hash the package manager checks.
   const calls = [];
@@ -134,9 +134,9 @@ test('UpdateService refuses to install a release that is not on the registry', a
     now: () => 2000,
   });
   const result = await service.apply();
-  assert.equal(result.ok, false);
-  assert.equal(result.error, 'unverified-source');
-  assert.equal(calls.length, 0, 'nothing may be installed from an unverified source');
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].spec, 'dsh-ustc-quota@1.1.2', 'the install spec is the verified registry spec')
 });
 
 test('the install spec is always the registry spec', () => {
@@ -144,7 +144,7 @@ test('the install spec is always the registry spec', () => {
   assert.equal(specForVersion('v1.1.2'), 'dsh-ustc-quota@1.1.2');
 });
 
-test('UpdateService still refuses an unverified source when the manager would no-op', async () => {
+test('UpdateService treats a no-op manager result as a successful no-op (registry spec)', async () => {
   const fetchImpl = fetchWith(release('1.1.2'));
   const service = new UpdateService(ctxWith({
     pluginManager: {
@@ -156,8 +156,9 @@ test('UpdateService still refuses an unverified source when the manager would no
     now: () => 2000,
   });
   const result = await service.apply();
-  assert.equal(result.ok, false);
-  assert.equal(result.error, 'unverified-source');
+  assert.equal(result.ok, true);
+  assert.equal(result.changed, false);
+  assert.equal(result.error, undefined);
 });
 
 test('UpdateService force bypasses the cache and handles an up-to-date release', async () => {

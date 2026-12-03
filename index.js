@@ -262,7 +262,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.4.0';
+const PLUGIN_VERSION = '3.4.1';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1627,11 +1627,13 @@ async function readProvider(ctx, settings, provider, cache, force, now, defaultP
     return failure(provider, cache, now, 'invalid-response', defaultProvider);
   }
 
-  // A 2xx response whose body carries no window we could read is not proof the key works. Without
-  // this the pool happily selects a key that will answer 401 on the next call.
-  if (!Number.isFinite(merged.parsedCount) || merged.parsedCount === 0) {
-    return failure(provider, cache, now, 'no-quota-fields', defaultProvider);
-  }
+  // A 2xx already proves the credential authenticates (only 401/403 map to unauthorized). When
+  // the body carries no window we understand, the key still works — it is the quota that is
+  // unknown. Reporting it as broken would move conversations off a healthy key, so it stays
+  // usable and the row says so.
+  const quotaKnown = Number.isFinite(merged.parsedCount) && merged.parsedCount > 0
+  const quotaWarnings = quotaKnown === true ? [] : ['quota-unparsed']
+  if (merged.unknownWindows > 0) quotaWarnings.push('quota-unknown-window')
   const result = {
     provider: provider.provider,
     label: provider.label,
@@ -1644,6 +1646,8 @@ async function readProvider(ctx, settings, provider, cache, force, now, defaultP
     fetchedAt: new Date(now).toISOString(),
     blocked: merged.blocked,
     error: null,
+    quotaKnown,
+    warnings: quotaWarnings,
     windows: merged.windows,
   };
 

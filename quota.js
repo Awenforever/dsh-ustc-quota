@@ -386,10 +386,14 @@ export function mergeQuota({ keyInfo, userInfo, lastKnown, now = Date.now() } = 
     && window.ratio !== null
     && window.ratio >= 1)
     // A window whose reset time already passed still counts as blocked while the spend is at the
-    // limit: the upstream reset may simply be late, and treating it as free is how a key that
-    // answers 429 stays selected.
-    || windows.some((window) => window.state === 'resetting'
-      && window.used !== null && window.limit !== null && window.used >= window.limit);
+    // limit: the upstream reset may be simply late, and treating it as free is how a key that
+    // answers 429 stays selected. Decided from the candidates, because fillWindow deliberately
+    // nulls `used` once a window is resetting.
+    || [...candidates.values()].some((candidate) => {
+      const limit = numeric(candidate.limit)
+      const used = numeric(candidate.used)
+      return limit !== null && limit > 0 && used !== null && used >= limit
+    });
 
   const stale = windows.some((window) => window.state === 'stale');
   const liveWindows = windows
@@ -401,10 +405,14 @@ export function mergeQuota({ keyInfo, userInfo, lastKnown, now = Date.now() } = 
 
   // A 2xx response with no parsable window is not a healthy key: the caller needs the count to
   // tell "no quota configured" from "we understood nothing".
+  // A window we could not understand is a gap in knowledge, not a broken key.
+  const unknownWindows = Array.isArray(keyInfo && keyInfo.budget_limits)
+    ? keyInfo.budget_limits.filter((limit) => limit && typeof limit === 'object' && canonicalWindow(limit.budget_duration) === null).length
+    : 0
   const parsedCount = windows.filter((window) =>
     (window.source === 'key' || window.source === 'user')
     && window.limit !== null).length
-  return { windows, blocked, stale, liveWindows, parsedCount };
+  return { windows, blocked, stale, liveWindows, parsedCount, unknownWindows };
 }
 
 /**

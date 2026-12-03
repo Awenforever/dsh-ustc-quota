@@ -301,7 +301,10 @@ test('a 2xx with no quota fields is not rescued by an earlier success', async ()
     await new Promise((resolve) => setTimeout(resolve, 5))
     const second = await reader.snapshot(true, 'zh')
     const secondRow = (second.keys || []).find((row) => row && row.provider === 'ustc-junk')
-    assert.equal(secondRow && secondRow.ok, false, 'junk must not inherit health: ' + JSON.stringify(secondRow))
+    // A 2xx still proves the credential works; what is unknown is the quota. The row must say
+    // so instead of claiming health, and it must not borrow the earlier success.
+    assert.equal(secondRow && secondRow.quotaKnown, false, 'junk must not inherit quota knowledge: ' + JSON.stringify(secondRow))
+    assert.ok(Array.isArray(secondRow && secondRow.warnings) && secondRow.warnings.includes('quota-unparsed'), 'the row must explain itself: ' + JSON.stringify(secondRow))
   } finally {
     globalThis.fetch = realFetch
   }

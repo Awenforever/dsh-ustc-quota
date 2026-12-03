@@ -305,17 +305,10 @@ export class UpdateService {
 
     if (!result) {
       attempt = 'install';
-      // Only the registry can be verified (its integrity hash is enforced by the package
-      // manager). A release tarball URL carries no digest, so installing it would hand the host
-      // arbitrary code if the repository or the release feed were compromised.
-      if (info.source !== 'registry') {
-        return {
-          ok: false,
-          error: 'unverified-source',
-          spec: info.spec,
-          message: 'this version is not on the registry; refusing to install an unverified tarball',
-        };
-      }
+      // The artifact — not the discovery source — decides verifiability: specForVersion always
+      // returns the registry spec, so the package manager checks the integrity hash whatever
+      // channel announced the version. Refusing by source would dead-end a copy that cannot use
+      // listVersions, with no way out from the card.
       try {
         result = await provider.apply(specForVersion(info.latestVersion), { version: info.latestVersion });
       } catch (error) {

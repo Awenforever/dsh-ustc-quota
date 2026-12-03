@@ -451,3 +451,32 @@ test('a pool key is ignored when the base URL is not USTC', async () => {
   const discovered = discoverProvidersFromRows(rows, settings)
   assert.equal(discovered.providers.length, 0)
 })
+
+test('a spent window whose reset time has passed still counts as blocked', () => {
+  // fillWindow nulls `used` for a resetting window, so a check on the filled windows can never
+  // fire; the decision has to come from the candidates.
+  const now = Date.parse('2026-10-24T12:00:00+08:00')
+  const past = new Date(now - 60_000).toISOString()
+  const merged = mergeQuota({
+    keyInfo: {
+      max_budget: 10,
+      budget_duration: '24h',
+      budget_reset_at: past,
+      spend: 10,
+    },
+    now,
+  })
+  const window = merged.windows.find((entry) => entry.id === '24h')
+  assert.equal(window && window.state, 'resetting', JSON.stringify(window))
+  assert.equal(merged.blocked, true, 'spend at the limit must stay blocked until fresh data: ' + JSON.stringify(merged.windows))
+})
+
+test('an unknown window duration is reported instead of silently dropped', () => {
+  const now = Date.parse('2026-10-24T12:00:00+08:00')
+  const merged = mergeQuota({
+    keyInfo: { budget_limits: [{ budget_duration: '7d', max_budget: 100, reset_at: new Date(now + 3_600_000).toISOString() }] },
+    now,
+  })
+  assert.equal(merged.unknownWindows, 1, JSON.stringify(merged))
+  assert.equal(merged.parsedCount, 0)
+})
