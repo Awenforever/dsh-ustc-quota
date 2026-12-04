@@ -94,7 +94,8 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
   const held = (Array.isArray(keys) ? keys : []).find((entry) => entry && entry.provider === current.provider)
   // A key that is blocked, failing its quota probe or disabled must never be kept: sticky is a
   // cache-affinity preference, not a promise to keep using a broken key.
-  const healthy = held !== undefined && held.blocked !== true && held.ok !== false && held.enabled !== false
+  // `usable` tolerates a fresh failure: one slow poll must not move a conversation.
+  const healthy = held !== undefined && usable(held)
   if (!delegated && healthy && worst < WALL_RATIO) {
     // Respect the key this conversation is already on: a manual choice must survive, and a
     // healthy key must not be abandoned just because another one is quieter.
@@ -117,6 +118,33 @@ const PROVIDER = 'ustc-lb'
 /** Load ratio above which a key must hand the conversation to another one. */
 export const WALL_RATIO = 0.9
 
+/**
+ * How long a key must keep failing before the pool stops using it.
+ *
+ * One timed-out poll says nothing about a key: the USTC gateway occasionally answers slowly,
+ * and treating that as death moved healthy conversations onto another key (breaking their
+ * prompt cache) and rotated the default. Two minutes rides out a hiccup and still fails over
+ * from a key that is really down.
+ */
+export const FAILURE_GRACE_MS = 120_000
+
+/** When each provider started failing, so a grace period can be measured. */
+const firstFailureAt = new Map()
+
+/** How long this provider has been failing, in milliseconds (0 when it is healthy). */
+export function failingFor(providerId, now) {
+  const since = firstFailureAt.get(providerId)
+  return since === undefined ? 0 : Math.max(0, now - since)
+}
+
+/** Whether a row may still be used: a fresh failure is tolerated, a persisted one is not. */
+export function usable(entry) {
+  if (!entry || typeof entry !== 'object') return false
+  if (entry.blocked === true || entry.enabled === false) return false
+  if (entry.ok !== false) return true
+  return (entry.failingMs || 0) < FAILURE_GRACE_MS
+}
+
 /** Pick the key for one model call: sticky first, then the least-loaded healthy one. */
 export function pickPoolKey(keys, sessionId, allowed = null) {
   // Only providers the pool owns take part: a user-declared ustc-<name> row is theirs, and
@@ -125,8 +153,7 @@ export function pickPoolKey(keys, sessionId, allowed = null) {
     && provider.startsWith('ustc-')
     && provider !== PROVIDER
     && (allowed === null || allowed === undefined || allowed.has(provider))
-  const all = (Array.isArray(keys) ? keys : []).filter((entry) =>
-    entry && owned(entry.provider) && entry.blocked !== true && entry.ok !== false && entry.enabled !== false)
+  const all = (Array.isArray(keys) ? keys : []).filter((entry) => entry && owned(entry.provider) && usable(entry))
   if (all.length === 0) return null
   // A key with no quota data is not "empty": treating an unmeasured key as 0% load moves
   // traffic onto a key nobody has verified. Measured keys win; unmeasured ones are the
@@ -264,7 +291,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.7.3';
+const PLUGIN_VERSION = '3.7.4';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -744,9 +771,7 @@ export function apply(ctx, config) {
         : Math.max(0, ...(Array.isArray(currentEntry.windows) ? currentEntry.windows : [])
           .map((window) => (window && typeof window.ratio === 'number' ? window.ratio : 0)), 0)
       const currentUsable = currentEntry !== undefined
-        && currentEntry.blocked !== true
-        && currentEntry.ok !== false
-        && currentEntry.enabled !== false
+        && usable(currentEntry)
         && !vanished
       const mustMove = !currentUsable || (currentWorst !== null && currentWorst >= WALL_RATIO)
       const changed = mustMove && composed.provider !== pick.provider
@@ -1781,7 +1806,9 @@ async function readProvider(ctx, settings, provider, cache, force, now, defaultP
     // `enabled` is a local toggle, not an upstream fact, so it must always come from the live
     // key list: a cached row would otherwise repaint a just-blocked key as usable for the rest
     // of the TTL.
-    return { ...cached.value, enabled: provider.enabled !== false, default: provider.provider === defaultProvider }
+    const restored = { ...cached.value, enabled: provider.enabled !== false, default: provider.provider === defaultProvider }
+    if (restored.ok === false) restored.failingMs = failingFor(provider.provider, now)
+    return restored
   }
 
   let key;
@@ -1818,6 +1845,7 @@ async function readProvider(ctx, settings, provider, cache, force, now, defaultP
   const quotaKnown = Number.isFinite(merged.parsedCount) && merged.parsedCount > 0
   const quotaWarnings = quotaKnown === true ? [] : ['quota-unparsed']
   if (merged.unknownWindows > 0) quotaWarnings.push('quota-unknown-window')
+  firstFailureAt.delete(provider.provider)
   const result = {
     provider: provider.provider,
     label: provider.label,
@@ -1871,6 +1899,14 @@ function failure(provider, cache, now, code, defaultProvider) {
     keyRef: typeof provider.keyRef === 'string' ? provider.keyRef : null,
     default: provider.provider === defaultProvider,
     ok: false,
+    // Selection tolerates a fresh failure and gives up on a persisted one, so the row has to
+    // say how long it has been down.
+    failingMs: (() => {
+      const id = provider.provider
+      const since = firstFailureAt.get(id)
+      if (since === undefined) { firstFailureAt.set(id, now); return 0 }
+      return Math.max(0, now - since)
+    })(),
     stale: last !== null,
     fetchedAt: new Date(last !== null ? last.at : now).toISOString(),
     blocked: false,

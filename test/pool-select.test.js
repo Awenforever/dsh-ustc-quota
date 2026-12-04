@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { pickPoolKey, nextSelectionFor } from '../index.js'
+import { pickPoolKey, nextSelectionFor, usable, FAILURE_GRACE_MS } from '../index.js'
 
 const key = (provider, ratios, blocked = false) => ({
   provider,
@@ -80,4 +80,33 @@ test('the default key is not rotated while it is healthy and far from the wall',
   const source = (await import('node:fs')).readFileSync(new URL('../index.js', import.meta.url), 'utf8')
   assert.equal(source.includes('const mustMove = !currentUsable'), true, 'rotation must be threshold driven')
   assert.equal(source.includes("reason: mustMove ? pick.reason : 'hold'"), true, 'a held default must say so')
+})
+
+test('a fresh failure does not move a conversation', () => {
+  // Live case: one timed-out poll on wjh rotated the default and moved conversations, even
+  // though the key was fine seconds earlier.
+  const keys = [key('ustc-a', [0.1, 0.1]), key('ustc-b', [0.2, 0.2])]
+  keys[0].ok = false
+  keys[0].failingMs = 5_000
+  const move = nextSelectionFor({ provider: 'ustc-a', model: 'm' }, keys, 'session-1', { allowed: new Set(['ustc-a', 'ustc-b']) })
+  assert.equal(move.changed, false, 'a blip must not move the conversation: ' + JSON.stringify(move))
+  assert.equal(move.provider, 'ustc-a')
+  assert.equal(pickPoolKey(keys, 'session-new').provider, 'ustc-a', 'a freshly failing key is still usable')
+})
+
+test('a persisted failure does move it', () => {
+  const keys = [key('ustc-a', [0.1, 0.1]), key('ustc-b', [0.2, 0.2])]
+  keys[0].ok = false
+  keys[0].failingMs = FAILURE_GRACE_MS + 1
+  assert.equal(usable(keys[0]), false, 'past the grace a failing key is unusable')
+  const move = nextSelectionFor({ provider: 'ustc-a', model: 'm' }, keys, 'session-2', { allowed: new Set(['ustc-a', 'ustc-b']) })
+  assert.equal(move.changed, true, JSON.stringify(move))
+  assert.equal(move.provider, 'ustc-b')
+})
+
+test('a blocked key is unusable immediately, with no grace', () => {
+  const keys = [key('ustc-a', [0.1, 0.1]), key('ustc-b', [0.2, 0.2])]
+  keys[0].enabled = false
+  assert.equal(usable(keys[0]), false, 'an explicit block takes effect at once')
+  assert.equal(pickPoolKey(keys, 'session-3').provider, 'ustc-b')
 })
