@@ -56,7 +56,7 @@ window.__ModuleLoader__.load({
         return 0;
       }
     }
-    const CLIENT_VERSION = '3.7.1';
+    const CLIENT_VERSION = '3.7.2';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -1198,6 +1198,9 @@ function formatCountdown(iso, now) {
       const [snapshot, setSnapshot] = React.useState(null);
       // The row whose toggle is in flight, so a double click cannot race itself.
       const [togglingProvider, setTogglingProvider] = React.useState(null);
+      // Stable row order: a blocked key keeps its place instead of jumping to the bottom, which
+      // happened when the host reordered its provider list.
+      const rowOrder = React.useRef(new Map());
 
       const [poolKeys, setPoolKeys] = React.useState(null);
       const [error, setError] = React.useState(null);
@@ -1476,7 +1479,18 @@ function formatCountdown(iso, now) {
         }
       }, [load]);
 
-      const keys = snapshot && Array.isArray(snapshot.keys) ? snapshot.keys : [];
+      const rawKeys = snapshot && Array.isArray(snapshot.keys) ? snapshot.keys : [];
+      // Assign a slot to every provider the first time it appears; never reassign it.
+      for (const entry of rawKeys) {
+        if (entry && typeof entry.provider === 'string' && !rowOrder.current.has(entry.provider)) {
+          rowOrder.current.set(entry.provider, rowOrder.current.size);
+        }
+      }
+      const keys = rawKeys.slice().sort((a, b) => {
+        const ra = rowOrder.current.has(a.provider) ? rowOrder.current.get(a.provider) : Number.MAX_SAFE_INTEGER;
+        const rb = rowOrder.current.has(b.provider) ? rowOrder.current.get(b.provider) : Number.MAX_SAFE_INTEGER;
+        return ra - rb;
+      });
       const warnings = snapshot && Array.isArray(snapshot.warnings) ? snapshot.warnings : [];
       const defaultProvider = snapshot && typeof snapshot.defaultProvider === 'string' ? snapshot.defaultProvider : null;
       const updated = snapshot && snapshot.generatedAt ? formatUpdated(snapshot.generatedAt) : null;

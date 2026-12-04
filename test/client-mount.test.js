@@ -139,4 +139,6 @@ test('the card mounts the block control and the hover stylesheet', async () => {
   assert.equal(/key:\s*\{[^}]*position:\s*'relative'/.test(source), true, 'the key cell must be its containing block')
   // A click must paint before the request, not after a full snapshot.
   assert.equal(source.includes('paint(enableNext)'), true, 'the toggle must paint optimistically')
+  // A blocked key must not jump to the bottom: the order is pinned on first sight.
+  assert.equal(source.includes('rowOrder = React.useRef(new Map())'), true, 'the card must pin row order')
 })
