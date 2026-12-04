@@ -133,4 +133,10 @@ test('the card mounts the block control and the hover stylesheet', async () => {
   assert.equal(source.includes("className: 'ustc-key-toggle'"), true, 'the toggle button must be rendered unconditionally')
   assert.equal(source.includes('.ustc-key-row:hover .ustc-key-toggle'), true, 'hover must reveal it through CSS')
   assert.equal(source.includes('hoveredKey'), false, 'no React hover state to thread through call sites')
+  // Every row's button must land on one column: absolute inside the key cell, not in the
+  // centred flex flow (where its x depended on the label width).
+  assert.equal(/keyToggle:\s*\{[^}]*position:\s*'absolute'/.test(source), true, 'the toggle must be absolutely positioned')
+  assert.equal(/key:\s*\{[^}]*position:\s*'relative'/.test(source), true, 'the key cell must be its containing block')
+  // A click must paint before the request, not after a full snapshot.
+  assert.equal(source.includes('paint(enableNext)'), true, 'the toggle must paint optimistically')
 })

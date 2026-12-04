@@ -56,7 +56,7 @@ window.__ModuleLoader__.load({
         return 0;
       }
     }
-    const CLIENT_VERSION = '3.6.3';
+    const CLIENT_VERSION = '3.7.0';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -608,9 +608,13 @@ window.__ModuleLoader__.load({
       key: {
         display: 'flex',
         alignItems: 'center',
+        // The label stays centred, but the toggle is taken out of the centring flow below so
+        // every row's button lands on one column instead of moving with its label width.
         justifyContent: 'center',
         gap: 2,
         minWidth: 0,
+        position: 'relative',
+        paddingLeft: 16,
         color: 'var(--dsw-alias-label-primary)',
         fontWeight: 650,
         fontSize: 10.5,
@@ -619,9 +623,13 @@ window.__ModuleLoader__.load({
         display: 'inline-flex',
         alignItems: 'center',
         justifyContent: 'center',
-        width: 16,
-        height: 16,
-        marginRight: 3,
+        // Absolute inside the key cell: identical x on every row, whatever the label is.
+        position: 'absolute',
+        left: 0,
+        top: '50%',
+        transform: 'translateY(-50%)',
+        width: 14,
+        height: 14,
         padding: 0,
         border: 'none',
         borderRadius: 4,
@@ -1424,6 +1432,30 @@ function formatCountdown(iso, now) {
       const toggleKey = React.useCallback(async (providerId, enableNext) => {
         const id = String(providerId || '').replace(/^ustc-/, '');
         if (id === '') return;
+        // Paint the new state before the request: a full snapshot re-polls every key and took
+        // over ten seconds, which made a click feel broken.
+        const paint = (enabledState) => {
+          setSnapshot((current) => {
+            if (!current || !Array.isArray(current.keys)) return current;
+            return {
+              ...current,
+              keys: current.keys.map((key) => {
+                if (key.provider !== providerId) return key;
+                return enabledState
+                  ? { ...key, enabled: true }
+                  // A blocked key is not polled, so its numbers are no longer live.
+                  : {
+                    ...key,
+                    enabled: false,
+                    windows: (Array.isArray(key.windows) ? key.windows : []).map((window) => ({
+                      ...window, state: 'not-configured', used: null, limit: null, ratio: null, resetAt: null,
+                    })),
+                  };
+              }),
+            };
+          });
+        };
+        paint(enableNext);
         setTogglingProvider(providerId);
         try {
           const url = new URL('plugins/dsh-ustc-quota/key/enable', document.baseURI);
@@ -1433,12 +1465,15 @@ function formatCountdown(iso, now) {
             body: JSON.stringify({ id, enabled: enableNext }),
           });
           if (!response.ok) throw new Error('HTTP ' + response.status);
+          // Reconcile without forcing: the other keys keep their cached numbers.
+          void load(false);
         } catch {
-          /* the reload below shows the real state */
+          // The write failed, so the local flip was a lie: repaint the truth.
+          paint(!enableNext);
+          void load(true);
         } finally {
           setTogglingProvider(null);
         }
-        await load(true);
       }, [load]);
 
       const keys = snapshot && Array.isArray(snapshot.keys) ? snapshot.keys : [];

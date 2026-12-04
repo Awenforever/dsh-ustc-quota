@@ -380,3 +380,30 @@ test('every snapshot row states whether the key is blocked', async () => {
     globalThis.fetch = realFetch
   }
 })
+
+test('a cached row still reports a key blocked after it was cached', async () => {
+  // Blocking then reloading softly hit the per-key cache, which carried enabled:true and
+  // repainted the row as usable until the TTL expired.
+  const { createReader } = await import('../index.js')
+  let blocked = false
+  const rows = () => [{ entry: { options: { name: '@deepseek-ai/dsh-llm-pi-ai', config: {} } },
+    override: { providers: { 'ustc-k': { displayName: 'k', baseURL: 'https://api.llm.ustc.edu.cn/', apiKeyEnv: 'USTC_K_KEY' } } } }]
+  const store = { async resolve() { return { value: 'sk-k' } } }
+  const editor = { configuration: () => rows() }
+  const poolKeySource = async () => ([{ id: 'k', label: 'k', credential: 'USTC_K_KEY', enabled: blocked !== true }])
+  const ctx = { get(n) { return n === 'credentials' ? store : (n === 'configEditor' ? editor : undefined) }, webServer: { port: 1, getOrigin: () => 'http://127.0.0.1:1' } }
+  const settings = { baseURLs: ['https://api.llm.ustc.edu.cn'], includeUser: false, includeKeys: true, cacheTtlMs: 600000, errorCacheTtlMs: 600000, requestTimeoutMs: 5000 }
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async () => new Response(JSON.stringify({ info: { max_budget: 10, budget_duration: '24h', budget_reset_at: new Date(Date.now() + 3600000).toISOString(), spend: 1 } }), { status: 200, headers: { 'content-type': 'application/json' } })
+  try {
+    const reader = createReader(ctx, settings, poolKeySource)
+    const before = await reader.snapshot(false, 'zh')
+    assert.equal(before.keys.find((r) => r.provider === 'ustc-k').enabled, true)
+    blocked = true
+    // Same cache, no force: the row must still report the block.
+    const after = await reader.snapshot(false, 'zh')
+    assert.equal(after.keys.find((r) => r.provider === 'ustc-k').enabled, false, 'the cache must not resurrect a blocked key: ' + JSON.stringify(after.keys))
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})

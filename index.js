@@ -264,7 +264,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.6.3';
+const PLUGIN_VERSION = '3.7.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1548,7 +1548,26 @@ export function createReader(ctx, settings, poolKeySource = null) {
     const discovered = await getDiscovery(force, now);
     const defaultProvider = readDefaultProvider(ctx);
 
-    const keys = await Promise.all(discovered.providers.map((provider) =>
+    // `enabled` is local state, not an upstream fact, so it must never come from a cache: the
+    // discovery cache and the per-key cache both outlive a click by minutes, which showed a
+    // just-blocked key as usable. Re-apply it from the key file on every snapshot.
+    let blockState = null;
+    if (poolKeySource !== null && typeof poolKeySource === 'function') {
+      const live = await Promise.resolve(poolKeySource()).catch(() => null);
+      if (Array.isArray(live)) {
+        blockState = new Map();
+        for (const entry of live) {
+          if (entry && typeof entry.id === 'string') blockState.set('ustc-' + entry.id, entry.enabled !== false);
+        }
+      }
+    }
+    const providersNow = blockState === null
+      ? discovered.providers
+      : discovered.providers.map((provider) => (blockState.has(provider.provider)
+        ? { ...provider, enabled: blockState.get(provider.provider) }
+        : provider));
+
+    const keys = await Promise.all(providersNow.map((provider) =>
       readProvider(ctx, settings, provider, cache, force, now, defaultProvider)));
 
     const anyResetting = keys.some((key) =>
@@ -1718,7 +1737,10 @@ async function readProvider(ctx, settings, provider, cache, force, now, defaultP
   // (a cached "blocked" row would then be re-sent until the clock caught up).
   const cachedAge = cached !== null && Number.isFinite(cached.atMono) ? monoNow() - cached.atMono : Infinity
   if (!force && cached !== null && cachedAge >= 0 && cachedAge < ttl) {
-    return { ...cached.value, default: provider.provider === defaultProvider }
+    // `enabled` is a local toggle, not an upstream fact, so it must always come from the live
+    // key list: a cached row would otherwise repaint a just-blocked key as usable for the rest
+    // of the TTL.
+    return { ...cached.value, enabled: provider.enabled !== false, default: provider.provider === defaultProvider }
   }
 
   let key;
