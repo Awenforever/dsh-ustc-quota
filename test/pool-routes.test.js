@@ -398,3 +398,40 @@ test('a key whose credential is gone can still be deleted', async (t) => {
   assert.equal(stored.removed, 'ghost')
   assert.equal(providers.some((p) => p.id === 'ustc-ghost'), false, 'the provider row must go too')
 })
+
+test('existing USTC provider rows are adopted automatically', async (t) => {
+  // The live gap: five working keys lived as provider rows, the pool list held one phantom, so
+  // automatic switching did nothing. A profile that already has USTC rows must just work.
+  const { routes, state } = await mount(t, {
+    keys: [],
+    providers: [
+      { id: 'ustc-wmw', definition: { apiKeyEnv: 'USTC_API_KEY', baseURL: 'https://api.llm.ustc.edu.cn/', models: [{ id: 'deepseek-flash' }] } },
+      { id: 'ustc-wjh', definition: { apiKeyEnv: 'USTC1_API_KEY', baseURL: 'https://api.llm.ustc.edu.cn/', models: [{ id: 'deepseek-flash' }] } },
+      // not USTC, and the legacy bridge: neither may be adopted
+      { id: 'ustc-other', definition: { apiKeyEnv: 'OTHER_KEY', baseURL: 'https://example.com/', models: [] } },
+      { id: 'ustc-lb', definition: { apiKeyEnv: 'USTC_POOL_LB_EDGE_TOKEN', baseURL: 'https://api.llm.ustc.edu.cn/', models: [] } },
+    ],
+  })
+  state.credentialStore.set('USTC_API_KEY', 'sk-wmw')
+  state.credentialStore.set('USTC1_API_KEY', 'sk-wjh')
+  state.credentialStore.set('OTHER_KEY', 'sk-other')
+  await call({ handler: routes.get('/plugins/dsh-ustc-quota/pool/sync').handler, method: 'POST', url: '/plugins/dsh-ustc-quota/pool/sync', body: '{}' })
+  const keys = JSON.parse((await call({ handler: routes.get('/plugins/dsh-ustc-quota/keys').handler, method: 'GET', url: '/plugins/dsh-ustc-quota/keys' })).body).keys
+  const ids = keys.map((key) => key.id).sort()
+  assert.deepEqual(ids, ['wjh', 'wmw'], 'only real USTC keys are adopted: ' + JSON.stringify(keys))
+})
+
+test('a deleted key is not adopted again', async (t) => {
+  const { routes, state } = await mount(t, {
+    keys: [],
+    providers: [{ id: 'ustc-gone', definition: { apiKeyEnv: 'USTC_GONE_KEY', baseURL: 'https://api.llm.ustc.edu.cn/', models: [{ id: 'deepseek-flash' }] } }],
+  })
+  state.credentialStore.set('USTC_GONE_KEY', 'sk-gone')
+  await call({ handler: routes.get('/plugins/dsh-ustc-quota/pool/sync').handler, method: 'POST', url: '/plugins/dsh-ustc-quota/pool/sync', body: '{}' })
+  let keys = JSON.parse((await call({ handler: routes.get('/plugins/dsh-ustc-quota/keys').handler, method: 'GET', url: '/plugins/dsh-ustc-quota/keys' })).body).keys
+  assert.deepEqual(keys.map((key) => key.id), ['gone'], 'adopted first: ' + JSON.stringify(keys))
+  await call({ handler: routes.get('/plugins/dsh-ustc-quota/key/delete').handler, method: 'POST', url: '/plugins/dsh-ustc-quota/key/delete', body: JSON.stringify({ id: 'gone' }) })
+  await call({ handler: routes.get('/plugins/dsh-ustc-quota/pool/sync').handler, method: 'POST', url: '/plugins/dsh-ustc-quota/pool/sync', body: '{}' })
+  keys = JSON.parse((await call({ handler: routes.get('/plugins/dsh-ustc-quota/keys').handler, method: 'GET', url: '/plugins/dsh-ustc-quota/keys' })).body).keys
+  assert.deepEqual(keys, [], 'a deleted key must stay deleted: ' + JSON.stringify(keys))
+})

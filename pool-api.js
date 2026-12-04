@@ -8,6 +8,7 @@ import { dirname, join, resolve } from 'node:path'
 import { defaultProfilesRoot } from './retire.js'
 import {
   markAdopted,
+  rememberRemoved,
   readRawKeysFile,
   readKeys as readStoredKeys,
   restoreKeysIfCurrent,
@@ -432,6 +433,7 @@ export function registerPoolApi(ctx, options) {
         }
       }
     }
+    rememberRemoved(id)
     changed('delete')
     json(response, {
       ok: true,

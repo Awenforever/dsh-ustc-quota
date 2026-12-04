@@ -23,8 +23,8 @@ import { UpdateService } from './update.js';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { keysFromConfig, removeProviderRow, syncKeyRow } from './pool-config.js';
-import { readKeys as readStoredKeys, readOwnedProviders, writeOwnedProviders } from './pool-store.js';
-import { registerPoolApi } from './pool-api.js';
+import { readKeys as readStoredKeys, readOwnedProviders, readRemovedIds, writeOwnedProviders } from './pool-store.js';
+import { persistKeys, registerPoolApi } from './pool-api.js';
 import { profileDirFor, retireManager } from './retire.js';
 
 const ROUTE_PATH = '/plugins/dsh-ustc-quota/snapshot'
@@ -264,7 +264,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.4.9';
+const PLUGIN_VERSION = '3.5.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -344,6 +344,8 @@ export function apply(ctx, config) {
   // Every configured key gets its native provider row, so the host lists it like any other
   // provider and a conversation can simply select it.
   const poolRowResults = []
+  // Ids the user deleted; auto-adoption must not resurrect them.
+  let removedKeyIds = readRemovedIds()
   // Bumped whenever a key is removed, so a delayed row sync cannot resurrect the row.
   let keyGeneration = 0
   let poolSnapshot = null
@@ -471,11 +473,69 @@ export function apply(ctx, config) {
   let rowsSyncedAt = 0
   let rowsSyncing = false
   const ROW_RETRY_MS = 30_000
+  /**
+   * Adopt the USTC provider rows a profile already has.
+   *
+   * Without this the pool only knew the keys someone added through its own card: a profile that
+   * already had five `ustc-*` rows kept them visible but never scheduled them, so "quota runs
+   * out, switch keys" silently did nothing. Rows the user deleted stay deleted (removed list).
+   */
+  const autoAdoptRows = async () => {
+    let rows = []
+    try {
+      const editor = ctx.get('configEditor')
+      rows = editor && typeof editor.configuration === 'function' ? editor.configuration() : []
+    } catch { return 0 }
+    const existing = new Set(keysFromConfig({ keys: ownKeys() }).map((key) => String(key.id)))
+    const store = ctx.get('credentials')
+    const additions = []
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (!row || !row.entry || !row.entry.options || row.entry.options.name !== '@deepseek-ai/dsh-llm-pi-ai') continue
+      const providers = row.entry.options.config && row.entry.options.config.providers
+      if (!providers || typeof providers !== 'object') continue
+      for (const [providerId, definition] of Object.entries(providers)) {
+        if (typeof providerId !== 'string' || !providerId.startsWith('ustc-')) continue
+        // The legacy bridge row is not a key; its ref belongs to the retired manager.
+        if (providerId === PROVIDER) continue
+        const ref = definition && typeof definition.apiKeyEnv === 'string' ? definition.apiKeyEnv.trim() : ''
+        if (ref === '' || ref === 'USTC_POOL_LB_EDGE_TOKEN') continue
+        const base = definition && typeof definition.baseURL === 'string' ? definition.baseURL.trim() : ''
+        let parsed = null
+        try { parsed = new URL(base) } catch { continue }
+        if (parsed.protocol !== 'https:' || parsed.hostname !== 'api.llm.ustc.edu.cn') continue
+        const id = providerId.slice('ustc-'.length)
+        if (id === '' || existing.has(id) || removedKeyIds.has(id)) continue
+        // Only adopt a row whose credential actually resolves: a row pointing at a missing
+        // secret would become another phantom key.
+        let usable = false
+        try {
+          const resolved = store && typeof store.resolve === 'function' ? await store.resolve(ref) : null
+          usable = resolved !== null && resolved !== undefined
+            && typeof resolved.value === 'string' && resolved.value.trim() !== ''
+        } catch { usable = false }
+        if (usable !== true) continue
+        const label = typeof definition.displayName === 'string' && definition.displayName !== ''
+          ? definition.displayName
+          : id
+        additions.push({ id, label, credential: ref })
+        existing.add(id)
+      }
+    }
+    if (additions.length === 0) return 0
+    let added = 0
+    try {
+      const persisted = await persistKeys(ctx, (keys) => keys.concat(additions), config && Array.isArray(config.keys) ? config.keys : [])
+      if (persisted.ok === true) added = additions.length
+    } catch { added = 0 }
+    return added
+  }
+
   const ensureRows = async (force = false) => {
     if (rowsSyncing) return
     if (force !== true && rowsSyncedAt !== 0 && Date.now() - rowsSyncedAt < ROW_RETRY_MS) return
     rowsSyncing = true
     const startedAt = keyGeneration
+    try { await autoAdoptRows() } catch { /* adoption is best effort */ }
     let allOk = true
     try {
       for (const key of keysFromConfig({ keys: ownKeys() })) {
@@ -569,7 +629,10 @@ export function apply(ctx, config) {
     // Any change invalidates the cached provider set; otherwise a freshly added key stays
     // unselectable and a deleted one stays selectable for the TTL.
     onChange: (kind) => {
-      if (kind === 'delete') keyGeneration += 1
+      if (kind === 'delete') {
+        keyGeneration += 1
+        removedKeyIds = readRemovedIds()
+      }
       dropCache()
     },
     guard: guardRequest,

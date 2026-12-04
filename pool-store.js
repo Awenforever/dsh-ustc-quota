@@ -17,6 +17,25 @@ export function markAdopted(sources) {
   } catch { /* advisory */ }
 }
 
+/** Ids the user deleted on purpose; auto-adoption skips them. */
+let lastRemoved = []
+
+/** Ids the user deleted on purpose (read from the key file). */
+export function readRemovedIds() {
+  try {
+    const parsed = JSON.parse(readFileSync(keysFilePath(), 'utf8'))
+    return new Set(Array.isArray(parsed.removed) ? parsed.removed.filter((id) => typeof id === 'string') : [])
+  } catch {
+    return new Set()
+  }
+}
+
+/** Mark an id as deleted so a later auto-adoption leaves it alone. */
+export function rememberRemoved(id) {
+  if (typeof id !== 'string' || id === '') return
+  if (!lastRemoved.includes(id)) lastRemoved = lastRemoved.concat(id).slice(-512)
+}
+
 export function keysFilePath() {
   const home = typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME !== ''
     ? process.env.DSH_HOME
@@ -81,6 +100,8 @@ export function readKeys() {
   try {
     const parsed = JSON.parse(raw)
     if (!parsed || !Array.isArray(parsed.keys)) return { ok: false, keys: [], reason: 'malformed' }
+    // Ids the user deleted. Auto-adoption must never bring them back.
+    lastRemoved = Array.isArray(parsed.removed) ? parsed.removed.filter((id) => typeof id === 'string') : []
     return { ok: true, keys: parsed.keys, reason: 'ok' }
   } catch {
     return { ok: false, keys: [], reason: 'malformed' }
@@ -139,9 +160,13 @@ export async function restoreKeysIfCurrent(rawBefore, expectedRaw) {
 
 /** True when a key file exists at all, regardless of whether it parses. */
 
-export function writeKeys(keys) {
+export function writeKeys(keys, extra = {}) {
   const file = keysFilePath()
-  const body = JSON.stringify({ version: 1, keys: Array.isArray(keys) ? keys : [] }, null, 2) + '\n'
+  const requested = Array.isArray(extra.removed) ? extra.removed : null
+  const removed = (requested === null ? lastRemoved : requested).filter((id) => typeof id === 'string')
+  const payload = { version: 1, keys: Array.isArray(keys) ? keys : [] }
+  if (removed.length > 0) payload.removed = removed
+  const body = JSON.stringify(payload, null, 2) + '\n'
   try {
     mkdirSync(dirname(file), { recursive: true })
     const tmp = file + '.tmp-' + process.pid
