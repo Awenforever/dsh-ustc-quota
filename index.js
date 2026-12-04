@@ -264,7 +264,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.7.0';
+const PLUGIN_VERSION = '3.7.1';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1552,20 +1552,35 @@ export function createReader(ctx, settings, poolKeySource = null) {
     // discovery cache and the per-key cache both outlive a click by minutes, which showed a
     // just-blocked key as usable. Re-apply it from the key file on every snapshot.
     let blockState = null;
+    // The card must not reorder itself when a key is blocked: a duplicate profile row used to
+    // be dropped, which pushed the pool row (appended last) to the end. Keep one stable order,
+    // the pool key file's, and let non-pool providers follow in their own order.
+    let poolOrder = null;
     if (poolKeySource !== null && typeof poolKeySource === 'function') {
       const live = await Promise.resolve(poolKeySource()).catch(() => null);
       if (Array.isArray(live)) {
         blockState = new Map();
+        poolOrder = new Map();
         for (const entry of live) {
-          if (entry && typeof entry.id === 'string') blockState.set('ustc-' + entry.id, entry.enabled !== false);
+          if (entry && typeof entry.id === 'string') {
+            const providerId = 'ustc-' + entry.id;
+            blockState.set(providerId, entry.enabled !== false);
+            if (!poolOrder.has(providerId)) poolOrder.set(providerId, poolOrder.size);
+          }
         }
       }
     }
-    const providersNow = blockState === null
+    const ordered = (providers) => {
+      if (poolOrder === null) return providers;
+      const rank = (provider) => (poolOrder.has(provider.provider) ? poolOrder.get(provider.provider) : Number.MAX_SAFE_INTEGER);
+      // Array.prototype.sort is stable, so providers outside the pool keep their own order.
+      return providers.slice().sort((a, b) => rank(a) - rank(b));
+    };
+    const providersNow = ordered(blockState === null
       ? discovered.providers
       : discovered.providers.map((provider) => (blockState.has(provider.provider)
         ? { ...provider, enabled: blockState.get(provider.provider) }
-        : provider));
+        : provider)));
 
     const keys = await Promise.all(providersNow.map((provider) =>
       readProvider(ctx, settings, provider, cache, force, now, defaultProvider)));

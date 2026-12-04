@@ -407,3 +407,37 @@ test('a cached row still reports a key blocked after it was cached', async () =>
     globalThis.fetch = realFetch
   }
 })
+
+test('blocking a key keeps its row in place', async () => {
+  // The profile row that carried the order was dropped as a duplicate once its key was
+  // blocked, so the pool row (appended last) moved to the bottom.
+  const { createReader } = await import('../index.js')
+  let blocked = false
+  const rows = [{ entry: { options: { name: '@deepseek-ai/dsh-llm-pi-ai', config: {} } },
+    override: { providers: {
+      'ustc-a': { displayName: 'a', baseURL: 'https://api.llm.ustc.edu.cn/', apiKeyEnv: 'USTC_A_KEY' },
+      'ustc-b': { displayName: 'b', baseURL: 'https://api.llm.ustc.edu.cn/', apiKeyEnv: 'USTC_B_KEY' },
+      'ustc-c': { displayName: 'c', baseURL: 'https://api.llm.ustc.edu.cn/', apiKeyEnv: 'USTC_C_KEY' },
+    } } }]
+  const store = { async resolve() { return { value: 'sk' } } }
+  const editor = { configuration: () => rows }
+  const poolKeySource = async () => ([
+    { id: 'a', label: 'a', credential: 'USTC_A_KEY', enabled: true },
+    { id: 'b', label: 'b', credential: 'USTC_B_KEY', enabled: blocked !== true },
+    { id: 'c', label: 'c', credential: 'USTC_C_KEY', enabled: true },
+  ])
+  const ctx = { get(n) { return n === 'credentials' ? store : (n === 'configEditor' ? editor : undefined) }, webServer: { port: 1, getOrigin: () => 'http://127.0.0.1:1' } }
+  const settings = { baseURLs: ['https://api.llm.ustc.edu.cn'], includeUser: false, includeKeys: true, cacheTtlMs: 1000, errorCacheTtlMs: 1000, requestTimeoutMs: 5000 }
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async () => new Response(JSON.stringify({ info: { max_budget: 10, budget_duration: '24h', budget_reset_at: new Date(Date.now() + 3600000).toISOString(), spend: 1 } }), { status: 200, headers: { 'content-type': 'application/json' } })
+  try {
+    const reader = createReader(ctx, settings, poolKeySource)
+    const before = (await reader.snapshot(true, 'zh')).keys.map((k) => k.provider)
+    assert.deepEqual(before, ['ustc-a', 'ustc-b', 'ustc-c'], 'initial order: ' + JSON.stringify(before))
+    blocked = true
+    const after = (await reader.snapshot(true, 'zh')).keys.map((k) => k.provider)
+    assert.deepEqual(after, ['ustc-a', 'ustc-b', 'ustc-c'], 'a blocked key must not move: ' + JSON.stringify(after))
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})

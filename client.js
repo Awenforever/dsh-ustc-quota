@@ -56,7 +56,7 @@ window.__ModuleLoader__.load({
         return 0;
       }
     }
-    const CLIENT_VERSION = '3.7.0';
+    const CLIENT_VERSION = '3.7.1';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -1785,6 +1785,7 @@ function formatCountdown(iso, now) {
       }
 
       function keyRow(key, index, currentProvider, pressureOf) {
+        const blocked = key.enabled === false;
         const windows = Array.isArray(key.windows) ? key.windows : [];
         const byId = new Map(windows.map((window) => [window.id, window]));
         const limited = key.blocked === true || windows.some((window) =>
@@ -1794,7 +1795,9 @@ function formatCountdown(iso, now) {
         const label = typeof key.label === 'string' && key.label ? key.label : key.provider;
         const displayLabel = key.provider === 'ustc-llm' && label === 'TokenWorks' ? t('tokenworksRow') : label;
         const keyError = key.ok === false ? errorText(key.error, key.errorDetail) : null;
-        const issue = keyError || (limited ? t('limited') : (key.quotaKnown === false ? t('quotaUnknown') : null));
+        const issue = blocked === true
+          ? null
+          : (keyError || (limited ? t('limited') : (key.quotaKnown === false ? t('quotaUnknown') : null)));
         const poolState = typeof pressureOf === 'function' ? pressureOf(key.provider) : null;
         const pressureColor = poolPressureColor(poolState);
         const pressureTitle = poolPressureTitle(poolState, t);
@@ -1802,7 +1805,6 @@ function formatCountdown(iso, now) {
           ? key.provider === currentProvider
           : key.default || key.provider === defaultProvider;
 
-        const blocked = key.enabled === false;
         // React state would need every caller to thread a hover flag through; a CSS class keeps
         // the behaviour attached to the markup itself.
         return h('div', {
