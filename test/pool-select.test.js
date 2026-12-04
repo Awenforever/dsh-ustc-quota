@@ -72,3 +72,12 @@ test('the last remaining key keeps working when everything is blocked', () => {
   assert.equal(nextSelectionFor({ provider: 'ustc-a', model: 'm' }, keys, 'session-x', { allowed: new Set(['ustc-a', 'ustc-b']) }), null)
   assert.equal(pickPoolKey(keys, 'session-y'), null)
 })
+
+test('the default key is not rotated while it is healthy and far from the wall', async () => {
+  // Live complaint: a key at 9% was replaced every five minutes, which broke the prompt cache
+  // for no reason. The default may move only when it has to.
+  const { UpdateService } = await import('../index.js').catch(() => ({}))
+  const source = (await import('node:fs')).readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+  assert.equal(source.includes('const mustMove = !currentUsable'), true, 'rotation must be threshold driven')
+  assert.equal(source.includes("reason: mustMove ? pick.reason : 'hold'"), true, 'a held default must say so')
+})

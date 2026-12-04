@@ -264,7 +264,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.7.2';
+const PLUGIN_VERSION = '3.7.3';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -731,7 +731,25 @@ export function apply(ctx, config) {
         lastRotation = { pick: pick.provider, defaultProvider: currentProvider, reason: 'model-not-offered', changed: false, error: null, at: Date.now() }
         return
       }
-      const changed = composed.provider !== pick.provider
+      // Balance only when the default has to move.
+      //
+      // This used to jump to the least loaded key on every tick, which moved conversations that
+      // were perfectly healthy onto another key every five minutes. That destroys the provider's
+      // prompt cache for no benefit: a key at 9% does not need help from a key at 3%. Move only
+      // when the current default is unusable -- blocked, failing, over the wall, or gone.
+      const currentEntry = (Array.isArray(snapshot && snapshot.keys) ? snapshot.keys : [])
+        .find((entry) => entry && entry.provider === currentProvider)
+      const currentWorst = currentEntry === undefined
+        ? null
+        : Math.max(0, ...(Array.isArray(currentEntry.windows) ? currentEntry.windows : [])
+          .map((window) => (window && typeof window.ratio === 'number' ? window.ratio : 0)), 0)
+      const currentUsable = currentEntry !== undefined
+        && currentEntry.blocked !== true
+        && currentEntry.ok !== false
+        && currentEntry.enabled !== false
+        && !vanished
+      const mustMove = !currentUsable || (currentWorst !== null && currentWorst >= WALL_RATIO)
+      const changed = mustMove && composed.provider !== pick.provider
       let error = null
       if (changed) {
         try {
@@ -740,7 +758,15 @@ export function apply(ctx, config) {
           error = String(failure && (failure.message || failure)).slice(0, 160)
         }
       }
-      lastRotation = { pick: pick.provider, defaultProvider: composed.provider, reason: pick.reason, changed, error, at: Date.now() }
+      lastRotation = {
+        pick: pick.provider,
+        defaultProvider: composed.provider,
+        // `hold` means the default was left alone on purpose; the card shows it as "keeping".
+        reason: mustMove ? pick.reason : 'hold',
+        changed,
+        error,
+        at: Date.now(),
+      }
     } catch { /* rotation must never break the host */ }
   }
   ctx.effect(() => {

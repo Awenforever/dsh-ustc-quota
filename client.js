@@ -56,7 +56,9 @@ window.__ModuleLoader__.load({
         return 0;
       }
     }
-    const CLIENT_VERSION = '3.7.2';
+    /** The last snapshot any card instance painted; survives a remount. */
+    let lastSnapshotBody = null
+    const CLIENT_VERSION = '3.7.3';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -1195,7 +1197,11 @@ function formatCountdown(iso, now) {
         } catch { /* keep the fallback family */ }
       }, []);
       activeRef.current = active;
-      const [snapshot, setSnapshot] = React.useState(null);
+      // The last good snapshot survives a remount. The card re-mounts whenever the client bundle
+      // is reloaded (every plugin update) and whenever the panel re-renders; starting from null
+      // showed "加载中..." for as long as a cold snapshot took, which read as "the card emptied
+      // itself". Painting the previous body keeps the card useful while the refresh runs.
+      const [snapshot, setSnapshot] = React.useState(() => lastSnapshotBody);
       // The row whose toggle is in flight, so a double click cannot race itself.
       const [togglingProvider, setTogglingProvider] = React.useState(null);
       // Stable row order: a blocked key keeps its place instead of jumping to the bottom, which
@@ -1204,7 +1210,7 @@ function formatCountdown(iso, now) {
 
       const [poolKeys, setPoolKeys] = React.useState(null);
       const [error, setError] = React.useState(null);
-      const [loading, setLoading] = React.useState(true);
+      const [loading, setLoading] = React.useState(() => lastSnapshotBody === null);
       const [refreshing, setRefreshing] = React.useState(false);
       const requestSeq = React.useRef(0);
       const cancelledRef = React.useRef(false);
@@ -1279,7 +1285,8 @@ function formatCountdown(iso, now) {
           const signature = JSON.stringify(body);
           if (snapshotSignatureRef.current !== signature) {
             snapshotSignatureRef.current = signature;
-            setSnapshot(body);
+            lastSnapshotBody = body;
+          setSnapshot(body);
           }
           setError(null);
           setLoading(false);

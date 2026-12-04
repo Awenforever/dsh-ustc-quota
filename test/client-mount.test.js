@@ -141,4 +141,7 @@ test('the card mounts the block control and the hover stylesheet', async () => {
   assert.equal(source.includes('paint(enableNext)'), true, 'the toggle must paint optimistically')
   // A blocked key must not jump to the bottom: the order is pinned on first sight.
   assert.equal(source.includes('rowOrder = React.useRef(new Map())'), true, 'the card must pin row order')
+  // The card must not blank while re-mounting: it paints the previous body.
+  assert.equal(source.includes('let lastSnapshotBody = null'), true, 'the card must cache the last snapshot')
+  assert.equal(source.includes('useState(() => lastSnapshotBody)'), true, 'a remount must resume from the cache')
 })
