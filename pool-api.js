@@ -600,7 +600,7 @@ export function registerPoolApi(ctx, options) {
         }), seedKeys())
         if (persisted.ok !== true) { json(response, { ok: false, reason: persisted.reason }, 500); return }
         if (next === null) { json(response, { ok: false, reason: 'unknown-key' }, 404); return }
-        changed('enable')
+        changed('enable', { id, enabled: next })
         json(response, { ok: true, id, enabled: next })
       })())
     }),

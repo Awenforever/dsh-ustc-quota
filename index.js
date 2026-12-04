@@ -264,7 +264,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.6.1';
+const PLUGIN_VERSION = '3.6.2';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -628,12 +628,18 @@ export function apply(ctx, config) {
     seedKeys: () => (config && Array.isArray(config.keys) ? config.keys : []),
     // Any change invalidates the cached provider set; otherwise a freshly added key stays
     // unselectable and a deleted one stays selectable for the TTL.
-    onChange: (kind) => {
+    onChange: (kind, detail) => {
       if (kind === 'delete') {
         keyGeneration += 1
         removedKeyIds = readRemovedIds()
       }
       dropCache()
+      // Blocking a key must take effect at once: the rotation tick is 5 minutes away, and a
+      // conversation created in between makes its first call on the key we just blocked
+      // (the host fixes a step's selection before the pre-step hook can move it).
+      if (kind === 'enable' && detail && detail.enabled === false) {
+        void rotateDefault().catch(() => {})
+      }
     },
     guard: guardRequest,
     reject: rejectGuard,
@@ -1593,14 +1599,20 @@ export function createReader(ctx, settings, poolKeySource = null) {
     // seconds and still shows up in the card.
     const disabledRefs = new Set();
     if (poolKeySource !== null && typeof poolKeySource === 'function') {
+      let poolKeys = null;
       try {
-        const poolKeys = await poolKeySource();
+        poolKeys = await poolKeySource();
         poolRows = poolKeysToRows(poolKeys, settings.baseURLs[0]);
         for (const key of Array.isArray(poolKeys) ? poolKeys : []) {
           if (key && key.enabled === false && typeof key.credential === 'string') disabledRefs.add(key.credential)
         }
       } catch {
         warnings.push('读取号池 Key 失败，只显示 profile 中声明的 provider');
+      }
+      // Every key blocked: the conversation keeps its current key (refusing would break it),
+      // so the card has to say that the block is not in force.
+      if (Array.isArray(poolKeys) && poolKeys.length > 0 && poolKeys.every((key) => key && key.enabled === false)) {
+        warnings.push('所有 Key 都被屏蔽，仍在沿用当前 Key');
       }
     }
     if (disabledRefs.size > 0) {

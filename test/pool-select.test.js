@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { pickPoolKey } from '../index.js'
+import { pickPoolKey, nextSelectionFor } from '../index.js'
 
 const key = (provider, ratios, blocked = false) => ({
   provider,
@@ -45,4 +45,30 @@ test('a key with no quota data does not outrank a measured one', () => {
 test('no usable key yields null', () => {
   assert.equal(pickPoolKey([], 'session-5'), null)
   assert.equal(pickPoolKey([key('ustc-a', [0, 0], true)], 'session-6'), null)
+})
+
+test('blocking the key a conversation is using moves it on the next step', () => {
+  // The live question: I block the key my own conversation is on. Sticky must not win.
+  const keys = [key('ustc-a', [0.1, 0.1]), key('ustc-b', [0.2, 0.2])]
+  keys[0].enabled = false
+  const move = nextSelectionFor({ provider: 'ustc-a', model: 'm' }, keys, 'session-live', { allowed: new Set(['ustc-a', 'ustc-b']) })
+  assert.equal(move.changed, true, 'a blocked key must not be kept: ' + JSON.stringify(move))
+  assert.equal(move.provider, 'ustc-b', JSON.stringify(move))
+})
+
+test('a blocked sticky key is not restored by the sticky cache', () => {
+  const keys = [key('ustc-a', [0.1, 0.1]), key('ustc-b', [0.5, 0.5])]
+  // session-stuck was pinned to a, then a got blocked
+  assert.equal(pickPoolKey(keys, 'session-stuck').provider.startsWith('ustc-'), true)
+  keys[0].enabled = false
+  assert.equal(pickPoolKey(keys, 'session-stuck').provider, 'ustc-b', 'sticky must not resurrect a blocked key')
+})
+
+test('the last remaining key keeps working when everything is blocked', () => {
+  // Refusing to run would break the conversation; the card reports the state instead.
+  const keys = [key('ustc-a', [0.1, 0.1]), key('ustc-b', [0.2, 0.2])]
+  keys[0].enabled = false
+  keys[1].enabled = false
+  assert.equal(nextSelectionFor({ provider: 'ustc-a', model: 'm' }, keys, 'session-x', { allowed: new Set(['ustc-a', 'ustc-b']) }), null)
+  assert.equal(pickPoolKey(keys, 'session-y'), null)
 })
