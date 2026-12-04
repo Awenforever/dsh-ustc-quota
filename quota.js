@@ -495,14 +495,14 @@ export function poolKeysToRows(poolKeys, baseURL) {
   for (const key of Array.isArray(poolKeys) ? poolKeys : []) {
     if (!key || typeof key.id !== 'string' || key.id === '') continue
     if (typeof key.credential !== 'string' || key.credential === '') continue
-    // A disabled key must not be polled upstream every few seconds nor shown as live.
-    if (key.enabled === false) continue
     providers['ustc-' + key.id] = {
       displayName: typeof key.label === 'string' && key.label !== '' ? key.label : key.id,
       baseURL,
       apiKeyEnv: key.credential,
       // Marked so a caller can tell a pool-sourced entry from a profile declaration.
       __poolKey: true,
+      // A blocked key is still shown (greyed) but must never be polled or selected.
+      ...(key.enabled === false ? { __disabled: true } : {}),
     }
   }
   if (Object.keys(providers).length === 0) return []
@@ -551,6 +551,10 @@ export function discoverProvidersFromRows(rows, config) {
         label: displayName || provider,
         keyRef,
         baseURL: siteBaseURL(baseURL),
+        // Blocked keys stay visible in the card but are never polled or selected.
+        enabled: effective && effective.providers && effective.providers[provider]
+          ? effective.providers[provider].__disabled !== true
+          : true,
       });
     }
   }

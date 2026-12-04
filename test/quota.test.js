@@ -11,6 +11,7 @@ import {
   normalizeConfig,
   parseKeyInfo,
   parseUserInfo,
+  poolKeysToRows,
   siteBaseURL,
 } from '../quota.js';
 
@@ -479,4 +480,15 @@ test('an unknown window duration is reported instead of silently dropped', () =>
   })
   assert.equal(merged.unknownWindows, 1, JSON.stringify(merged))
   assert.equal(merged.parsedCount, 0)
+})
+
+test('a blocked key keeps its row but is marked disabled', () => {
+  const rows = poolKeysToRows([
+    { id: 'on', label: 'on', credential: 'USTC_POOL_ON_API_KEY', enabled: true },
+    { id: 'off', label: 'off', credential: 'USTC_POOL_OFF_API_KEY', enabled: false },
+  ], 'https://api.llm.ustc.edu.cn')
+  const providers = rows[0] && rows[0].effective ? rows[0].effective.providers : {}
+  assert.ok(providers['ustc-on'], 'an enabled key is a normal row: ' + JSON.stringify(providers))
+  assert.ok(providers['ustc-off'], 'a blocked key still produces a row: ' + JSON.stringify(providers))
+  assert.equal(providers['ustc-off'].__disabled, true, 'so the host can skip polling it')
 })

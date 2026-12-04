@@ -56,7 +56,7 @@ window.__ModuleLoader__.load({
         return 0;
       }
     }
-    const CLIENT_VERSION = '3.5.0';
+    const CLIENT_VERSION = '3.6.0';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -294,6 +294,8 @@ window.__ModuleLoader__.load({
       staleData: '数据可能已过期',
       limited: '已达限额',
       quotaUnknown: '额度未知',
+      blockKey: '屏蔽这个 key',
+      unblockKey: '恢复这个 key',
     concurrencyPressure: '并发',
       retry: '重试',
       unavailable: '额度服务不可用',
@@ -370,6 +372,8 @@ window.__ModuleLoader__.load({
       stale: 'last check',
       limited: 'limit reached',
       quotaUnknown: 'Quota unknown',
+      blockKey: 'Block this key',
+      unblockKey: 'Unblock this key',
     concurrencyPressure: 'Concurrency',
       retry: 'Retry',
       unavailable: 'Quota service unavailable',
@@ -610,6 +614,23 @@ window.__ModuleLoader__.load({
         color: 'var(--dsw-alias-label-primary)',
         fontWeight: 650,
         fontSize: 10.5,
+      },
+      keyToggle: {
+        display: 'inline-flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        width: 16,
+        height: 16,
+        marginRight: 3,
+        padding: 0,
+        border: 'none',
+        borderRadius: 4,
+        background: 'transparent',
+        color: 'var(--dsw-alias-label-secondary)',
+        cursor: 'pointer',
+        fontSize: 11,
+        lineHeight: 1,
+        flex: '0 0 auto',
       },
       keyLabel: {
         // The provider key names the row: they must never be clipped, even when the
@@ -1167,6 +1188,9 @@ function formatCountdown(iso, now) {
       }, []);
       activeRef.current = active;
       const [snapshot, setSnapshot] = React.useState(null);
+      // Which row the pointer is on, and a per-row busy flag while a toggle is in flight.
+      const [hoveredKey, setHoveredKey] = React.useState(null);
+      const [togglingKey, setTogglingKey] = React.useState(null);
 
       const [poolKeys, setPoolKeys] = React.useState(null);
       const [error, setError] = React.useState(null);
@@ -1397,6 +1421,26 @@ function formatCountdown(iso, now) {
         return () => { observer.disconnect(); };
       }, [wideProp]);
 
+
+      const toggleKey = React.useCallback(async (providerId, enableNext) => {
+        const id = String(providerId || '').replace(/^ustc-/, '');
+        if (id === '') return;
+        setTogglingKey(providerId);
+        try {
+          const url = new URL('plugins/dsh-ustc-quota/key/enable', document.baseURI);
+          const response = await fetch(url.pathname + url.search, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({ id, enabled: enableNext }),
+          });
+          if (!response.ok) throw new Error('HTTP ' + response.status);
+        } catch {
+          /* the reload below shows the real state */
+        } finally {
+          setTogglingKey(null);
+        }
+        await load(true);
+      }, [load]);
 
       const keys = snapshot && Array.isArray(snapshot.keys) ? snapshot.keys : [];
       const warnings = snapshot && Array.isArray(snapshot.warnings) ? snapshot.warnings : [];
@@ -1706,7 +1750,7 @@ function formatCountdown(iso, now) {
         );
       }
 
-      function keyRow(key, index, currentProvider, pressureOf) {
+      function keyRow(key, index, currentProvider, pressureOf, rowState) {
         const windows = Array.isArray(key.windows) ? key.windows : [];
         const byId = new Map(windows.map((window) => [window.id, window]));
         const limited = key.blocked === true || windows.some((window) =>
@@ -1724,16 +1768,36 @@ function formatCountdown(iso, now) {
           ? key.provider === currentProvider
           : key.default || key.provider === defaultProvider;
 
+        const blocked = key.enabled === false;
+        const state = rowState || {};
         return h('div', {
           key: key.provider,
-          style: index > 0
-            ? { ...STYLE.keyRow, borderTop: '1px solid var(--dsw-alias-border-l1)' }
-            : STYLE.keyRow,
+          onMouseEnter: typeof state.onEnter === 'function' ? state.onEnter : undefined,
+          onMouseLeave: typeof state.onLeave === 'function' ? state.onLeave : undefined,
+          style: {
+            ...(index > 0 ? { ...STYLE.keyRow, borderTop: '1px solid var(--dsw-alias-border-l1)' } : STYLE.keyRow),
+            // A blocked key stays readable but visibly out of service.
+            ...(blocked ? { opacity: 0.45 } : {}),
+          },
         },
         h('div', {
           style: STYLE.key,
           title: [key.provider, label, keyError].filter(Boolean).join(' · '),
         },
+        state.hovered === true || state.busy === true || blocked
+          ? h('button', {
+            type: 'button',
+            title: blocked ? t('unblockKey') : t('blockKey'),
+            'aria-label': blocked ? t('unblockKey') : t('blockKey'),
+            disabled: state.busy === true,
+            onClick: typeof state.onToggle === 'function' ? state.onToggle : undefined,
+            style: {
+              ...STYLE.keyToggle,
+              // Blocked rows keep the control visible so the state is reversible without hunting.
+              opacity: blocked ? 1 : 0.85,
+            },
+          }, blocked ? '⊘' : '○')
+          : null,
         h('span', {
           style: pressureColor === null
             ? STYLE.keyLabel

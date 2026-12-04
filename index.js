@@ -264,7 +264,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.5.0';
+const PLUGIN_VERSION = '3.6.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1671,6 +1671,26 @@ async function buildTokenworksSnapshot(service, language, settings) {
 }
 
 async function readProvider(ctx, settings, provider, cache, force, now, defaultProvider) {
+  // A key the user blocked stays on the card (greyed) but is never polled: hitting the upstream
+  // for a key we will not use only burns quota and slows the poll.
+  if (provider && provider.enabled === false) {
+    const windows = WINDOW_IDS.map((id) => ({ id, state: 'not-configured', source: null, used: null, limit: null, ratio: null, resetAt: null }));
+    return {
+      provider: provider.provider,
+      label: provider.label,
+      keyRef: typeof provider.keyRef === 'string' ? provider.keyRef : null,
+      default: false,
+      ok: true,
+      enabled: false,
+      stale: false,
+      fetchedAt: new Date(now).toISOString(),
+      blocked: false,
+      error: null,
+      quotaKnown: false,
+      warnings: [],
+      windows,
+    };
+  }
   const cached = cache.get(provider.provider) || null;
   const cachedIsError = cached !== null && cached.value && cached.value.ok === false;
   const ttl = cachedIsError ? settings.errorCacheTtlMs : settings.cacheTtlMs;

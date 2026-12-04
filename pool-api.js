@@ -267,8 +267,10 @@ export function registerPoolApi(ctx, options) {
     } catch { previousSecret = null }
     try { await store.set(ref, secret) } catch { json(response, { ok: false, reason: 'credential-write-failed' }, 500); return }
     const persisted = await persistKeys(ctx, (keys) => {
+      const previous = keys.find((key) => String(key.id) === id)
       const rest = keys.filter((key) => String(key.id) !== id && String(key.credential) !== ref)
-      rest.push({ id, label, credential: ref })
+      // Re-saving a key must not silently unblock it.
+      rest.push({ id, label, credential: ref, ...(previous && previous.enabled === false ? { enabled: false } : {}) })
       return rest
     }, seedKeys())
     // A failed save must restore what was there: recomputing the list from an in-memory snapshot
@@ -577,6 +579,32 @@ export function registerPoolApi(ctx, options) {
     handler: gate(['POST'], (request, response) => { catchAsync(response, saveKey(request, response)) }),
   }), 'dsh-ustc-quota: key save')
 
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: base + '/key/enable',
+    handler: gate(['POST'], (request, response) => {
+      catchAsync(response, (async () => {
+        const body = await readBody(request)
+        if (body === null || typeof body !== 'object') { json(response, { ok: false, reason: 'invalid-body' }, 400); return }
+        const id = typeof body.id === 'string' ? body.id : ''
+        if (id === '') { json(response, { ok: false, reason: 'id-required' }, 400); return }
+        const stored = await readKeysState()
+        if (stored.ok !== true) { json(response, { ok: false, reason: 'store-' + stored.reason }, 503); return }
+        let next = null
+        const persisted = await persistKeys(ctx, (keys) => keys.map((key) => {
+          if (String(key.id) !== id) return key
+          // No explicit value means "flip": that is what the card's button sends.
+          const wanted = typeof body.enabled === 'boolean' ? body.enabled : key.enabled === false
+          next = wanted
+          return Object.assign({}, key, { enabled: wanted })
+        }), seedKeys())
+        if (persisted.ok !== true) { json(response, { ok: false, reason: persisted.reason }, 500); return }
+        if (next === null) { json(response, { ok: false, reason: 'unknown-key' }, 404); return }
+        changed('enable')
+        json(response, { ok: true, id, enabled: next })
+      })())
+    }),
+  }), 'dsh-ustc-quota: key enable')
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: base + '/key/delete',

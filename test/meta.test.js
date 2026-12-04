@@ -190,14 +190,24 @@ test('a disabled pool key is not polled and does not break the snapshot', async 
   const ctx = { get(name) { return name === 'credentials' ? store : (name === 'configEditor' ? editor : undefined) }, webServer: { port: 1, getOrigin: () => 'http://127.0.0.1:1' } }
   const settings = { baseURLs: ['https://api.llm.ustc.edu.cn'], includeUser: false, includeKeys: true, cacheTtlMs: 60_000, errorCacheTtlMs: 60_000, requestTimeoutMs: 5_000 }
   const realFetch = globalThis.fetch
-  globalThis.fetch = async () => new Response(JSON.stringify({ data: { key_info: [{ key_alias: 'k', used: 1, limit: 10, reset_at: new Date(Date.now() + 3_600_000).toISOString() }] } }),
-    { status: 200, headers: { 'content-type': 'application/json' } })
+  let fetchCalls = 0
+  globalThis.fetch = async () => {
+    fetchCalls += 1
+    return new Response(JSON.stringify({ info: { max_budget: 10, budget_duration: '24h', budget_reset_at: new Date(Date.now() + 3_600_000).toISOString(), spend: 1 } }),
+      { status: 200, headers: { 'content-type': 'application/json' } })
+  }
   try {
     const reader = createReader(ctx, settings, poolKeySource)
     const snapshot = await reader.snapshot(false, 'zh')
     const providers = snapshot.keys.map((entry) => entry.provider)
     assert.ok(providers.includes('ustc-live'), 'the enabled key must still be reported: ' + JSON.stringify(providers))
-    assert.equal(providers.includes('ustc-off'), false, 'a disabled key must not be polled or shown: ' + JSON.stringify(providers))
+    // A blocked key stays on the card (greyed) so it can be restored, but must not be polled.
+    const off = snapshot.keys.find((entry) => entry.provider === 'ustc-off')
+    assert.ok(off !== undefined, 'a blocked key keeps its row: ' + JSON.stringify(providers))
+    assert.equal(off.enabled, false, 'and says it is blocked: ' + JSON.stringify(off))
+    assert.equal(off.ok, true, 'not an error row: ' + JSON.stringify(off))
+    // Each polled key costs two requests (key/info + user/info); the blocked one costs none.
+    assert.equal(fetchCalls, 2, 'only the enabled key may be polled, calls=' + fetchCalls)
   } finally {
     globalThis.fetch = realFetch
   }

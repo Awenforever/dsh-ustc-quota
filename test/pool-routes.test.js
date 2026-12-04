@@ -435,3 +435,22 @@ test('a deleted key is not adopted again', async (t) => {
   keys = JSON.parse((await call({ handler: routes.get('/plugins/dsh-ustc-quota/keys').handler, method: 'GET', url: '/plugins/dsh-ustc-quota/keys' })).body).keys
   assert.deepEqual(keys, [], 'a deleted key must stay deleted: ' + JSON.stringify(keys))
 })
+
+test('the enable route blocks and unblocks a key without deleting it', async (t) => {
+  const { routes, state, providers } = await mount(t, {
+    keys: [{ id: 'k', label: 'k', credential: 'USTC_POOL_K_API_KEY' }],
+    providers: [{ id: 'ustc-k', definition: { apiKeyEnv: 'USTC_POOL_K_API_KEY', baseURL: 'https://api.llm.ustc.edu.cn/', models: [{ id: 'deepseek-flash' }] } }],
+  })
+  state.credentialStore.set('USTC_POOL_K_API_KEY', 'sk-k')
+  const route = routes.get('/plugins/dsh-ustc-quota/key/enable')
+  assert.ok(route !== undefined, 'the enable route must exist')
+  const off = JSON.parse((await call({ handler: route.handler, method: 'POST', url: '/plugins/dsh-ustc-quota/key/enable', body: JSON.stringify({ id: 'k' }) })).body)
+  assert.equal(off.ok, true, JSON.stringify(off))
+  assert.equal(off.enabled, false, 'the first click blocks: ' + JSON.stringify(off))
+  const keysOff = JSON.parse((await call({ handler: routes.get('/plugins/dsh-ustc-quota/keys').handler, method: 'GET', url: '/plugins/dsh-ustc-quota/keys' })).body).keys
+  assert.equal(keysOff.find((key) => key.id === 'k').enabled, false, JSON.stringify(keysOff))
+  const on = JSON.parse((await call({ handler: route.handler, method: 'POST', url: '/plugins/dsh-ustc-quota/key/enable', body: JSON.stringify({ id: 'k' }) })).body)
+  assert.equal(on.enabled, true, 'the second click restores: ' + JSON.stringify(on))
+  // the row must still exist either way: blocking is not deleting
+  assert.equal(providers.some((p) => p.id === 'ustc-k'), true, 'the provider row must survive a block')
+})
