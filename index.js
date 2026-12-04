@@ -264,7 +264,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.6.2';
+const PLUGIN_VERSION = '3.6.3';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1638,7 +1638,11 @@ export function createReader(ctx, settings, poolKeySource = null) {
         if (row.override) copy.override = Object.assign({}, row.override, { providers: kept })
         return copy
       })
-      if (dropped > 0) warnings.push('号池中有 ' + dropped + ' 个 provider 已停用，只跳过这些条目')
+      // No warning here on purpose. Blocking a key is a deliberate, visible action (its row
+      // greys out on the card), and dropping the profile row that shares its credential is
+      // routine de-duplication -- polling one credential twice would double the upstream
+      // traffic. Alerting on it put a "!" on the title during completely normal operation.
+      void dropped
     }
 
     const result = discoverProvidersFromRows([...rows, ...poolRows], settings);
