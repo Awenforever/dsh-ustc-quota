@@ -348,3 +348,35 @@ test('a timeout while reading the body is reported as a timeout', async () => {
     globalThis.fetch = realFetch
   }
 })
+
+test('every snapshot row states whether the key is blocked', async () => {
+  // Live bug: rows carried no `enabled` field, so the card could not grey a blocked key and the
+  // toggle rendered as if nothing were blocked.
+  const { createReader } = await import('../index.js')
+  const rows = [{ entry: { options: { name: '@deepseek-ai/dsh-llm-pi-ai', config: {} } },
+    override: { providers: {
+      'ustc-on': { displayName: 'on', baseURL: 'https://api.llm.ustc.edu.cn/', apiKeyEnv: 'USTC_ON_KEY' },
+      'ustc-off': { displayName: 'off', baseURL: 'https://api.llm.ustc.edu.cn/', apiKeyEnv: 'USTC_OFF_KEY' },
+    } } }]
+  const store = { async resolve() { return { value: 'sk-x' } } }
+  const editor = { configuration() { return rows } }
+  const poolKeySource = async () => ([
+    { id: 'on', label: 'on', credential: 'USTC_ON_KEY', enabled: true },
+    { id: 'off', label: 'off', credential: 'USTC_OFF_KEY', enabled: false },
+  ])
+  const ctx = { get(n) { return n === 'credentials' ? store : (n === 'configEditor' ? editor : undefined) }, webServer: { port: 1, getOrigin: () => 'http://127.0.0.1:1' } }
+  const settings = { baseURLs: ['https://api.llm.ustc.edu.cn'], includeUser: false, includeKeys: true, cacheTtlMs: 60000, errorCacheTtlMs: 60000, requestTimeoutMs: 5000 }
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async () => new Response(JSON.stringify({ info: { max_budget: 10, budget_duration: '24h', budget_reset_at: new Date(Date.now() + 3600000).toISOString(), spend: 1 } }), { status: 200, headers: { 'content-type': 'application/json' } })
+  try {
+    const reader = createReader(ctx, settings, poolKeySource)
+    const snapshot = await reader.snapshot(false, 'zh')
+    for (const row of snapshot.keys) {
+      assert.equal(typeof row.enabled, 'boolean', 'every row must say enabled: ' + JSON.stringify(row))
+    }
+    assert.equal(snapshot.keys.find((r) => r.provider === 'ustc-on').enabled, true)
+    assert.equal(snapshot.keys.find((r) => r.provider === 'ustc-off').enabled, false)
+  } finally {
+    globalThis.fetch = realFetch
+  }
+})

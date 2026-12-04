@@ -1681,10 +1681,11 @@ async function readProvider(ctx, settings, provider, cache, force, now, defaultP
       keyRef: typeof provider.keyRef === 'string' ? provider.keyRef : null,
       default: false,
       ok: true,
-      enabled: false,
       stale: false,
       fetchedAt: new Date(now).toISOString(),
       blocked: false,
+      // Blocked on purpose: shown greyed, never polled.
+      enabled: false,
       error: null,
       quotaKnown: false,
       warnings: [],
@@ -1746,6 +1747,9 @@ async function readProvider(ctx, settings, provider, cache, force, now, defaultP
     keyRef: typeof provider.keyRef === 'string' ? provider.keyRef : null,
     default: provider.provider === defaultProvider,
     ok: true,
+    // The card greys a blocked key, so every row states it: absent meant "unknown", and the
+    // button rendered as if nothing were blocked.
+    enabled: provider.enabled !== false,
     stale: merged.stale,
     fetchedAt: new Date(now).toISOString(),
     blocked: merged.blocked,

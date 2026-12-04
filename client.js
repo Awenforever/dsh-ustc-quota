@@ -1188,9 +1188,8 @@ function formatCountdown(iso, now) {
       }, []);
       activeRef.current = active;
       const [snapshot, setSnapshot] = React.useState(null);
-      // Which row the pointer is on, and a per-row busy flag while a toggle is in flight.
-      const [hoveredKey, setHoveredKey] = React.useState(null);
-      const [togglingKey, setTogglingKey] = React.useState(null);
+      // The row whose toggle is in flight, so a double click cannot race itself.
+      const [togglingProvider, setTogglingProvider] = React.useState(null);
 
       const [poolKeys, setPoolKeys] = React.useState(null);
       const [error, setError] = React.useState(null);
@@ -1425,7 +1424,7 @@ function formatCountdown(iso, now) {
       const toggleKey = React.useCallback(async (providerId, enableNext) => {
         const id = String(providerId || '').replace(/^ustc-/, '');
         if (id === '') return;
-        setTogglingKey(providerId);
+        setTogglingProvider(providerId);
         try {
           const url = new URL('plugins/dsh-ustc-quota/key/enable', document.baseURI);
           const response = await fetch(url.pathname + url.search, {
@@ -1437,7 +1436,7 @@ function formatCountdown(iso, now) {
         } catch {
           /* the reload below shows the real state */
         } finally {
-          setTogglingKey(null);
+          setTogglingProvider(null);
         }
         await load(true);
       }, [load]);
@@ -1750,7 +1749,7 @@ function formatCountdown(iso, now) {
         );
       }
 
-      function keyRow(key, index, currentProvider, pressureOf, rowState) {
+      function keyRow(key, index, currentProvider, pressureOf) {
         const windows = Array.isArray(key.windows) ? key.windows : [];
         const byId = new Map(windows.map((window) => [window.id, window]));
         const limited = key.blocked === true || windows.some((window) =>
@@ -1769,11 +1768,11 @@ function formatCountdown(iso, now) {
           : key.default || key.provider === defaultProvider;
 
         const blocked = key.enabled === false;
-        const state = rowState || {};
+        // React state would need every caller to thread a hover flag through; a CSS class keeps
+        // the behaviour attached to the markup itself.
         return h('div', {
           key: key.provider,
-          onMouseEnter: typeof state.onEnter === 'function' ? state.onEnter : undefined,
-          onMouseLeave: typeof state.onLeave === 'function' ? state.onLeave : undefined,
+          className: blocked ? 'ustc-key-row ustc-key-blocked' : 'ustc-key-row',
           style: {
             ...(index > 0 ? { ...STYLE.keyRow, borderTop: '1px solid var(--dsw-alias-border-l1)' } : STYLE.keyRow),
             // A blocked key stays readable but visibly out of service.
@@ -1784,20 +1783,16 @@ function formatCountdown(iso, now) {
           style: STYLE.key,
           title: [key.provider, label, keyError].filter(Boolean).join(' · '),
         },
-        state.hovered === true || state.busy === true || blocked
-          ? h('button', {
-            type: 'button',
-            title: blocked ? t('unblockKey') : t('blockKey'),
-            'aria-label': blocked ? t('unblockKey') : t('blockKey'),
-            disabled: state.busy === true,
-            onClick: typeof state.onToggle === 'function' ? state.onToggle : undefined,
-            style: {
-              ...STYLE.keyToggle,
-              // Blocked rows keep the control visible so the state is reversible without hunting.
-              opacity: blocked ? 1 : 0.85,
-            },
-          }, blocked ? '⊘' : '○')
-          : null,
+        h('button', {
+          type: 'button',
+          className: 'ustc-key-toggle',
+          title: blocked ? t('unblockKey') : t('blockKey'),
+          'aria-label': blocked ? t('unblockKey') : t('blockKey'),
+          disabled: togglingProvider === key.provider,
+          // Pass the state we want next: blocked -> unblock.
+        onClick: () => { void toggleKey(key.provider, blocked) },
+          style: STYLE.keyToggle,
+        }, blocked ? '⊘' : '○'),
         h('span', {
           style: pressureColor === null
             ? STYLE.keyLabel
@@ -1975,6 +1970,12 @@ function formatCountdown(iso, now) {
         );
       } else {
         body = h(React.Fragment, null,
+          // The block control is revealed by CSS, so hovering works without threading React
+          // state through every row renderer.
+          h('style', null, '.ustc-key-row .ustc-key-toggle{opacity:0;transition:opacity 120ms linear}'
+            + '.ustc-key-row:hover .ustc-key-toggle,.ustc-key-row:focus-within .ustc-key-toggle{opacity:.9}'
+            + '.ustc-key-row.ustc-key-blocked .ustc-key-toggle{opacity:1}'
+            + '@media (hover:none){.ustc-key-row .ustc-key-toggle{opacity:.9}}'),
           h('div', { style: tableStyle },
             h('div', { style: STYLE.legendRow },
               h('div', { key: 'corner' }),

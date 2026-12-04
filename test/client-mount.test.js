@@ -125,3 +125,12 @@ test('the card never renders a raw i18n key in either language', () => {
     assert.ok(hits !== null && hits.length >= 2, key + ' must exist in both dictionaries, found ' + (hits === null ? 0 : hits.length))
   }
 })
+
+test('the card mounts the block control and the hover stylesheet', async () => {
+  // 3.6.0 shipped a hover button that never rendered: the ring-passing call site did not match,
+  // so the state stayed undefined. The control is now always in the markup and CSS reveals it.
+  const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  assert.equal(source.includes("className: 'ustc-key-toggle'"), true, 'the toggle button must be rendered unconditionally')
+  assert.equal(source.includes('.ustc-key-row:hover .ustc-key-toggle'), true, 'hover must reveal it through CSS')
+  assert.equal(source.includes('hoveredKey'), false, 'no React hover state to thread through call sites')
+})
