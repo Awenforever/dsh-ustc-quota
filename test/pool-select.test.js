@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { pickPoolKey, nextSelectionFor, usable, FAILURE_GRACE_MS } from '../index.js'
+import { pickPoolKey, nextSelectionFor, usable, mustRotateDefault, FAILURE_GRACE_MS, WALL_RATIO } from '../index.js'
 
 const key = (provider, ratios, blocked = false) => ({
   provider,
@@ -78,7 +78,7 @@ test('the default key is not rotated while it is healthy and far from the wall',
   // for no reason. The default may move only when it has to.
   const { UpdateService } = await import('../index.js').catch(() => ({}))
   const source = (await import('node:fs')).readFileSync(new URL('../index.js', import.meta.url), 'utf8')
-  assert.equal(source.includes('const mustMove = !currentUsable'), true, 'rotation must be threshold driven')
+  assert.equal(source.includes('const mustMove = mustRotateDefault(currentEntry, vanished)'), true, 'rotation must be threshold driven')
   assert.equal(source.includes("reason: mustMove ? pick.reason : 'hold'"), true, 'a held default must say so')
 })
 
@@ -109,4 +109,27 @@ test('a blocked key is unusable immediately, with no grace', () => {
   keys[0].enabled = false
   assert.equal(usable(keys[0]), false, 'an explicit block takes effect at once')
   assert.equal(pickPoolKey(keys, 'session-3').provider, 'ustc-b')
+})
+
+test('the default is the user\'s below the wall', () => {
+  // Requirement: below 90% the default key is whatever the user last selected. The pool must
+  // not rewrite it to chase load, or "new conversations inherit my last choice" stops being true.
+  const healthy = { provider: 'ustc-a', ok: true, windows: [{ ratio: 0.16 }, { ratio: 0.33 }] }
+  assert.equal(mustRotateDefault(healthy, false), false, 'a healthy default below the wall must be left alone')
+  const nearlyFull = { provider: 'ustc-a', ok: true, windows: [{ ratio: 0.5 }, { ratio: WALL_RATIO }] }
+  assert.equal(mustRotateDefault(nearlyFull, false), true, 'reaching the wall justifies a move')
+  const justBelow = { provider: 'ustc-a', ok: true, windows: [{ ratio: WALL_RATIO - 0.01 }] }
+  assert.equal(mustRotateDefault(justBelow, false), false, 'just below the wall is still the user\'s')
+})
+
+test('the default moves when the key cannot serve', () => {
+  const blocked = { provider: 'ustc-a', ok: true, enabled: false, windows: [{ ratio: 0.1 }] }
+  assert.equal(mustRotateDefault(blocked, false), true, 'a blocked default cannot serve')
+  const gone = { provider: 'ustc-a', ok: true, windows: [{ ratio: 0.1 }] }
+  assert.equal(mustRotateDefault(gone, true), true, 'a vanished provider row cannot serve')
+  const fresh = { provider: 'ustc-a', ok: false, failingMs: 1000, windows: [{ ratio: 0.1 }] }
+  assert.equal(mustRotateDefault(fresh, false), false, 'one slow poll is not a reason to move')
+  const dead = { provider: 'ustc-a', ok: false, failingMs: FAILURE_GRACE_MS + 1, windows: [{ ratio: 0.1 }] }
+  assert.equal(mustRotateDefault(dead, false), true, 'a persisted failure is')
+  assert.equal(mustRotateDefault(undefined, false), true, 'a missing default must be seeded')
 })

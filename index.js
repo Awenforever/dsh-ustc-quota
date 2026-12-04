@@ -137,6 +137,23 @@ export function failingFor(providerId, now) {
   return since === undefined ? 0 : Math.max(0, now - since)
 }
 
+/**
+ * Whether the pool may move the agent default.
+ *
+ * Below the wall the default belongs to the user: it is whatever they last selected, and new
+ * conversations inherit it. Rewriting it to chase load would break that, so only two safety
+ * cases qualify -- the key reached the wall, or it can no longer serve at all.
+ */
+export function mustRotateDefault(currentEntry, vanished) {
+  if (vanished === true) return true
+  // No default at all (first run): the pool has to seed one, or new conversations have none.
+  if (currentEntry === undefined || currentEntry === null) return true
+  const worst = Math.max(0, ...(Array.isArray(currentEntry.windows) ? currentEntry.windows : [])
+    .map((window) => (window && typeof window.ratio === 'number' ? window.ratio : 0)), 0)
+  if (worst >= WALL_RATIO) return true
+  return !usable(currentEntry)
+}
+
 /** Whether a row may still be used: a fresh failure is tolerated, a persisted one is not. */
 export function usable(entry) {
   if (!entry || typeof entry !== 'object') return false
@@ -291,7 +308,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.7.4';
+const PLUGIN_VERSION = '3.7.5';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -770,10 +787,7 @@ export function apply(ctx, config) {
         ? null
         : Math.max(0, ...(Array.isArray(currentEntry.windows) ? currentEntry.windows : [])
           .map((window) => (window && typeof window.ratio === 'number' ? window.ratio : 0)), 0)
-      const currentUsable = currentEntry !== undefined
-        && usable(currentEntry)
-        && !vanished
-      const mustMove = !currentUsable || (currentWorst !== null && currentWorst >= WALL_RATIO)
+      const mustMove = mustRotateDefault(currentEntry, vanished)
       const changed = mustMove && composed.provider !== pick.provider
       let error = null
       if (changed) {
