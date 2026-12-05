@@ -454,3 +454,14 @@ test('the enable route blocks and unblocks a key without deleting it', async (t)
   // the row must still exist either way: blocking is not deleting
   assert.equal(providers.some((p) => p.id === 'ustc-k'), true, 'the provider row must survive a block')
 })
+
+test('update/apply refuses a write that does not declare JSON', async (t) => {
+  // These three routes used to call guardRequest alone, which checked the origin but skipped
+  // the host fence and the strict JSON gate. They now share `guarded` with the pool routes.
+  const { routes } = await mount(t, { keys: [{ id: 'a', label: 'a', credential: 'USTC_POOL_A_API_KEY' }] })
+  const route = routes.get('/plugins/dsh-ustc-quota/update/apply')
+  assert.ok(route !== undefined, 'the apply route must be registered')
+  const reply = await call({ handler: route.handler, method: 'POST', url: '/plugins/dsh-ustc-quota/update/apply', body: '', headers: { 'content-type': 'text/plain' } })
+  assert.equal(reply.status, 415, 'a non-JSON write must be refused: ' + reply.body)
+  assert.match(reply.body, /json-required/)
+})

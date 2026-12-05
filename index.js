@@ -308,7 +308,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.7.5';
+const PLUGIN_VERSION = '3.7.6';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1406,34 +1406,25 @@ export function apply(ctx, config) {
   const MIGRATE_PROOF_TTL_MS = 10 * 60 * 1000
   let migrateProof = null;
 
+  // All three go through the same guard as the pool routes. They used to call `guardRequest`
+  // alone, which checked the origin but skipped the host's connection fence and the strict
+  // JSON gate, so they were the weakest write surface in the plugin.
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: ROUTE_PATH,
-    handler: (request, response) => {
-      const reason = guardRequest(request)
-      if (reason !== null) { rejectGuard(response, reason); return }
-      return handleSnapshot(ctx, reader, request, response)
-    },
+    handler: guarded((request, response) => handleSnapshot(ctx, reader, request, response), ['GET', 'HEAD']),
   }), 'dsh-ustc-quota: snapshot route');
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: UPDATE_PATH,
-    handler: (request, response) => {
-      const reason = guardRequest(request)
-      if (reason !== null) { rejectGuard(response, reason); return }
-      return handleUpdateCheck(ctx, updates, updateTokens, request, response)
-    },
+    handler: guarded((request, response) => handleUpdateCheck(ctx, updates, updateTokens, request, response), ['GET', 'HEAD']),
   }), 'dsh-ustc-quota: update check route');
 
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: UPDATE_APPLY_PATH,
-    handler: (request, response) => {
-      const reason = guardRequest(request)
-      if (reason !== null) { rejectGuard(response, reason); return }
-      return handleUpdateApply(ctx, updates, updateTokens, request, response)
-    },
+    handler: guarded((request, response) => handleUpdateApply(ctx, updates, updateTokens, request, response), ['POST']),
   }), 'dsh-ustc-quota: update apply route');
 }
 
