@@ -58,7 +58,7 @@ window.__ModuleLoader__.load({
     }
     /** The last snapshot any card instance painted; survives a remount. */
     let lastSnapshotBody = null
-    const CLIENT_VERSION = '3.7.6';
+    const CLIENT_VERSION = '3.8.0';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -296,6 +296,7 @@ window.__ModuleLoader__.load({
       staleData: '数据可能已过期',
       limited: '已达限额',
       quotaUnknown: '额度未知',
+      rateLimited: '被限流（请求数），暂时不可用',
       blockKey: '屏蔽这个 key',
       unblockKey: '恢复这个 key',
     concurrencyPressure: '并发',
@@ -374,6 +375,7 @@ window.__ModuleLoader__.load({
       stale: 'last check',
       limited: 'limit reached',
       quotaUnknown: 'Quota unknown',
+      rateLimited: 'Rate limited (requests) — temporarily unusable',
       blockKey: 'Block this key',
       unblockKey: 'Unblock this key',
     concurrencyPressure: 'Concurrency',
@@ -1822,7 +1824,9 @@ function formatCountdown(iso, now) {
         const keyError = key.ok === false ? errorText(key.error, key.errorDetail) : null;
         const issue = blocked === true
           ? null
-          : (keyError || (limited ? t('limited') : (key.quotaKnown === false ? t('quotaUnknown') : null)));
+          : (key.rateLimited === true
+            ? t('rateLimited')
+            : (keyError || (limited ? t('limited') : (key.quotaKnown === false ? t('quotaUnknown') : null))));
         const poolState = typeof pressureOf === 'function' ? pressureOf(key.provider) : null;
         const pressureColor = poolPressureColor(poolState);
         const pressureTitle = poolPressureTitle(poolState, t);

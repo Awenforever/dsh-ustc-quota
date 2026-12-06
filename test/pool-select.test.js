@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { pickPoolKey, nextSelectionFor, usable, mustRotateDefault, FAILURE_GRACE_MS, WALL_RATIO } from '../index.js'
+import { pickPoolKey, nextSelectionFor, usable, mustRotateDefault, FAILURE_GRACE_MS, WALL_RATIO, isRateLimitMessage, parseRateLimitReset, rateLimitedFor } from '../index.js'
 
 const key = (provider, ratios, blocked = false) => ({
   provider,
@@ -132,4 +132,43 @@ test('the default moves when the key cannot serve', () => {
   const dead = { provider: 'ustc-a', ok: false, failingMs: FAILURE_GRACE_MS + 1, windows: [{ ratio: 0.1 }] }
   assert.equal(mustRotateDefault(dead, false), true, 'a persisted failure is')
   assert.equal(mustRotateDefault(undefined, false), true, 'a missing default must be seeded')
+})
+
+test('a new conversation is balanced, an existing one sticks', () => {
+  // Requirement (2026-12-06): a new conversation has no context to keep warm, so it must take
+  // an idle key instead of inheriting the default. Auto review sends one extra request per tool
+  // call on that same key, which is how a key at 12% budget hit its 20-request limit.
+  const keys = [key('ustc-default', [0.3, 0.3]), key('ustc-idle', [0.01, 0.01])]
+  const fresh = nextSelectionFor({ provider: 'ustc-default', model: 'm' }, keys, 'session-new', { allowed: new Set(['ustc-default', 'ustc-idle']), fresh: true })
+  assert.equal(fresh.changed, true, 'a first step must be allocated: ' + JSON.stringify(fresh))
+  assert.equal(fresh.provider, 'ustc-idle', 'and it must take the idle key')
+  const later = nextSelectionFor({ provider: 'ustc-idle', model: 'm' }, keys, 'session-new', { allowed: new Set(['ustc-default', 'ustc-idle']) })
+  assert.equal(later.changed, false, 'once it is running it keeps its key: ' + JSON.stringify(later))
+})
+
+test('a subagent is still balanced like a new conversation', () => {
+  const keys = [key('ustc-default', [0.3, 0.3]), key('ustc-idle', [0.01, 0.01])]
+  const delegated = nextSelectionFor({ provider: 'ustc-default', model: 'm' }, keys, 'child-1', { allowed: new Set(['ustc-default', 'ustc-idle']), delegated: true })
+  assert.equal(delegated.provider, 'ustc-idle', JSON.stringify(delegated))
+})
+
+test('a rate-limited key is unusable however empty its token budget', () => {
+  const entry = { provider: 'ustc-a', ok: true, windows: [{ ratio: 0.12 }] }
+  assert.equal(usable(entry), true)
+  assert.equal(usable({ ...entry, rateLimited: true }), false, '429 means unusable now')
+  // and a conversation on it moves on the next step
+  const keys = [{ ...entry, rateLimited: true }, key('ustc-b', [0.5, 0.5])]
+  const move = nextSelectionFor({ provider: 'ustc-a', model: 'm' }, keys, 'session-x', { allowed: new Set(['ustc-a', 'ustc-b']) })
+  assert.equal(move.provider, 'ustc-b', JSON.stringify(move))
+})
+
+test('the 429 message the gateway actually sent is recognised', () => {
+  const message = '429: Rate limit exceeded for api_key d2de7f3f1d00; Limit type: requests. Current limit: 20, Remaining: 0. Limit resets at: 2026-12-06 03:40:43 UTC'
+  assert.equal(isRateLimitMessage(message), true)
+  const now = Date.UTC(2026, 11, 6, 3, 30, 0)
+  const until = parseRateLimitReset(message, now)
+  assert.equal(until, Date.UTC(2026, 11, 6, 3, 40, 43), 'the reset instant must be honoured')
+  assert.equal(isRateLimitMessage('connection reset'), false)
+  // an unparsable reset falls back to a short cooldown rather than a permanent block
+  assert.equal(parseRateLimitReset('429 rate limit', now) - now, 60_000)
 })

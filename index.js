@@ -75,6 +75,9 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
   if (current === null || typeof current !== 'object') return null
   const allowed = options.allowed === undefined ? null : options.allowed
   const delegated = options.delegated === true
+  // A conversation's first step is a fresh allocation: there is no prompt cache to protect yet,
+  // so it must go to the least loaded key instead of inheriting whatever default the host set.
+  const fresh = options.fresh === true
   // A provider this process confirmed as pool-owned stays migratable after its row disappears:
   // otherwise deleting a key strands every conversation still selected on it.
   const previouslyPooled = options.previouslyPooled instanceof Set && options.previouslyPooled.has(current.provider)
@@ -96,7 +99,7 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
   // cache-affinity preference, not a promise to keep using a broken key.
   // `usable` tolerates a fresh failure: one slow poll must not move a conversation.
   const healthy = held !== undefined && usable(held)
-  if (!delegated && healthy && worst < WALL_RATIO) {
+  if (!delegated && !fresh && healthy && worst < WALL_RATIO) {
     // Respect the key this conversation is already on: a manual choice must survive, and a
     // healthy key must not be abandoned just because another one is quieter.
     if (typeof sessionId === 'string') setSticky(sessionId, current.provider)
@@ -128,6 +131,47 @@ export const WALL_RATIO = 0.9
  */
 export const FAILURE_GRACE_MS = 120_000
 
+/**
+ * Providers that recently answered 429 (request-rate limit).
+ *
+ * The card shows token budgets, but the gateway also caps requests per window (observed:
+ * "Limit type: requests. Current limit: 20"). A key can sit at 12% of its budget and still be
+ * unusable, so the pool has to learn this from a failed turn and steer away from that key.
+ */
+const rateLimitedUntil = new Map()
+
+/** Whether a failure message is a request-rate rejection. */
+export function isRateLimitMessage(message) {
+  return /\b429\b|rate limit/i.test(String(message || ''))
+}
+
+/** Reset instant parsed from the gateway text, clamped to a sane window. */
+export function parseRateLimitReset(message, now) {
+  const m = /Limit resets at:\s*(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})\s*UTC/.exec(String(message || ''))
+  if (m !== null) {
+    const at = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]))
+    if (Number.isFinite(at)) return Math.min(at, now + 15 * 60_000)
+  }
+  return now + 60_000
+}
+
+/** Remember a rate limit for one provider (never shortens an existing window). */
+function noteRateLimit(providerId, message, now) {
+  if (typeof providerId !== 'string' || providerId === '') return
+  if (!isRateLimitMessage(message)) return
+  const until = parseRateLimitReset(message, now)
+  const current = rateLimitedUntil.get(providerId) ?? 0
+  if (until > current) rateLimitedUntil.set(providerId, until)
+}
+
+/** Remaining cooldown for a provider, in ms (0 when it is not limited). */
+export function rateLimitedFor(providerId, now) {
+  const until = rateLimitedUntil.get(providerId)
+  if (until === undefined) return 0
+  if (now >= until) { rateLimitedUntil.delete(providerId); return 0 }
+  return until - now
+}
+
 /** When each provider started failing, so a grace period can be measured. */
 const firstFailureAt = new Map()
 
@@ -158,6 +202,8 @@ export function mustRotateDefault(currentEntry, vanished) {
 export function usable(entry) {
   if (!entry || typeof entry !== 'object') return false
   if (entry.blocked === true || entry.enabled === false) return false
+  // A key the gateway is rejecting for request rate cannot serve, however empty its budget.
+  if (entry.rateLimited === true) return false
   if (entry.ok !== false) return true
   return (entry.failingMs || 0) < FAILURE_GRACE_MS
 }
@@ -308,7 +354,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.7.6';
+const PLUGIN_VERSION = '3.8.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -457,7 +503,9 @@ export function apply(ctx, config) {
     // Declared in the handler scope on purpose: the generator returned below is created outside
     // the try block, so a `const` declared inside it would be invisible there (ReferenceError).
     let callSession = null
+    let callProvider = null
     try {
+      callProvider = options && typeof options.provider === 'string' ? options.provider : null
       // A failed call is remembered per session: the probe must not read "a call happened" as
       // "the call succeeded".
       callSession = options && typeof options.sessionId === 'string' ? options.sessionId : null
@@ -497,11 +545,15 @@ export function apply(ctx, config) {
                   sessionId: session,
                   error: String((chunk.reason.failure && chunk.reason.failure.message) || chunk.reason.kind).slice(0, 120),
                 }
+                // Auto review sends one extra request per tool call, so a key can be rejected for
+                // request rate while its token budget still looks empty. Learn it from the failure.
+                noteRateLimit(callProvider, lastTurnError.error, Date.now())
               }
               yield chunk
             }
           } catch (error) {
             lastTurnError = { sessionId: session, error: String(error && (error.message || error)).slice(0, 120) }
+            noteRateLimit(callProvider, lastTurnError.error, Date.now())
             if (typeof session === 'string') lastTurnErrorBySession.set(session, lastTurnError)
             throw error
           }
@@ -704,9 +756,12 @@ export function apply(ctx, config) {
       const sessionId = agent && agent.session && typeof agent.session.id === 'string' ? agent.session.id : null
       const allowed = poolProviders()
       const depth = agent && agent.options && Number.isFinite(agent.options.subagentDepth) ? agent.options.subagentDepth : 0
+      // Step 1 is a new conversation (or a child's first step): allocate, do not inherit.
+      const firstStep = Number.isFinite(step) && step <= 1
       const decision = nextSelectionFor(current, poolSnapshot === null ? [] : poolSnapshot.keys, sessionId, {
         allowed,
         delegated: depth > 0,
+        fresh: firstStep,
         previouslyPooled: poolOwnedEver,
       })
       if (decision !== null) {
@@ -1638,8 +1693,14 @@ export function createReader(ctx, settings, poolKeySource = null) {
         ? { ...provider, enabled: blockState.get(provider.provider) }
         : provider)));
 
-    const keys = await Promise.all(providersNow.map((provider) =>
+    let keys = await Promise.all(providersNow.map((provider) =>
       readProvider(ctx, settings, provider, cache, force, now, defaultProvider)));
+    // A rate-limited key serves nobody: mark it so selection skips it and the card explains why.
+    const limitNow = Date.now();
+    keys = keys.map((key) => {
+      const remaining = rateLimitedFor(key.provider, limitNow);
+      return remaining > 0 ? { ...key, rateLimited: true, rateLimitedMs: remaining } : key;
+    });
 
     const anyResetting = keys.some((key) =>
       Array.isArray(key.windows) && key.windows.some((window) => window.state === 'resetting'));
