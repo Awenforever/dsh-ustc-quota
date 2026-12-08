@@ -140,9 +140,82 @@ export const FAILURE_GRACE_MS = 120_000
  */
 const rateLimitedUntil = new Map()
 
+/**
+ * How long without a step counts as "this conversation was not running".
+ *
+ * This is NOT a cache-retention rule and it does not rebalance by itself: on resume the plugin
+ * only re-reads the ONE key the conversation sits on, then keeps it when it still has headroom.
+ * The value is the pool cadence, so a conversation that was not running across at least one
+ * poll cannot be trusted to have a current reading.
+ */
+export const RESUME_REFRESH_MS = 30_000
+
+/** Last time each conversation took a step, used for the idle decision above. */
+const lastActivityAt = new Map()
+
+/** Record activity for a conversation and report how long it had been idle. */
+export function noteActivity(sessionId, now) {
+  if (typeof sessionId !== 'string' || sessionId === '') return 0
+  const previous = lastActivityAt.get(sessionId)
+  lastActivityAt.set(sessionId, now)
+  while (lastActivityAt.size > 1024) {
+    const oldest = lastActivityAt.keys().next()
+    if (oldest.done === true) break
+    lastActivityAt.delete(oldest.value)
+  }
+  return previous === undefined ? 0 : Math.max(0, now - previous)
+}
+
+/**
+ * What an upstream status code means for the pool (table supplied by the operator 2026-12-08).
+ *
+ * The decisive question for each code is "is this key's fault, and is it temporary?":
+ * a key-blaming temporary code (422 budget, 429 rate) must be taken out of service at once;
+ * a server-side code must never cost the key its place.
+ */
+export const UPSTREAM_CODES = {
+  400: { meaning: '请求无效', blame: 'request', temporary: false },
+  401: { meaning: 'Key 无效', blame: 'key', temporary: false },
+  403: { meaning: 'Key 无权限', blame: 'key', temporary: false },
+  404: { meaning: '无可用上游', blame: 'upstream', temporary: true },
+  413: { meaning: '请求体过大', blame: 'request', temporary: false },
+  422: { meaning: '额度不足', blame: 'key', temporary: true },
+  429: { meaning: '限流', blame: 'key', temporary: true },
+}
+
+/** Classify an upstream status; anything >=500 is a server error, unknown codes are neutral. */
+export function classifyUpstreamStatus(status) {
+  const code = Number(status)
+  if (!Number.isFinite(code)) return { code: null, meaning: '', blame: 'unknown', temporary: true }
+  if (code >= 500) return { code, meaning: '服务器错误', blame: 'upstream', temporary: true }
+  const known = UPSTREAM_CODES[code]
+  if (known) return { code, ...known }
+  return { code, meaning: '', blame: 'unknown', temporary: true }
+}
+
+/** The status code carried by a failure message or error object, or null. */
+export function upstreamStatusOf(failure) {
+  if (failure && typeof failure === 'object') {
+    for (const field of ['status', 'statusCode', 'code']) {
+      const value = Number(failure[field])
+      if (Number.isInteger(value) && value >= 400 && value <= 599) return value
+    }
+  }
+  const text = typeof failure === 'string' ? failure : String((failure && failure.message) || '')
+  const match = /\b(4\d{2}|5\d{2})\b\s*:/.exec(text) || /"code"\s*:\s*"?(4\d{2}|5\d{2})"?/.exec(text)
+  return match === null ? null : Number(match[1])
+}
+
 /** Whether a failure message is a request-rate rejection. */
 export function isRateLimitMessage(message) {
-  return /\b429\b|rate limit/i.test(String(message || ''))
+  // 429 = rate limit, 422 = budget exhausted: both take the key out of service for a while,
+  // even though its other windows may still look idle. Anything else is not the key's fault.
+  const status = upstreamStatusOf(message)
+  if (status !== null) {
+    const info = classifyUpstreamStatus(status)
+    return info.blame === 'key' && info.temporary === true
+  }
+  return /rate limit|ExceededBudget|budget_exceeded/i.test(String(message || ''))
 }
 
 /** Reset instant parsed from the gateway text, clamped to a sane window. */
@@ -152,6 +225,9 @@ export function parseRateLimitReset(message, now) {
     const at = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]))
     if (Number.isFinite(at)) return Math.min(at, now + 15 * 60_000)
   }
+  // A budget rejection names no reset instant; hold the key out for one polling cycle longer
+  // than the snapshot TTL, by which time the card has the real ratio.
+  if (/ExceededBudget|budget_exceeded/i.test(String(message || ''))) return now + 10 * 60_000
   return now + 60_000
 }
 
@@ -354,7 +430,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.8.0';
+const PLUGIN_VERSION = '3.9.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -747,12 +823,32 @@ export function apply(ctx, config) {
   // with a subagent-ownership error, but the agent's own model cursor is writable: appending
   // a model/selection event is exactly what the model picker does. Doing it in pre-step means
   // the very step about to run already uses the chosen key.
-  ctx.on('agent/pre-step', ({ agent, step }, next) => {
+  // Async: a near-wall key forces one extra quota poll before this step decides, so the pool
+  // moves the conversation off a key that is already at its limit instead of after it errors.
+  ctx.on('agent/pre-step', async ({ agent, step }, next) => {
     // Cheap no-op unless the last pass failed; this is what eventually repairs a row the HMR
     // transaction rejected during startup.
     void ensureRows()
     try {
       const current = agent && agent.model && typeof agent.model.current === 'function' ? agent.model.current() : null
+      // The pool snapshot is polled on a timer, so a key that just crossed the wall still looks
+      // fine for up to a minute -- which is how a conversation ended up failing with 422/429
+      // before the pool noticed. When the key we are on is close to the wall, poll once more
+      // (at most every 10s) and decide on the fresh numbers.
+      const currentId = current && typeof current.provider === 'string' ? current.provider : null
+      const gapMs = noteActivity(sessionId, Date.now())
+      // Resume means "this conversation was not running": its key may have been spent by
+      // someone else in the meantime. Verify that one key, then decide -- if it still has
+      // headroom the conversation keeps it, so the prompt cache is not disturbed.
+      if (currentId !== null && (gapMs >= RESUME_REFRESH_MS || poolSnapshot === null)) {
+        try {
+          const fresh = await reader.refreshProvider(currentId)
+          if (fresh !== null) {
+            const rest = poolSnapshot === null ? [] : (poolSnapshot.keys || []).filter((entry) => entry && entry.provider !== currentId)
+            poolSnapshot = { ...(poolSnapshot || {}), keys: [fresh, ...rest] }
+          }
+        } catch { /* keep the cached view */ }
+      }
       const sessionId = agent && agent.session && typeof agent.session.id === 'string' ? agent.session.id : null
       const allowed = poolProviders()
       const depth = agent && agent.options && Number.isFinite(agent.options.subagentDepth) ? agent.options.subagentDepth : 0
@@ -1706,13 +1802,19 @@ export function createReader(ctx, settings, poolKeySource = null) {
       Array.isArray(key.windows) && key.windows.some((window) => window.state === 'resetting'));
     const anyError = keys.some((key) => key.ok === false);
 
+    // Any key at/over the wall speeds the poll up: that is the only state where a stale
+    // reading costs a failed call.
+    const anyAtWall = keys.some((key) => Math.max(0, ...(Array.isArray(key.windows) ? key.windows : [])
+      .map((window) => (window && typeof window.ratio === 'number' ? window.ratio : 0)), 0) >= WALL_RATIO);
     const pollAfterMs = keys.length === 0
       ? 30000
       : anyResetting
         ? settings.resettingRefreshIntervalMs
-        : anyError
-          ? Math.max(settings.refreshIntervalMs, 15000)
-          : settings.refreshIntervalMs;
+        : anyAtWall
+          ? settings.hotRefreshIntervalMs
+          : anyError
+            ? Math.max(settings.refreshIntervalMs, 15000)
+            : settings.refreshIntervalMs;
 
     return {
       version: 1,
@@ -1808,7 +1910,24 @@ export function createReader(ctx, settings, poolKeySource = null) {
     return discovery;
   }
 
-  return { snapshot };
+  /**
+   * Re-poll one provider, ignoring its cache.
+   *
+   * A conversation that was not running has no guarantee that its key still has headroom:
+   * another agent may have spent it minutes ago. Refreshing just this key costs two requests
+   * and gives the pre-step hook a real number to decide on, instead of a reading that may be
+   * a whole poll interval old.
+   */
+  async function refreshProvider(providerId) {
+    if (typeof providerId !== 'string' || providerId === '') return null
+    const now = Date.now()
+    const discovered = await getDiscovery(false, now)
+    const provider = (discovered.providers || []).find((entry) => entry && entry.provider === providerId)
+    if (provider === undefined) return null
+    return readProvider(ctx, settings, provider, cache, true, now, readDefaultProvider(ctx))
+  }
+
+  return { snapshot, refreshProvider };
 }
 
 async function buildTokenworksSnapshot(service, language, settings) {

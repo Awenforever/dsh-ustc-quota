@@ -444,7 +444,10 @@ export function normalizeConfig(raw) {
   return {
     baseURLs,
     providers,
-    refreshIntervalMs: clampInt(source.refreshIntervalMs, 10000, 5000, 120000),
+    // Baseline cadence: 30s. It only tightens to 10s while some key is at/over the wall,
+    // because a calm pool does not need five keys polled six times a minute.
+    refreshIntervalMs: clampInt(source.refreshIntervalMs, 30000, 5000, 120000),
+    hotRefreshIntervalMs: clampInt(source.hotRefreshIntervalMs, 10000, 5000, 60000),
     resettingRefreshIntervalMs: clampInt(source.resettingRefreshIntervalMs, 8000, 5000, 60000),
     requestTimeoutMs: clampInt(source.requestTimeoutMs, 8000, 2000, 30000),
     cacheTtlMs: clampInt(source.cacheTtlMs, 8000, 1000, 60000),

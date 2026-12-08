@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { pickPoolKey, nextSelectionFor, usable, mustRotateDefault, FAILURE_GRACE_MS, WALL_RATIO, isRateLimitMessage, parseRateLimitReset, rateLimitedFor } from '../index.js'
+import { pickPoolKey, nextSelectionFor, usable, mustRotateDefault, FAILURE_GRACE_MS, WALL_RATIO, isRateLimitMessage, parseRateLimitReset, rateLimitedFor, classifyUpstreamStatus, upstreamStatusOf, RESUME_REFRESH_MS } from '../index.js'
 
 const key = (provider, ratios, blocked = false) => ({
   provider,
@@ -135,15 +135,39 @@ test('the default moves when the key cannot serve', () => {
 })
 
 test('a new conversation is balanced, an existing one sticks', () => {
-  // Requirement (2026-12-06): a new conversation has no context to keep warm, so it must take
-  // an idle key instead of inheriting the default. Auto review sends one extra request per tool
-  // call on that same key, which is how a key at 12% budget hit its 20-request limit.
+  // A first step has no prompt cache to protect, so it takes the least loaded key.
   const keys = [key('ustc-default', [0.3, 0.3]), key('ustc-idle', [0.01, 0.01])]
   const fresh = nextSelectionFor({ provider: 'ustc-default', model: 'm' }, keys, 'session-new', { allowed: new Set(['ustc-default', 'ustc-idle']), fresh: true })
   assert.equal(fresh.changed, true, 'a first step must be allocated: ' + JSON.stringify(fresh))
   assert.equal(fresh.provider, 'ustc-idle', 'and it must take the idle key')
   const later = nextSelectionFor({ provider: 'ustc-idle', model: 'm' }, keys, 'session-new', { allowed: new Set(['ustc-default', 'ustc-idle']) })
   assert.equal(later.changed, false, 'once it is running it keeps its key: ' + JSON.stringify(later))
+})
+
+test('the upstream status table decides who is to blame', () => {
+  // Table supplied by the operator 2026-12-08.
+  assert.deepEqual(classifyUpstreamStatus(422), { code: 422, meaning: '额度不足', blame: 'key', temporary: true })
+  assert.deepEqual(classifyUpstreamStatus(429), { code: 429, meaning: '限流', blame: 'key', temporary: true })
+  assert.equal(classifyUpstreamStatus(401).blame, 'key', '401 is the key being invalid')
+  assert.equal(classifyUpstreamStatus(401).temporary, false, 'and it is not a temporary condition')
+  assert.equal(classifyUpstreamStatus(403).blame, 'key')
+  assert.equal(classifyUpstreamStatus(404).blame, 'upstream', 'no upstream is not this key\'s fault')
+  assert.equal(classifyUpstreamStatus(500).blame, 'upstream')
+  assert.equal(classifyUpstreamStatus(503).meaning, '服务器错误')
+  assert.equal(classifyUpstreamStatus(400).blame, 'request')
+  assert.equal(classifyUpstreamStatus(413).blame, 'request')
+  // the real message the gateway sent
+  const message = '422: {"message":"ExceededBudget: Key over 3h budget. Spend=$31.8460, Limit=$30.00","type":"budget_exceeded","param":null,"code":"422"}'
+  assert.equal(upstreamStatusOf(message), 422)
+  assert.equal(isRateLimitMessage(message), true, '422 takes the key out of service')
+  assert.equal(isRateLimitMessage('500: upstream exploded'), false, 'a server error must not cost the key')
+  assert.equal(isRateLimitMessage('429: Rate limit exceeded'), true)
+})
+
+test('resume counts as a resume only after a full poll interval', () => {
+  // The plugin re-reads the conversation's own key at resume; it does not rebalance just for
+  // being idle. The threshold is the poll cadence, not a cache lifetime.
+  assert.equal(RESUME_REFRESH_MS, 30_000)
 })
 
 test('a subagent is still balanced like a new conversation', () => {
