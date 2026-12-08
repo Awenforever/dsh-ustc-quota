@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { pickPoolKey, nextSelectionFor, usable, mustRotateDefault, FAILURE_GRACE_MS, WALL_RATIO, isRateLimitMessage, parseRateLimitReset, rateLimitedFor, classifyUpstreamStatus, upstreamStatusOf, RESUME_REFRESH_MS } from '../index.js'
+import { pickPoolKey, nextSelectionFor, usable, mustRotateDefault, FAILURE_GRACE_MS, WALL_RATIO, isRateLimitMessage, parseRateLimitReset, rateLimitedFor, classifyUpstreamStatus, upstreamStatusOf, RESUME_REFRESH_MS, budgetHoldUntil } from '../index.js'
 
 const key = (provider, ratios, blocked = false) => ({
   provider,
@@ -195,4 +195,23 @@ test('the 429 message the gateway actually sent is recognised', () => {
   assert.equal(isRateLimitMessage('connection reset'), false)
   // an unparsable reset falls back to a short cooldown rather than a permanent block
   assert.equal(parseRateLimitReset('429 rate limit', now) - now, 60_000)
+})
+
+test('a spent-window hold ends when that window resets, not after a fixed guess', () => {
+  // The operator's question (2026-12-08): is a fixed 10-minute cooldown reasonable? It is not.
+  // Hold until the spent window resets: a shorter window must not be punished longer, and a
+  // longer one must not be retried early.
+  const now = Date.UTC(2026, 11, 8, 10, 0, 0)
+  const soon = new Date(now + 5 * 60_000).toISOString()
+  const far = new Date(now + 90 * 60_000).toISOString()
+  const shortWindow = { windows: [{ id: '3h', ratio: 1.06, resetAt: soon }] }
+  assert.equal(budgetHoldUntil(shortWindow, now), Date.parse(soon) + 2_000, 'a window resetting in 5 min must release in 5 min')
+  const longWindow = { windows: [{ id: '3h', ratio: 1.06, resetAt: far }] }
+  assert.equal(budgetHoldUntil(longWindow, now), Date.parse(far) + 2_000, 'a window resetting in 90 min must not be retried at 10')
+  // The tightest spent window decides: an idle 12h window must not extend the hold.
+  const mixed = { windows: [{ id: '3h', ratio: 1.06, resetAt: soon }, { id: '12h', ratio: 0.45, resetAt: far }] }
+  assert.equal(budgetHoldUntil(mixed, now), Date.parse(soon) + 2_000)
+  // No usable reset information: fall back to ONE poll-scale hold, never a multi-minute guess.
+  assert.equal(budgetHoldUntil({ windows: [] }, now), now + 60_000)
+  assert.equal(budgetHoldUntil(null, now), now + 60_000)
 })

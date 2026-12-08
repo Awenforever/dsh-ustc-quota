@@ -225,17 +225,40 @@ export function parseRateLimitReset(message, now) {
     const at = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]))
     if (Number.isFinite(at)) return Math.min(at, now + 15 * 60_000)
   }
-  // A budget rejection names no reset instant; hold the key out for one polling cycle longer
-  // than the snapshot TTL, by which time the card has the real ratio.
-  if (/ExceededBudget|budget_exceeded/i.test(String(message || ''))) return now + 10 * 60_000
+  // No reset instant in the text. Hold for two poll cycles only: by then a fresh reading
+  // exists and the quota windows take over the decision. Never a fixed multi-minute guess.
   return now + 60_000
 }
 
+/**
+ * How long to hold a key whose window is spent.
+ *
+ * A 422 names no reset instant, so the honest answer comes from the quota reading we already
+ * hold: the window that is at/over its limit says exactly when it resets. A blind fixed
+ * cooldown either wastes a healthy key (window already reset) or retries too early and fails
+ * another turn.
+ */
+export function budgetHoldUntil(entry, now, fallbackMs = 60_000) {
+  const windows = Array.isArray(entry && entry.windows) ? entry.windows : []
+  let latest = null
+  for (const window of windows) {
+    if (!window || typeof window !== 'object') continue
+    const ratio = typeof window.ratio === 'number' ? window.ratio : null
+    const spent = window.blocked === true || (ratio !== null && ratio >= 1)
+    if (!spent || typeof window.resetAt !== 'string') continue
+    const at = Date.parse(window.resetAt)
+    if (!Number.isFinite(at)) continue
+    if (latest === null || at > latest) latest = at
+  }
+  // +2s so the reset has actually taken effect upstream when we retry.
+  return latest === null ? now + fallbackMs : Math.max(now + 1_000, latest + 2_000)
+}
+
 /** Remember a rate limit for one provider (never shortens an existing window). */
-function noteRateLimit(providerId, message, now) {
+function noteRateLimit(providerId, message, now, explicitUntil = null) {
   if (typeof providerId !== 'string' || providerId === '') return
   if (!isRateLimitMessage(message)) return
-  const until = parseRateLimitReset(message, now)
+  const until = Number.isFinite(explicitUntil) ? explicitUntil : parseRateLimitReset(message, now)
   const current = rateLimitedUntil.get(providerId) ?? 0
   if (until > current) rateLimitedUntil.set(providerId, until)
 }
@@ -430,7 +453,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.9.0';
+const PLUGIN_VERSION = '3.9.1';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -622,14 +645,29 @@ export function apply(ctx, config) {
                   error: String((chunk.reason.failure && chunk.reason.failure.message) || chunk.reason.kind).slice(0, 120),
                 }
                 // Auto review sends one extra request per tool call, so a key can be rejected for
-                // request rate while its token budget still looks empty. Learn it from the failure.
-                noteRateLimit(callProvider, lastTurnError.error, Date.now())
+                // request rate while its token budget still looks empty. Learn it from the failure,
+                // and for a spent window take the recovery instant from that window's own reset.
+                {
+                  const now = Date.now()
+                  const entry = poolSnapshot === null ? null
+                    : (poolSnapshot.keys || []).find((row) => row && row.provider === callProvider) || null
+                  const status = upstreamStatusOf(lastTurnError.error)
+                  const hold = status === 422 ? budgetHoldUntil(entry, now) : null
+                  noteRateLimit(callProvider, lastTurnError.error, now, hold)
+                }
               }
               yield chunk
             }
           } catch (error) {
             lastTurnError = { sessionId: session, error: String(error && (error.message || error)).slice(0, 120) }
-            noteRateLimit(callProvider, lastTurnError.error, Date.now())
+            {
+              const now = Date.now()
+              const entry = poolSnapshot === null ? null
+                : (poolSnapshot.keys || []).find((row) => row && row.provider === callProvider) || null
+              const status = upstreamStatusOf(lastTurnError.error)
+              const hold = status === 422 ? budgetHoldUntil(entry, now) : null
+              noteRateLimit(callProvider, lastTurnError.error, now, hold)
+            }
             if (typeof session === 'string') lastTurnErrorBySession.set(session, lastTurnError)
             throw error
           }
