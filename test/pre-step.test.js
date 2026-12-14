@@ -1,0 +1,242 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+/**
+ * Drive the real agent/pre-step hook against a stubbed gateway, one scenario per branch.
+ *
+ * nextSelectionFor is unit-tested elsewhere; what was never tested is whether the HOOK is
+ * wired to it. A TDZ ReferenceError inside the hook body was swallowed by its catch-all and
+ * the pool silently made no decision for weeks worth of releases, while every unit test stayed
+ * green. These tests call the hook the host calls, with quota answers chosen per key.
+ */
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function mount(t, options = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'dsh-pre-step-'))
+  process.env.DSH_HOME = home
+  mkdirSync(join(home, 'profiles', 'desktop'), { recursive: true })
+  writeFileSync(join(home, 'profiles', 'desktop', 'package.json'), '{"name":"desktop"}')
+  t.after(() => {
+    delete process.env.DSH_HOME
+    try { rmSync(home, { recursive: true, force: true }) } catch {}
+  })
+
+  const keys = options.keys || []
+  const ratios = options.ratios || {}
+  const providers = Object.fromEntries(keys.map((k) => ['ustc-' + k.id, {
+    apiKeyEnv: k.credential,
+    baseURL: 'https://api.llm.ustc.edu.cn/',
+    models: [{ id: 'deepseek-flash' }],
+  }]))
+
+  const hooks = new Map()
+  const routes = new Map()
+  const ctx = {
+    effect: (fn) => { const cleanup = fn(); if (typeof cleanup === 'function') t.after(cleanup) },
+    on: (name, handler) => {
+      const list = hooks.get(name) || []
+      list.push(handler)
+      hooks.set(name, list)
+    },
+    get: (name) => {
+      if (name === 'configEditor') {
+        return {
+          configuration: () => [
+            { entry: { options: { name: '@deepseek-ai/dsh-llm-pi-ai', config: { providers } } } },
+            { entry: { options: { name: '@deepseek-ai/dsh-agent-default-model', config: { provider: 'ustc-' + (keys[0] && keys[0].id), model: 'deepseek-flash' } } } },
+          ],
+          edit: async (entry, mutate) => {
+            const next = mutate(entry.options.config)
+            for (const id of Object.keys(providers)) delete providers[id]
+            for (const [id, definition] of Object.entries((next && next.providers) || {})) providers[id] = definition
+          },
+        }
+      }
+      if (name === 'credentials') {
+        return {
+          // The stub fetch maps authorization back to a key, so each provider can answer with
+          // its own quota instead of sharing one number.
+          resolve: async (ref) => ({ value: 'sk-' + String(ref) }),
+          set: async () => {},
+          unset: async () => {},
+        }
+      }
+      if (name === 'profileContext') return { dir: join(home, 'profiles', 'desktop') }
+      if (name === 'connection') return { requestRejection: () => null }
+      if (name === 'agents') return { get: () => null }
+      if (name === 'sessionController') return { list: async () => ({ items: [] }), create: async () => ({ sessionId: 's' }), prompt: async () => true }
+      if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'ustc-' + (keys[0] && keys[0].id), model: 'deepseek-flash' }), saveSelection: async () => {} }
+      return undefined
+    },
+    webServer: { port: 1, getOrigin: () => 'http://127.0.0.1:1', register: (route) => { routes.set(route.path, route); return () => {} } },
+  }
+
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    const auth = String((init && init.headers && init.headers.authorization) || '')
+    const ref = auth.replace(/^Bearer\s+sk-/, '')
+    const ratio = Object.prototype.hasOwnProperty.call(ratios, ref) ? ratios[ref] : 0.1
+    const body = { info: { spend: ratio * 100, max_budget: 100, budget_duration: '3h', budget_reset_at: new Date(Date.now() + 3600_000).toISOString() } }
+    return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+  t.after(() => { globalThis.fetch = realFetch })
+
+  const mod = await import('../index.js')
+  mod.apply(ctx, { keys })
+  // The snapshot is filled by an effect-driven refresh; give it a tick before the hook runs.
+  await sleep(40)
+  return { hooks, routes }
+}
+
+const j = (routes, path) => new Promise((resolve) => {
+  const route = routes.get(path)
+  const response = { statusCode: 200, writeHead(c) { this.statusCode = c; return this }, end(b) { resolve(b ? JSON.parse(String(b)) : {}) }, on() {} }
+  route.handler({ method: 'GET', url: path, headers: { host: '127.0.0.1:1', origin: 'http://127.0.0.1:1' }, socket: { remoteAddress: '127.0.0.1' }, on() {} }, response)
+})
+
+const preStep = (hooks) => {
+  const list = hooks.get('agent/pre-step') || []
+  assert.equal(list.length > 0, true, 'the plugin must register agent/pre-step')
+  return list
+}
+
+const makeAgent = (provider, sessionId = 'session-pre-step') => {
+  const selects = []
+  return {
+    selects,
+    agent: {
+      session: { id: sessionId },
+      options: { subagentDepth: 0 },
+      model: { current: () => ({ provider, model: 'deepseek-flash' }), select: (choice) => selects.push(choice) },
+    },
+  }
+}
+
+const twoKeys = [
+  { id: 'a', credential: 'USTC_POOL_A_API_KEY' },
+  { id: 'b', credential: 'USTC_POOL_B_API_KEY' },
+]
+
+test('S-sticky: a healthy conversation below the wall keeps its key', async (t) => {
+  const { hooks } = await mount(t, { keys: twoKeys, ratios: { USTC_POOL_A_API_KEY: 0.2, USTC_POOL_B_API_KEY: 0.1 } })
+  const { agent, selects } = makeAgent('ustc-a')
+  for (const hook of preStep(hooks)) await hook({ agent, step: 5 }, () => {})
+  assert.deepEqual(selects, [], 'a healthy key must not be disturbed: ' + JSON.stringify(selects))
+})
+
+test('S1 wall: a conversation on a key at/over the wall moves on the next step', async (t) => {
+  const { hooks } = await mount(t, { keys: twoKeys, ratios: { USTC_POOL_A_API_KEY: 0.95, USTC_POOL_B_API_KEY: 0.1 } })
+  const { agent, selects } = makeAgent('ustc-a')
+  for (const hook of preStep(hooks)) await hook({ agent, step: 6 }, () => {})
+  assert.equal(selects.length, 1, 'the hook must select once: ' + JSON.stringify(selects))
+  assert.equal(selects[0].provider, 'ustc-b', 'it must move off the key at the wall: ' + JSON.stringify(selects))
+})
+
+test('S2 blocked: blocking the key in use moves the conversation next step', async (t) => {
+  const { hooks, routes } = await mount(t, { keys: twoKeys, ratios: { USTC_POOL_A_API_KEY: 0.2, USTC_POOL_B_API_KEY: 0.1 } })
+  const enable = routes.get('/plugins/dsh-ustc-quota/key/enable')
+  assert.ok(enable !== undefined, 'the enable route must exist')
+  const reply = await new Promise((resolve) => {
+    const response = {
+      statusCode: 200, headersSent: false, writableEnded: false, destroyed: false,
+      writeHead(code) { this.statusCode = code; return this },
+      end(body) { this.writableEnded = true; resolve({ status: this.statusCode, body: String(body || '') }) },
+      on() {},
+    }
+    enable.handler({
+      method: 'POST', url: '/plugins/dsh-ustc-quota/key/enable',
+      headers: { host: '127.0.0.1:1', 'content-type': 'application/json', origin: 'http://127.0.0.1:1' },
+      socket: { remoteAddress: '127.0.0.1' },
+      on: (event, handler) => { if (event === 'data') handler(Buffer.from(JSON.stringify({ id: 'a', enabled: false }))); if (event === 'end') handler() },
+    }, response)
+  })
+  assert.equal(JSON.parse(reply.body).enabled, false, reply.body)
+  await sleep(40)
+  const { agent, selects } = makeAgent('ustc-a', 'session-blocked')
+  for (const hook of preStep(hooks)) await hook({ agent, step: 3 }, () => {})
+  assert.equal(selects.length, 1, 'a blocked key must not be kept: ' + JSON.stringify(selects))
+  assert.equal(selects[0].provider, 'ustc-b', JSON.stringify(selects))
+})
+
+test('S5 all blocked: no throw, no bogus move', async (t) => {
+  const { hooks, routes } = await mount(t, { keys: twoKeys, ratios: { USTC_POOL_A_API_KEY: 0.2, USTC_POOL_B_API_KEY: 0.1 } })
+  const enable = routes.get('/plugins/dsh-ustc-quota/key/enable')
+  for (const id of ['a', 'b']) {
+    await new Promise((resolve) => {
+      const response = { statusCode: 200, headersSent: false, writableEnded: false, destroyed: false, writeHead(c) { this.statusCode = c; return this }, end() { this.writableEnded = true; resolve() }, on() {} }
+      enable.handler({
+        method: 'POST', url: '/plugins/dsh-ustc-quota/key/enable',
+        headers: { host: '127.0.0.1:1', 'content-type': 'application/json', origin: 'http://127.0.0.1:1' },
+        socket: { remoteAddress: '127.0.0.1' },
+        on: (event, handler) => { if (event === 'data') handler(Buffer.from(JSON.stringify({ id, enabled: false }))); if (event === 'end') handler() },
+      }, response)
+    })
+  }
+  await sleep(40)
+  const { agent, selects } = makeAgent('ustc-a', 'session-all-blocked')
+  let called = 0
+  for (const hook of preStep(hooks)) await hook({ agent, step: 4 }, () => { called += 1 })
+  assert.equal(called, 1, 'the step must continue even when nothing is usable')
+  assert.deepEqual(selects, [], 'with no usable key there is nothing to select: ' + JSON.stringify(selects))
+})
+
+
+test('S3 422: a key rejected for budget is left on the next step', async (t) => {
+  const keys = [{ id: 'r1', credential: 'USTC_POOL_R1_API_KEY' }, { id: 'r2', credential: 'USTC_POOL_R2_API_KEY' }]
+  const { hooks } = await mount(t, { keys, ratios: { USTC_POOL_R1_API_KEY: 0.2, USTC_POOL_R2_API_KEY: 0.1 } })
+  for (const hook of hooks.get('llm/stream') || []) {
+    async function* upstream() {
+      yield { type: 'text-delta', text: 'x' }
+      yield { type: 'finish', reason: { kind: 'error', failure: { message: '422: {"message":"ExceededBudget: Key over 3h budget. Spend=$30.4684, Limit=$30.00","type":"budget_exceeded","code":"422"}' } } }
+    }
+    const stream = hook({ sessionId: 'session-422', provider: 'ustc-r1', model: 'deepseek-flash' }, () => upstream())
+    for await (const chunk of stream) { void chunk }
+  }
+  const { agent, selects } = makeAgent('ustc-r1', 'session-422')
+  for (const hook of preStep(hooks)) await hook({ agent, step: 7 }, () => {})
+  assert.equal(selects.length, 1, 'a budget-rejected key must not be kept: ' + JSON.stringify(selects))
+  assert.equal(selects[0].provider, 'ustc-r2', JSON.stringify(selects))
+})
+
+test('S3 500: a server error must not cost the key its place', async (t) => {
+  const keys = [{ id: 's1', credential: 'USTC_POOL_S1_API_KEY' }, { id: 's2', credential: 'USTC_POOL_S2_API_KEY' }]
+  const { hooks } = await mount(t, { keys, ratios: { USTC_POOL_S1_API_KEY: 0.2, USTC_POOL_S2_API_KEY: 0.1 } })
+  for (const hook of hooks.get('llm/stream') || []) {
+    async function* upstream() {
+      yield { type: 'text-delta', text: 'x' }
+      yield { type: 'finish', reason: { kind: 'error', failure: { message: '500: upstream connect error' } } }
+    }
+    const stream = hook({ sessionId: 'session-500', provider: 'ustc-s1', model: 'deepseek-flash' }, () => upstream())
+    for await (const chunk of stream) { void chunk }
+  }
+  const { agent, selects } = makeAgent('ustc-s1', 'session-500')
+  for (const hook of preStep(hooks)) await hook({ agent, step: 8 }, () => {})
+  assert.deepEqual(selects, [], 'a 500 is not the key\'s fault: ' + JSON.stringify(selects))
+})
+
+test('S6 delete-in-use: a conversation moves off a deleted key', async (t) => {
+  const keys = [{ id: 'd1', credential: 'USTC_POOL_D1_API_KEY' }, { id: 'd2', credential: 'USTC_POOL_D2_API_KEY' }]
+  const { hooks, routes } = await mount(t, { keys, ratios: { USTC_POOL_D1_API_KEY: 0.2, USTC_POOL_D2_API_KEY: 0.1 } })
+  const del = routes.get('/plugins/dsh-ustc-quota/key/delete')
+  assert.ok(del !== undefined, 'the delete route must exist')
+  const reply = await new Promise((resolve) => {
+    const response = { statusCode: 200, headersSent: false, writableEnded: false, destroyed: false, writeHead(c) { this.statusCode = c; return this }, end(b) { this.writableEnded = true; resolve({ status: this.statusCode, body: String(b || '') }) }, on() {} }
+    del.handler({
+      method: 'POST', url: '/plugins/dsh-ustc-quota/key/delete',
+      headers: { host: '127.0.0.1:1', 'content-type': 'application/json', origin: 'http://127.0.0.1:1' },
+      socket: { remoteAddress: '127.0.0.1' },
+      on: (event, handler) => { if (event === 'data') handler(Buffer.from(JSON.stringify({ id: 'd1' }))); if (event === 'end') handler() },
+    }, response)
+  })
+  assert.equal(JSON.parse(reply.body).removed, 'd1', reply.body)
+  await sleep(40)
+  const { agent, selects } = makeAgent('ustc-d1', 'session-deleted')
+  for (const hook of preStep(hooks)) await hook({ agent, step: 9 }, () => {})
+  const err = (await j(routes, '/plugins/dsh-ustc-quota/pool/last')).stepError
+  assert.equal(selects.length, 1, 'a conversation must not be stranded on a deleted key: ' + JSON.stringify({ selects, err }))
+  assert.equal(selects[0].provider, 'ustc-d2', JSON.stringify(selects))
+})

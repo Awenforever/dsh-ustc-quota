@@ -622,7 +622,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.12.0';
+const PLUGIN_VERSION = '3.12.1';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -2436,7 +2436,20 @@ async function resolveKey(ctx, provider) {
     () => quotaError('key-resolve-timeout'),
   );
   const value = resolved && typeof resolved.value === 'string' ? resolved.value.trim() : '';
-  if (value === '') throw quotaError('no-key');
+  if (value === '') {
+    // "no-key" alone cannot be acted on: a missing file, a reference the store never saw and a
+    // store that never loaded all look identical. Record what the store says about the ref.
+    let detail = 'unresolved'
+    try {
+      if (typeof credentials.describe === 'function') {
+        const described = await withTimeout(Promise.resolve(credentials.describe(provider.keyRef)), KEY_RESOLVE_TIMEOUT_MS, () => null)
+        if (described && described.configured === true) detail = 'configured-but-empty'
+        else if (described && described.configured === false) detail = 'store-has-no-such-ref'
+        else detail = 'store-says-nothing'
+      } else detail = 'store-cannot-describe'
+    } catch { detail = 'describe-failed' }
+    throw quotaError('no-key:' + detail)
+  };
   return value;
 }
 
