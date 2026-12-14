@@ -399,6 +399,8 @@ export function registerPoolApi(ctx, options) {
       row = Object.assign({}, row, { forced: forced.ok === true, forcedReason: forced.reason })
       if (forced.ok !== true) { json(response, { ok: false, reason: 'row-remove-failed', detail: forced.reason }, 500); return }
     }
+    // Record the marker first: the write below persists the in-memory removed list.
+    rememberRemoved(id)
     const persisted = await persistKeys(ctx, (keys) => keys.filter((key) => String(key.id) !== id), seedKeys())
     if (persisted.ok !== true) {
       // Only the row needs putting back: the secret is still untouched because it is removed last.
@@ -435,7 +437,6 @@ export function registerPoolApi(ctx, options) {
         }
       }
     }
-    rememberRemoved(id)
     changed('delete')
     json(response, {
       ok: true,

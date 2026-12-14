@@ -453,7 +453,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.9.6';
+const PLUGIN_VERSION = '3.9.7';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -894,10 +894,17 @@ export function apply(ctx, config) {
       // makes no decision at all (2026-12-14: this is why valentines recorded zero moves).
       // Apply rate limits that were learned since the snapshot was built: a 422/429 one second
       // ago must not survive until the next poll.
-      const snapshotKeys = poolSnapshot === null ? [] : (poolSnapshot.keys || []).map((entry) => {
-        if (!entry || rateLimitedFor(entry.provider, Date.now()) <= 0) return entry
-        return entry.rateLimited === true ? entry : { ...entry, rateLimited: true }
-      })
+      // A key deleted a moment ago is still in the cached snapshot and in the cached provider
+      // discovery. Drop it here so the very next step moves off it instead of stranding the
+      // conversation on a key whose row is gone.
+      const wasRemoved = (provider) => typeof provider === 'string'
+        && removedKeyIds.has(provider.replace(/^ustc-/, ''))
+      const snapshotKeys = (poolSnapshot === null ? [] : (poolSnapshot.keys || []))
+        .filter((entry) => entry === null || typeof entry === 'undefined' || !wasRemoved(entry.provider))
+        .map((entry) => {
+          if (!entry || rateLimitedFor(entry.provider, Date.now()) <= 0) return entry
+          return entry.rateLimited === true ? entry : { ...entry, rateLimited: true }
+        })
       const sessionId = agent && agent.session && typeof agent.session.id === 'string' ? agent.session.id : null
       // The pool snapshot is polled on a timer, so a key that just crossed the wall still looks
       // fine for up to a minute -- which is how a conversation ended up failing with 422/429
@@ -917,7 +924,13 @@ export function apply(ctx, config) {
           }
         } catch { /* keep the cached view */ }
       }
-      const allowed = poolProviders()
+      const allowed = (() => {
+        const raw = poolProviders()
+        if (removedKeyIds.size === 0) return raw
+        const filtered = new Set()
+        for (const provider of raw) if (!wasRemoved(provider)) filtered.add(provider)
+        return filtered
+      })()
       const depth = agent && agent.options && Number.isFinite(agent.options.subagentDepth) ? agent.options.subagentDepth : 0
       // Step 1 is a new conversation (or a child's first step): allocate, do not inherit.
       const firstStep = Number.isFinite(step) && step <= 1
