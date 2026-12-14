@@ -453,7 +453,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.9.5';
+const PLUGIN_VERSION = '3.9.6';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -892,6 +892,12 @@ export function apply(ctx, config) {
       // Declared before first use: referencing a const above its declaration throws a TDZ
       // ReferenceError, which the catch-all below would swallow -- and then the pool silently
       // makes no decision at all (2026-12-14: this is why valentines recorded zero moves).
+      // Apply rate limits that were learned since the snapshot was built: a 422/429 one second
+      // ago must not survive until the next poll.
+      const snapshotKeys = poolSnapshot === null ? [] : (poolSnapshot.keys || []).map((entry) => {
+        if (!entry || rateLimitedFor(entry.provider, Date.now()) <= 0) return entry
+        return entry.rateLimited === true ? entry : { ...entry, rateLimited: true }
+      })
       const sessionId = agent && agent.session && typeof agent.session.id === 'string' ? agent.session.id : null
       // The pool snapshot is polled on a timer, so a key that just crossed the wall still looks
       // fine for up to a minute -- which is how a conversation ended up failing with 422/429
@@ -915,11 +921,18 @@ export function apply(ctx, config) {
       const depth = agent && agent.options && Number.isFinite(agent.options.subagentDepth) ? agent.options.subagentDepth : 0
       // Step 1 is a new conversation (or a child's first step): allocate, do not inherit.
       const firstStep = Number.isFinite(step) && step <= 1
-      const decision = nextSelectionFor(current, poolSnapshot === null ? [] : poolSnapshot.keys, sessionId, {
+      const decision = nextSelectionFor(current, snapshotKeys, sessionId, {
         allowed,
         delegated: depth > 0,
         fresh: firstStep,
-        previouslyPooled: poolOwnedEver,
+        previouslyPooled: (() => {
+          // Deleted-but-still-in-use counts as pool-owned: the row is gone, which is exactly why
+          // this conversation has to move.
+          if (removedKeyIds.size === 0) return poolOwnedEver
+          const union = new Set(poolOwnedEver)
+          for (const id of removedKeyIds) union.add('ustc-' + id)
+          return union
+        })(),
       })
       if (decision !== null) {
         if (decision.changed) {
@@ -2001,7 +2014,13 @@ export function createReader(ctx, settings, poolKeySource = null) {
     return readProvider(ctx, settings, provider, cache, true, now, readDefaultProvider(ctx))
   }
 
-  return { snapshot, refreshProvider };
+  /** Drop the discovery cache so the next build sees the current provider rows. */
+  function invalidate() {
+    discovery = null
+    discoveryAt = 0
+  }
+
+  return { snapshot, refreshProvider, invalidate };
 }
 
 async function buildTokenworksSnapshot(service, language, settings) {
