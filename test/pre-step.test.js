@@ -292,5 +292,23 @@ test('a profile without a credentials service says so instead of a bare no-key',
   const snap = JSON.parse(body)
   const row = (snap.keys || [])[0] || {}
   assert.equal(row.ok, false)
+  // With no service and no environment value the row must name the missing service.
   assert.equal(row.error, 'no-key:no-credentials-service', 'the missing service must be named: ' + JSON.stringify(row.error))
+})
+
+test('without a credentials service the environment still resolves the key', async (t) => {
+  // A CLI-booted profile has no credentials service (it is injected by the desktop host), yet the
+  // operator may well have exported the reference. Falling back to the environment is exactly what
+  // the store itself would do, and without it the whole pool is unusable from the CLI.
+  const keys = [{ id: 'e1', credential: 'USTC_POOL_E1_API_KEY' }]
+  process.env.USTC_POOL_E1_API_KEY = 'sk-from-environment'
+  t.after(() => { delete process.env.USTC_POOL_E1_API_KEY })
+  const { routes } = await mount(t, { keys, ratios: { 'from-environment': 0.1 }, noCredentials: true })
+  const snapRoute = routes.get('/plugins/dsh-ustc-quota/snapshot')
+  const body = await new Promise((resolve) => {
+    const response = { statusCode: 200, headersSent: false, writableEnded: false, destroyed: false, writeHead(c) { this.statusCode = c; return this }, end(b) { this.writableEnded = true; resolve(String(b || '{}')) }, on() {} }
+    snapRoute.handler({ method: 'GET', url: '/plugins/dsh-ustc-quota/snapshot', headers: { host: '127.0.0.1:1', origin: 'http://127.0.0.1:1' }, socket: { remoteAddress: '127.0.0.1' }, on() {} }, response)
+  })
+  const row = (JSON.parse(body).keys || [])[0] || {}
+  assert.equal(row.ok, true, 'the environment value must be used when the service is absent: ' + JSON.stringify(row))
 })

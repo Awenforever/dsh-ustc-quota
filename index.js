@@ -622,7 +622,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.12.2';
+const PLUGIN_VERSION = '3.13.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -2424,10 +2424,16 @@ function unwrapInfo(body) {
 
 async function resolveKey(ctx, provider) {
   const credentials = typeof ctx.get === 'function' ? ctx.get('credentials') : ctx.credentials;
+  // The credentials service is injected by the desktop host. A profile booted from the CLI (any
+  // template, including a full clone of the desktop profile) has none, so every key would report
+  // no-key:no-credentials-service even though the operator exported the reference. The same
+  // reference is also a plain environment variable, so fall back to it: that is what the store
+  // itself would resolve to, and it keeps the CLI usable.
   if (!credentials || typeof credentials.resolve !== 'function') {
-    // Distinct from an unresolved reference: this profile mounts no credentials service at all
-    // (the web template does not), so every key reports no-key with no further clue.
-    throw quotaError('no-key:no-credentials-service');
+    const fromEnv = typeof provider.keyRef === 'string' ? process.env[provider.keyRef] : undefined
+    const trimmed = typeof fromEnv === 'string' ? fromEnv.trim() : ''
+    if (trimmed !== '') return trimmed
+    throw quotaError('no-key:no-credentials-service')
   }
   // A hung credential store used to leave the snapshot pending forever: the module-level
   // inFlight then never cleared and every later poll aborted at 25s, per request, until
