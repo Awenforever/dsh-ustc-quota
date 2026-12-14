@@ -15,7 +15,8 @@ test('the client never selects a model: the host persists that as the global def
 test('the host assigns keys without touching the default model', () => {
   const hook = host.slice(host.indexOf("ctx.on('agent/pre-step'"), host.indexOf('pool snapshot cache'))
   assert.ok(hook.length > 0, 'the pre-step hook must exist')
-  assert.equal(/agentDefaultModel/.test(hook), false, 'the per-step hook must not write the default')
+  assert.equal(/saveSelection\s*\(/.test(hook), false, 'the per-step hook must not write the default selection')
+  assert.equal(/configEditor/.test(hook), false, 'the per-step hook must not write profile config')
   assert.ok(/agent\.model\.select|model\.select\(/.test(hook), 'the hook assigns through the agent model cursor')
 })
 

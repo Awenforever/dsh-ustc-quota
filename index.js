@@ -71,6 +71,21 @@ let poolLastCall = null
  * Returns the selection to apply, or null when the agent must stay where it is. Only pool
  * providers are managed: a conversation the user pointed at a non-pool provider is left alone.
  */
+/** Sessions whose user pinned a key by hand; the pool must not move them until the wall. */
+const pinnedByUser = new Set()
+/** Per session: which candidate has been clearly better, and since when. */
+const migrateWatch = new Map()
+
+/** Pin a conversation to its current key because the user chose it explicitly. */
+export function pinSessionProvider(sessionId) {
+  if (typeof sessionId === 'string' && sessionId !== '') pinnedByUser.add(sessionId)
+}
+
+/** True when the user pinned this conversation's key. */
+export function isSessionPinned(sessionId) {
+  return typeof sessionId === 'string' && pinnedByUser.has(sessionId)
+}
+
 export function nextSelectionFor(current, keys, sessionId, options = {}) {
   if (current === null || typeof current !== 'object') return null
   const allowed = options.allowed === undefined ? null : options.allowed
@@ -99,11 +114,48 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
   // cache-affinity preference, not a promise to keep using a broken key.
   // `usable` tolerates a fresh failure: one slow poll must not move a conversation.
   const healthy = held !== undefined && usable(held)
-  if (!delegated && !fresh && healthy && worst < WALL_RATIO) {
+  if (!delegated && !fresh && healthy) {
     // Respect the key this conversation is already on: a manual choice must survive, and a
     // healthy key must not be abandoned just because another one is quieter.
     if (typeof sessionId === 'string') setSticky(sessionId, current.provider)
-    return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'sticky' }
+    const atWall = worst >= WALL_RATIO
+    // A key the user picked by hand stays until it reaches the wall (R-S1, user 2026-12-14).
+    if (!atWall && isSessionPinned(sessionId)) {
+      migrateWatch.delete(sessionId)
+      return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'pinned' }
+    }
+    const now = typeof options.now === 'number' ? options.now : Date.now()
+    const candidate = pickPoolKey(keys, null, allowed)
+    const worstOfProvider = (id) => (keys || []).filter((entry) => entry && entry.provider === id)
+      .map((entry) => Math.max(0, ...(Array.isArray(entry.windows) ? entry.windows : []).map((window) => (window && typeof window.ratio === 'number' ? window.ratio : 0)), 0))
+      .reduce((a, b) => Math.max(a, b), 0)
+    if (candidate === null || candidate.provider === current.provider) {
+      migrateWatch.delete(sessionId)
+      return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'sticky' }
+    }
+    // R-S2: a candidate must be clearly quieter. With every key inside 0.911-0.929 the pool used
+    // to hand one conversation back and forth five times in eight minutes (2026-12-14 field
+    // report); each move threw away a prompt cache and none of them helped.
+    const candidateWorst = worstOfProvider(candidate.provider)
+    if (candidateWorst > worst - MIGRATE_MARGIN) {
+      migrateWatch.delete(sessionId)
+      return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'sticky' }
+    }
+    // Below the wall the gap must also persist: a single poll is a moving number. At the wall
+    // waiting is itself risky, so a clearly quieter key is taken at once.
+    if (!atWall) {
+      const watch = typeof sessionId === 'string' ? migrateWatch.get(sessionId) : undefined
+      if (!watch || watch.provider !== candidate.provider) {
+        if (typeof sessionId === 'string') migrateWatch.set(sessionId, { provider: candidate.provider, since: now })
+        return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'sticky' }
+      }
+      if (now - watch.since < MIGRATE_STABLE_MS) {
+        return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'sticky' }
+      }
+    }
+    migrateWatch.delete(sessionId)
+    if (typeof sessionId === 'string') setSticky(sessionId, candidate.provider)
+    return { provider: candidate.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'migrate' }
   }
   if (pick.provider === current.provider) return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: pick.reason }
   return {
@@ -120,6 +172,22 @@ const PROVIDER = 'ustc-lb'
 
 /** Load ratio above which a key must hand the conversation to another one. */
 export const WALL_RATIO = 0.9
+
+/**
+ * How much better (in load ratio) a candidate key must be before a conversation is moved.
+ *
+ * Without this the pool migrated on fractions of a percent: with every key at 0.911-0.929 it
+ * moved one conversation five times in eight minutes and destroyed the prompt cache each time
+ * (2026-12-14 field report). Ten points is "clearly quieter", not "noise".
+ */
+export const MIGRATE_MARGIN = 0.10
+
+/**
+ * How long a candidate must stay clearly better before the conversation is moved.
+ *
+ * A single poll is a snapshot of a moving number; two minutes of agreement is evidence.
+ */
+export const MIGRATE_STABLE_MS = 120_000
 
 /**
  * How long a key must keep failing before the pool stops using it.
@@ -453,7 +521,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.9.7';
+const PLUGIN_VERSION = '3.10.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -911,6 +979,17 @@ export function apply(ctx, config) {
       // before the pool noticed. When the key we are on is close to the wall, poll once more
       // (at most every 10s) and decide on the fresh numbers.
       const currentId = current && typeof current.provider === 'string' ? current.provider : null
+      // R-S1: on a conversation's first step the pool would otherwise re-allocate and override the
+      // key the user set as their default. If the conversation already sits on that key, it is the
+      // user's choice, not an allocation: pin it (the wall still overrides, see nextSelectionFor).
+      if (currentId !== null && currentId.startsWith('ustc-') && currentId !== PROVIDER
+        && Number.isFinite(step) && step <= 1) {
+        try {
+          const defaults = ctx.get('agentDefaultModel')
+          const chosen = defaults && typeof defaults.currentSelection === 'function' ? defaults.currentSelection() : null
+          if (chosen && chosen.provider === currentId) pinSessionProvider(sessionId)
+        } catch { /* no default selection available */ }
+      }
       const gapMs = noteActivity(sessionId, Date.now())
       // Resume means "this conversation was not running": its key may have been spent by
       // someone else in the meantime. Verify that one key, then decide -- if it still has
@@ -949,6 +1028,7 @@ export function apply(ctx, config) {
       })
       if (decision !== null) {
         if (decision.changed) {
+          appliedByPool.set(sessionId, decision.provider)
           agent.model.select({
             provider: decision.provider,
             model: decision.model,
@@ -980,6 +1060,10 @@ export function apply(ctx, config) {
   // The last error thrown inside the pre-step hook; surfaced by /pool/last so a silent no-op
   // is visible instead of being mistaken for "nothing to do".
   let lastStepError = null
+  // Which provider the pool itself last applied, per conversation: anything else on a pool key
+  // came from the user, which is what R-S1's pin is for.
+  const appliedByPool = new Map()
+  const lastAppliedFor = (id) => (typeof id === 'string' ? appliedByPool.get(id) : undefined)
   const rotateDefault = async () => {
     try {
       lastRotation = null

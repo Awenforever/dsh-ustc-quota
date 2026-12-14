@@ -215,3 +215,52 @@ test('a spent-window hold ends when that window resets, not after a fixed guess'
   assert.equal(budgetHoldUntil({ windows: [] }, now), now + 60_000)
   assert.equal(budgetHoldUntil(null, now), now + 60_000)
 })
+
+test('a neighbouring key is not worth a migration (R-S2 margin)', async () => {
+  const { nextSelectionFor } = await import('../index.js')
+  const now = 1_000_000
+  // The 2026-12-14 field case: five keys inside 0.911-0.929, one conversation bounced five times
+  // in eight minutes and every bounce cost a prompt cache.
+  const keys = [
+    { provider: 'ustc-a', enabled: true, windows: [{ id: '12h', ratio: 0.910 }] },
+    { provider: 'ustc-b', enabled: true, windows: [{ id: '12h', ratio: 0.929 }] },
+  ]
+  const allowed = new Set(['ustc-a', 'ustc-b'])
+  const first = nextSelectionFor({ provider: 'ustc-b', model: 'm' }, keys, 'sess-margin-1', { allowed, now })
+  assert.equal(first.changed, false, 'a 1.9-point difference must not move the conversation: ' + JSON.stringify(first))
+  const later = nextSelectionFor({ provider: 'ustc-b', model: 'm' }, keys, 'sess-margin-1', { allowed, now: now + 600_000 })
+  assert.equal(later.changed, false, 'time alone must not make a neighbour attractive: ' + JSON.stringify(later))
+})
+
+test('a clearly quieter key is taken after it stays quiet (R-S2 stability)', async () => {
+  const { nextSelectionFor } = await import('../index.js')
+  const now = 2_000_000
+  const keys = [
+    { provider: 'ustc-a', enabled: true, windows: [{ id: '12h', ratio: 0.10 }] },
+    { provider: 'ustc-b', enabled: true, windows: [{ id: '12h', ratio: 0.60 }] },
+  ]
+  const allowed = new Set(['ustc-a', 'ustc-b'])
+  const first = nextSelectionFor({ provider: 'ustc-b', model: 'm' }, keys, 'sess-margin-2', { allowed, now })
+  assert.equal(first.changed, false, 'one snapshot is not evidence yet: ' + JSON.stringify(first))
+  const after = nextSelectionFor({ provider: 'ustc-b', model: 'm' }, keys, 'sess-margin-2', { allowed, now: now + 121_000 })
+  assert.equal(after.changed, true, 'a 60-point gap that persists must migrate: ' + JSON.stringify(after))
+  assert.equal(after.provider, 'ustc-a')
+})
+
+test('a pinned conversation keeps its key until the wall (R-S1)', async () => {
+  const mod = await import('../index.js')
+  const now = 3_000_000
+  const keys = [
+    { provider: 'ustc-a', enabled: true, windows: [{ id: '12h', ratio: 0.10 }] },
+    { provider: 'ustc-b', enabled: true, windows: [{ id: '12h', ratio: 0.80 }] },
+  ]
+  const allowed = new Set(['ustc-a', 'ustc-b'])
+  mod.pinSessionProvider('sess-pinned')
+  const kept = mod.nextSelectionFor({ provider: 'ustc-b', model: 'm' }, keys, 'sess-pinned', { allowed, now })
+  assert.equal(kept.reason, 'pinned', 'a manually chosen key must survive: ' + JSON.stringify(kept))
+  assert.equal(kept.changed, false)
+  // The wall still wins: a pinned key at 0.95 is not a cache worth keeping.
+  const walled = keys.map((k) => (k.provider === 'ustc-b' ? { ...k, windows: [{ id: '12h', ratio: 0.95 }] } : k))
+  const moved = mod.nextSelectionFor({ provider: 'ustc-b', model: 'm' }, walled, 'sess-pinned', { allowed, now })
+  assert.equal(moved.changed, true, 'the wall overrides a pin: ' + JSON.stringify(moved))
+})
