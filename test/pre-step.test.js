@@ -75,10 +75,12 @@ async function mount(t, options = {}) {
     webServer: { port: 1, getOrigin: () => 'http://127.0.0.1:1', register: (route) => { routes.set(route.path, route); return () => {} } },
   }
 
+  const fetchCounts = {}
   const realFetch = globalThis.fetch
   globalThis.fetch = async (url, init) => {
     const auth = String((init && init.headers && init.headers.authorization) || '')
     const ref = auth.replace(/^Bearer\s+sk-/, '')
+    fetchCounts[ref] = (fetchCounts[ref] || 0) + 1
     const ratio = Object.prototype.hasOwnProperty.call(ratios, ref) ? ratios[ref] : 0.1
     const body = { info: { spend: ratio * 100, max_budget: 100, budget_duration: '3h', budget_reset_at: new Date(Date.now() + 3600_000).toISOString() } }
     return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
@@ -89,7 +91,7 @@ async function mount(t, options = {}) {
   mod.apply(ctx, { keys })
   // The snapshot is filled by an effect-driven refresh; give it a tick before the hook runs.
   await sleep(40)
-  return { hooks, routes }
+  return { hooks, routes, fetchCounts }
 }
 
 const j = (routes, path) => new Promise((resolve) => {
@@ -239,4 +241,37 @@ test('S6 delete-in-use: a conversation moves off a deleted key', async (t) => {
   const err = (await j(routes, '/plugins/dsh-ustc-quota/pool/last')).stepError
   assert.equal(selects.length, 1, 'a conversation must not be stranded on a deleted key: ' + JSON.stringify({ selects, err }))
   assert.equal(selects[0].provider, 'ustc-d2', JSON.stringify(selects))
+})
+
+
+test('S4 resume: a conversation returning after a gap re-polls its own key', async (t) => {
+  const keys = [{ id: 'x1', credential: 'USTC_POOL_X1_API_KEY' }, { id: 'x2', credential: 'USTC_POOL_X2_API_KEY' }]
+  const { hooks, fetchCounts } = await mount(t, { keys, ratios: { USTC_POOL_X1_API_KEY: 0.2, USTC_POOL_X2_API_KEY: 0.1 } })
+  const realNow = Date.now
+  let clock = realNow()
+  Date.now = () => clock
+  t.after(() => { Date.now = realNow })
+  const { agent } = makeAgent('ustc-x1', 'session-resume')
+  for (const hook of preStep(hooks)) await hook({ agent, step: 12 }, () => {})
+  const before = fetchCounts.USTC_POOL_X1_API_KEY || 0
+  // 31 seconds later the conversation counts as resumed: its key may have been spent while it was
+  // idle, so the hook must re-poll THAT key before deciding -- and only that one.
+  const otherBefore = fetchCounts.USTC_POOL_X2_API_KEY || 0
+  clock += 31_000
+  for (const hook of preStep(hooks)) await hook({ agent, step: 13 }, () => {})
+  const after = fetchCounts.USTC_POOL_X1_API_KEY || 0
+  assert.ok(after > before, 'a resumed step must re-poll the conversation key: ' + JSON.stringify({ before, after }))
+  assert.equal(fetchCounts.USTC_POOL_X2_API_KEY || 0, otherBefore, 'and it must not re-poll the other keys: ' + JSON.stringify(fetchCounts))
+})
+
+test('S7 rotation decision: hold a healthy default, move one at the wall', async () => {
+  const mod = await import('../index.js')
+  const healthy = { provider: 'ustc-h1', enabled: true, windows: [{ id: '12h', ratio: 0.42 }] }
+  const walled = { provider: 'ustc-w1', enabled: true, windows: [{ id: '12h', ratio: 0.91 }] }
+  const blocked = { provider: 'ustc-b1', enabled: false, windows: [{ id: '12h', ratio: 0.10 }] }
+  assert.equal(mod.mustRotateDefault(healthy, false), false, 'a healthy default must be held: ' + JSON.stringify(healthy))
+  assert.equal(mod.mustRotateDefault(walled, false), true, 'a default at the wall must move: ' + JSON.stringify(walled))
+  assert.equal(mod.mustRotateDefault(blocked, false), true, 'a blocked default must move: ' + JSON.stringify(blocked))
+  assert.equal(mod.mustRotateDefault(undefined, true), true, 'a default whose key was deleted must move')
+  assert.equal(mod.mustRotateDefault(undefined, false), true, 'a pool with no default must seed one')
 })
