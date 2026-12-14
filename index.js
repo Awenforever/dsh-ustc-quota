@@ -453,7 +453,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.9.1';
+const PLUGIN_VERSION = '3.9.2';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -869,6 +869,10 @@ export function apply(ctx, config) {
     void ensureRows()
     try {
       const current = agent && agent.model && typeof agent.model.current === 'function' ? agent.model.current() : null
+      // Declared before first use: referencing a const above its declaration throws a TDZ
+      // ReferenceError, which the catch-all below would swallow -- and then the pool silently
+      // makes no decision at all (2026-12-14: this is why valentines recorded zero moves).
+      const sessionId = agent && agent.session && typeof agent.session.id === 'string' ? agent.session.id : null
       // The pool snapshot is polled on a timer, so a key that just crossed the wall still looks
       // fine for up to a minute -- which is how a conversation ended up failing with 422/429
       // before the pool noticed. When the key we are on is close to the wall, poll once more
@@ -887,7 +891,6 @@ export function apply(ctx, config) {
           }
         } catch { /* keep the cached view */ }
       }
-      const sessionId = agent && agent.session && typeof agent.session.id === 'string' ? agent.session.id : null
       const allowed = poolProviders()
       const depth = agent && agent.options && Number.isFinite(agent.options.subagentDepth) ? agent.options.subagentDepth : 0
       // Step 1 is a new conversation (or a child's first step): allocate, do not inherit.
@@ -909,7 +912,11 @@ export function apply(ctx, config) {
         lastPoolMove = { sessionId, from: current.provider, to: decision.provider, reason: decision.reason, changed: decision.changed, delegated: depth > 0, depth, step, at: Date.now() }
         noteMove(lastPoolMove)
       }
-    } catch { /* never break a step */ }
+    } catch (error) {
+      // Never break a step, but never hide the failure either: a swallowed error here means the
+      // pool silently stops balancing while the card still looks healthy.
+      lastStepError = { error: String(error && (error.message || error)).slice(0, 160), at: Date.now() }
+    }
     return next()
   })
   // Keep a fresh snapshot for the pre-step hook without awaiting inside it.
@@ -924,6 +931,9 @@ export function apply(ctx, config) {
   // New conversations inherit the agent default model, so that default is the only lever
   // the pool has over a conversation's FIRST call. Keep it on the least loaded key.
   let lastRotation = null
+  // The last error thrown inside the pre-step hook; surfaced by /pool/last so a silent no-op
+  // is visible instead of being mistaken for "nothing to do".
+  let lastStepError = null
   const rotateDefault = async () => {
     try {
       lastRotation = null
@@ -1035,7 +1045,11 @@ export function apply(ctx, config) {
     kind: 'exact',
     path: '/plugins/dsh-ustc-quota/pool/last',
     handler: guarded((request, response) => {
-      const body = JSON.stringify({ ok: true, last: lastCall, move: lastPoolMove, moves: poolMoves.slice(0, 25) })
+      const body = JSON.stringify({
+        ok: true, last: lastCall, move: lastPoolMove, moves: poolMoves.slice(0, 25),
+        // A silent no-op used to look exactly like "nothing to do": report the hook's own state.
+        stepError: lastStepError, snapshotReady: poolSnapshot !== null,
+      })
       response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
       response.end(body)
     }, ['GET']),

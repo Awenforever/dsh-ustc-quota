@@ -114,11 +114,41 @@ test('every registered hook can be invoked without throwing', async (t) => {
     for await (const chunk of stream) seen.push(chunk.type)
     assert.deepEqual(seen, ['text-delta', 'finish'])
   }
-  // agent/pre-step: must call next() and never reject.
+  // agent/pre-step: must call next() and must not swallow its own failure.
   for (const hook of hooks.get('agent/pre-step') || []) {
     let called = false
-    const agent = { session: { id: 's' }, model: { current: () => null, select: async () => {} }, subagentDepth: 0 }
+    const selections = []
+    const agent = {
+      session: { id: 'session-smoke' },
+      options: { subagentDepth: 0 },
+      model: { current: () => ({ provider: 'ustc-a', model: 'm' }), select: (choice) => selections.push(choice) },
+    }
     await hook({ agent, step: 1 }, () => { called = true })
     assert.equal(called, true, 'pre-step must continue the chain')
   }
+})
+
+test('the pre-step hook reaches its decision instead of dying inside the try block', async (t) => {
+  // 2026-12-14: a const was referenced above its declaration, the TDZ ReferenceError was
+  // swallowed by the catch-all, and the pool silently made no decision at all while the card
+  // still showed healthy keys. Drive the hook and require that it did the work.
+  const { hooks, routes } = await mount(t)
+  const list = hooks.get('agent/pre-step') || []
+  assert.equal(list.length > 0, true, 'the plugin must register a pre-step hook')
+  for (const hook of list) {
+    let called = 0
+    const agent = {
+      session: { id: 'session-tdz' },
+      options: { subagentDepth: 0 },
+      model: { current: () => null, select: () => { throw new Error('select must not be called when there is nothing to choose') } },
+    }
+    await hook({ agent, step: 1 }, () => { called += 1 })
+    assert.equal(called, 1, 'the hook must always continue the chain')
+  }
+  // The hook reports its own failure through the route; a swallowed error is not success.
+  const route = routes.get('/plugins/dsh-ustc-quota/pool/last')
+  assert.ok(route !== undefined, 'the pool/last route must exist')
+  const reply = await callRoute(route, 'GET')
+  const body = JSON.parse(reply.body)
+  assert.equal(body.stepError, null, 'the pre-step hook must complete without an internal error: ' + JSON.stringify(body.stepError))
 })
