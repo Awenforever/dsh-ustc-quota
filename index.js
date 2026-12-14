@@ -114,6 +114,24 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
   // cache-affinity preference, not a promise to keep using a broken key.
   // `usable` tolerates a fresh failure: one slow poll must not move a conversation.
   const healthy = held !== undefined && usable(held)
+  // Per-window headroom. Any single window can refuse the next request, so each one is compared
+  // with its own reserve; a key counts as exhausted when its closest window is inside it.
+  const windowsOf = (id) => {
+    const entry = (Array.isArray(keys) ? keys : []).find((k) => k && k.provider === id)
+    return entry && Array.isArray(entry.windows) ? entry.windows : []
+  }
+  const surplusOf = (id) => {
+    // Smallest margin above reserve across windows; negative means "at or inside reserve".
+    let surplus = null
+    for (const window of windowsOf(id)) {
+      if (!window || typeof window.limit !== 'number' || window.limit <= 0) continue
+      const limit = window.limit
+      const used = typeof window.used === 'number' ? window.used : (typeof window.ratio === 'number' ? window.ratio * limit : limit)
+      const margin = (limit - used) - limit * reserveRatioFor(window.id)
+      if (surplus === null || margin < surplus) surplus = margin
+    }
+    return surplus === null ? Number.POSITIVE_INFINITY : surplus
+  }
   if (!delegated && !fresh && healthy) {
     // Respect the key this conversation is already on: a manual choice must survive, and a
     // healthy key must not be abandoned just because another one is quieter.
@@ -125,6 +143,26 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
       return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'pinned' }
     }
     const now = typeof options.now === 'number' ? options.now : Date.now()
+    // Run the current key down to its reserve, then move once: the goal is to spend every key
+    // down to the last usable drop without ever being refused. Reserve is checked before the
+    // margin, because "nearly out" is exactly when a small improvement is worth a migration.
+    const surplus = surplusOf(current.provider)
+    if (surplus !== Number.POSITIVE_INFINITY && surplus <= 0) {
+      const best = (Array.isArray(keys) ? keys : [])
+        .filter((entry) => entry && typeof entry.provider === 'string'
+          && entry.provider.startsWith('ustc-') && entry.provider !== PROVIDER
+          && (allowed === null || allowed === undefined || allowed.has(entry.provider))
+          && usable(entry) && entry.provider !== current.provider)
+        .map((entry) => ({ provider: entry.provider, surplus: surplusOf(entry.provider) }))
+        .filter((entry) => entry.surplus > 0)
+        .sort((a, b) => b.surplus - a.surplus)[0]
+      if (best !== undefined) {
+        migrateWatch.delete(sessionId)
+        if (typeof sessionId === 'string') setSticky(sessionId, best.provider)
+        return { provider: best.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'reserve' }
+      }
+      // Every key is inside its reserve: staying put cannot be worse than a pointless move.
+    }
     const candidate = pickPoolKey(keys, null, allowed)
     const worstOfProvider = (id) => (keys || []).filter((entry) => entry && entry.provider === id)
       .map((entry) => Math.max(0, ...(Array.isArray(entry.windows) ? entry.windows : []).map((window) => (window && typeof window.ratio === 'number' ? window.ratio : 0)), 0))
@@ -188,6 +226,32 @@ export const MIGRATE_MARGIN = 0.10
  * A single poll is a snapshot of a moving number; two minutes of agreement is evidence.
  */
 export const MIGRATE_STABLE_MS = 120_000
+
+/**
+ * Fraction of a window's limit kept as a safety reserve.
+ *
+ * A request's cost is unknown before it runs, so a key is abandoned while it still has this much
+ * left. That is what makes "use every key to the last drop" work without a single 422: the
+ * conversation leaves before the wall, not after it. 1% of 70 is ~12 minutes of measured usage
+ * on this account, while an ordinary turn costs 0.05-0.35.
+ */
+export const RESERVE_RATIO = 0.01
+
+/**
+ * Safety reserve per budget window, as a fraction of that window's limit (user, 2026-12-14).
+ *
+ * A window that refills in three hours can afford a wider reserve than one that refills once a
+ * day. Each window is checked on its own: any single window can refuse the next request, so the
+ * tightest one decides, not an average.
+ */
+export const RESERVE_BY_WINDOW = { '3h': 0.03, '12h': 0.02, '24h': 0.01 }
+
+/** Reserve for one window id, falling back to the flat ratio for unknown windows. */
+export function reserveRatioFor(windowId) {
+  return Object.prototype.hasOwnProperty.call(RESERVE_BY_WINDOW, windowId)
+    ? RESERVE_BY_WINDOW[windowId]
+    : RESERVE_RATIO
+}
 
 /**
  * How long a key must keep failing before the pool stops using it.
@@ -521,7 +585,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.10.0';
+const PLUGIN_VERSION = '3.11.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;

@@ -264,3 +264,52 @@ test('a pinned conversation keeps its key until the wall (R-S1)', async () => {
   const moved = mod.nextSelectionFor({ provider: 'ustc-b', model: 'm' }, walled, 'sess-pinned', { allowed, now })
   assert.equal(moved.changed, true, 'the wall overrides a pin: ' + JSON.stringify(moved))
 })
+
+test('a key inside its reserve is left before the wall, without waiting for a 422', async () => {
+  const mod = await import('../index.js')
+  const now = 4_000_000
+  // flh is nearly spent in the 12h window: 68.9 of 70 -> 1.1 left, reserve 2% = 1.4.
+  // wjh still has 2.2 left of its reserve 1.4. The conversation must move BEFORE the refusal.
+  const keys = [
+    { provider: 'ustc-flh', enabled: true, windows: [{ id: '12h', limit: 70, used: 68.9, ratio: 68.9 / 70 }] },
+    { provider: 'ustc-wjh', enabled: true, windows: [{ id: '12h', limit: 70, used: 67.8, ratio: 67.8 / 70 }] },
+  ]
+  const allowed = new Set(['ustc-flh', 'ustc-wjh'])
+  const decision = mod.nextSelectionFor({ provider: 'ustc-flh', model: 'm' }, keys, 'sess-reserve', { allowed, now })
+  assert.equal(decision.reason, 'reserve', 'exhaustion is decided by reserve, not by a failure: ' + JSON.stringify(decision))
+  assert.equal(decision.changed, true)
+  assert.equal(decision.provider, 'ustc-wjh')
+})
+
+test('reserve is per window: 3h keeps 3% and 24h keeps 1%', async () => {
+  const mod = await import('../index.js')
+  assert.equal(mod.reserveRatioFor('3h'), 0.03)
+  assert.equal(mod.reserveRatioFor('12h'), 0.02)
+  assert.equal(mod.reserveRatioFor('24h'), 0.01)
+  assert.equal(mod.reserveRatioFor('7d'), 0.01, 'unknown windows fall back to the flat ratio')
+  const now = 5_000_000
+  // 3h window: 29.2 of 30 left 0.8, reserve 3% = 0.9 -> inside reserve even though 12h is fine.
+  const keys = [
+    { provider: 'ustc-a', enabled: true, windows: [
+      { id: '3h', limit: 30, used: 29.2, ratio: 29.2 / 30 },
+      { id: '12h', limit: 70, used: 30, ratio: 30 / 70 },
+    ] },
+    { provider: 'ustc-b', enabled: true, windows: [{ id: '3h', limit: 30, used: 10, ratio: 10 / 30 }] },
+  ]
+  const allowed = new Set(['ustc-a', 'ustc-b'])
+  const decision = mod.nextSelectionFor({ provider: 'ustc-a', model: 'm' }, keys, 'sess-window', { allowed, now })
+  assert.equal(decision.reason, 'reserve', 'the tightest window decides: ' + JSON.stringify(decision))
+  assert.equal(decision.provider, 'ustc-b')
+})
+
+test('when every key is inside its reserve the conversation stays put', async () => {
+  const mod = await import('../index.js')
+  const now = 6_000_000
+  const spent = [
+    { provider: 'ustc-a', enabled: true, windows: [{ id: '12h', limit: 70, used: 69.5, ratio: 69.5 / 70 }] },
+    { provider: 'ustc-b', enabled: true, windows: [{ id: '12h', limit: 70, used: 69.6, ratio: 69.6 / 70 }] },
+  ]
+  const allowed = new Set(['ustc-a', 'ustc-b'])
+  const decision = mod.nextSelectionFor({ provider: 'ustc-a', model: 'm' }, spent, 'sess-all-spent', { allowed, now })
+  assert.equal(decision.changed, false, 'a pointless move is worse than staying: ' + JSON.stringify(decision))
+})
