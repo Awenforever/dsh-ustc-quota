@@ -143,6 +143,31 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
       return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'pinned' }
     }
     const now = typeof options.now === 'number' ? options.now : Date.now()
+    // Absolute headroom per window, keyed by window id, so 70-unit and 30-unit windows are compared
+    // in their own units instead of in percentage points.
+    const headroomByWindow = (id) => {
+      const entry = (Array.isArray(keys) ? keys : []).find((k) => k && k.provider === id)
+      const map = new Map()
+      for (const window of Array.isArray(entry && entry.windows) ? entry.windows : []) {
+        if (!window || typeof window.limit !== 'number' || window.limit <= 0) continue
+        const used = typeof window.used === 'number' ? window.used : (typeof window.ratio === 'number' ? window.ratio * window.limit : window.limit)
+        map.set(window.id, window.limit - used)
+      }
+      return map
+    }
+    // A move is worth its cache only when some window could take at least MIGRATE_UNITS more
+    // work than the current key can in that same window.
+    const betterByUnits = (candidateId) => {
+      const mine = headroomByWindow(current.provider)
+      const theirs = headroomByWindow(candidateId)
+      let best = 0
+      for (const [id, left] of theirs) {
+        if (!mine.has(id)) continue
+        const gain = left - mine.get(id)
+        if (gain > best) best = gain
+      }
+      return best
+    }
     // Run the current key down to its reserve, then move once: the goal is to spend every key
     // down to the last usable drop without ever being refused. Reserve is checked before the
     // margin, because "nearly out" is exactly when a small improvement is worth a migration.
@@ -175,7 +200,10 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
     // to hand one conversation back and forth five times in eight minutes (2026-12-14 field
     // report); each move threw away a prompt cache and none of them helped.
     const candidateWorst = worstOfProvider(candidate.provider)
-    if (candidateWorst > worst - MIGRATE_MARGIN) {
+    const gain = betterByUnits(candidate.provider)
+    const ratioSaysMove = candidateWorst <= worst - MIGRATE_MARGIN
+    const unitsSayMove = gain >= MIGRATE_UNITS
+    if (!(unitsSayMove || ratioSaysMove)) {
       migrateWatch.delete(sessionId)
       return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'sticky' }
     }
@@ -219,6 +247,15 @@ export const WALL_RATIO = 0.9
  * (2026-12-14 field report). Ten points is "clearly quieter", not "noise".
  */
 export const MIGRATE_MARGIN = 0.10
+
+/**
+ * The same idea as MIGRATE_MARGIN, in units of the budget window rather than percentage points.
+ *
+ * A point is 0.7 units of a 70-point window and 0.3 of a 30-point one, so a percentage margin
+ * means different things on different windows. A move must buy at least this much extra work in
+ * the window that is tightest for the current key.
+ */
+export const MIGRATE_UNITS = 3
 
 /**
  * How long a candidate must stay clearly better before the conversation is moved.
@@ -585,7 +622,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.11.0';
+const PLUGIN_VERSION = '3.12.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;

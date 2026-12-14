@@ -313,3 +313,32 @@ test('when every key is inside its reserve the conversation stays put', async ()
   const decision = mod.nextSelectionFor({ provider: 'ustc-a', model: 'm' }, spent, 'sess-all-spent', { allowed, now })
   assert.equal(decision.changed, false, 'a pointless move is worse than staying: ' + JSON.stringify(decision))
 })
+
+test('a move is judged in window units, not percentage points (absolute headroom)', async () => {
+  const mod = await import('../index.js')
+  const now = 7_000_000
+  // The discriminating case: the two keys' WORST ratios are 0.867 vs 0.857 -- only one point
+  // apart, so the percentage rule refuses the move. In units, the current key has 4.0 left in its
+  // 30-unit window while the candidate has 20.0: a 16-unit gain. That is what "absolute headroom"
+  // means, and it is the case the ratio margin could not express.
+  const keys = [
+    { provider: 'ustc-a', enabled: true, windows: [
+      { id: '3h', limit: 30, used: 26.0, ratio: 26 / 30 },
+      { id: '12h', limit: 70, used: 30.0, ratio: 30 / 70 },
+    ] },
+    { provider: 'ustc-b', enabled: true, windows: [
+      { id: '3h', limit: 30, used: 10.0, ratio: 10 / 30 },
+      { id: '12h', limit: 70, used: 60.0, ratio: 60 / 70 },
+    ] },
+  ]
+  const allowed = new Set(['ustc-a', 'ustc-b'])
+  const first = mod.nextSelectionFor({ provider: 'ustc-a', model: 'm' }, keys, 'sess-units', { allowed, now })
+  const ratioOnly = 0.857 <= 0.867 - 0.10
+  assert.equal(ratioOnly, false, 'the percentage rule alone must not trigger here (premise of the test)')
+  assert.equal(first.changed, false, 'the first reading only starts the watch: ' + JSON.stringify(first))
+  // Two minutes later the advantage has persisted, so the move is allowed even though the
+  // percentage rule would never fire (its gap is one point).
+  const second = mod.nextSelectionFor({ provider: 'ustc-a', model: 'm' }, keys, 'sess-units', { allowed, now: now + 121_000 })
+  assert.equal(second.changed, true, 'a 16-unit gain that persists must migrate: ' + JSON.stringify(second))
+  assert.equal(second.provider, 'ustc-b')
+})
