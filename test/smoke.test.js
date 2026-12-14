@@ -151,4 +151,10 @@ test('the pre-step hook reaches its decision instead of dying inside the try blo
   const reply = await callRoute(route, 'GET')
   const body = JSON.parse(reply.body)
   assert.equal(body.stepError, null, 'the pre-step hook must complete without an internal error: ' + JSON.stringify(body.stepError))
+  // Counters must exist and be numbers: the 40-record ring is evicted by ordinary traffic, so
+  // acceptance reads totals that cannot disappear.
+  assert.equal(typeof body.counts, 'object', 'the route must expose move counters')
+  for (const field of ['total', 'changed', 'sticky', 'new', 'migrate', 'delegated', 'firstStep', 'sessions']) {
+    assert.equal(typeof body.counts[field], 'number', 'counter ' + field + ' must be numeric: ' + JSON.stringify(body.counts))
+  }
 })

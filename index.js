@@ -453,7 +453,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.9.3';
+const PLUGIN_VERSION = '3.9.4';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1888,6 +1888,8 @@ export function createReader(ctx, settings, poolKeySource = null) {
       generatedAt: new Date(now).toISOString(),
       pollAfterMs,
       source: discovered.source,
+      // Acceptance has to prove which threshold is live, not assume it.
+      wallRatio: WALL_RATIO,
       warnings: discovered.warnings,
       defaultProvider,
       keys,
