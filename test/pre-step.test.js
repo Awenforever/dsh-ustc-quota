@@ -127,8 +127,12 @@ const twoKeys = [
 test('S-sticky: a healthy conversation below the wall keeps its key', async (t) => {
   const { hooks } = await mount(t, { keys: twoKeys, ratios: { USTC_POOL_A_API_KEY: 0.2, USTC_POOL_B_API_KEY: 0.1 } })
   const { agent, selects } = makeAgent('ustc-a')
-  for (const hook of preStep(hooks)) await hook({ agent, step: 5 }, () => {})
-  assert.deepEqual(selects, [], 'a healthy key must not be disturbed: ' + JSON.stringify(selects))
+  // Establish affinity first (a new conversation is allocated), then assert that the next wake --
+  // which the host reports as step 1 again -- does NOT move it.
+  for (const hook of preStep(hooks)) await hook({ agent, step: 1 }, () => {})
+  const afterFirst = selects.length
+  for (const hook of preStep(hooks)) await hook({ agent, step: 1 }, () => {})
+  assert.equal(selects.length, afterFirst, 'a healthy key must not be disturbed on the next wake: ' + JSON.stringify(selects))
 })
 
 test('S1 wall: a conversation on a key at/over the wall moves on the next step', async (t) => {
@@ -217,8 +221,11 @@ test('S3 500: a server error must not cost the key its place', async (t) => {
     for await (const chunk of stream) { void chunk }
   }
   const { agent, selects } = makeAgent('ustc-s1', 'session-500')
-  for (const hook of preStep(hooks)) await hook({ agent, step: 8 }, () => {})
-  assert.deepEqual(selects, [], 'a 500 is not the key\'s fault: ' + JSON.stringify(selects))
+  // Warm the affinity, then require that the 500 leaves the conversation where it is.
+  for (const hook of preStep(hooks)) await hook({ agent, step: 1 }, () => {})
+  const afterWarm = selects.length
+  for (const hook of preStep(hooks)) await hook({ agent, step: 2 }, () => {})
+  assert.equal(selects.length, afterWarm, 'a 500 is not the key\'s fault: ' + JSON.stringify(selects))
 })
 
 test('S6 delete-in-use: a conversation moves off a deleted key', async (t) => {
@@ -311,4 +318,18 @@ test('without a credentials service the environment still resolves the key', asy
   })
   const row = (JSON.parse(body).keys || [])[0] || {}
   assert.equal(row.ok, true, 'the environment value must be used when the service is absent: ' + JSON.stringify(row))
+})
+
+test('a wake after idle is not a new conversation (step resets to 1)', async (t) => {
+  // dsh-agent-loop sets step: 0 when the driver wakes, so pre-step reports step 1 again after every
+  // pause. The old fresh = (step <= 1) rule therefore re-allocated the conversation on every user
+  // message -- exactly the field complaint that a chosen key kept switching.
+  const keys = [{ id: 'w1', credential: 'USTC_POOL_W1_API_KEY' }, { id: 'w2', credential: 'USTC_POOL_W2_API_KEY' }]
+  const { hooks } = await mount(t, { keys, ratios: { USTC_POOL_W1_API_KEY: 0.5, USTC_POOL_W2_API_KEY: 0.2 } })
+  const { agent, selects } = makeAgent('ustc-w1', 'session-wake')
+  for (const hook of preStep(hooks)) await hook({ agent, step: 1 }, () => {})
+  const first = selects.length
+  // second wake: same session, host again says step 1; the pool must keep its affinity
+  for (const hook of preStep(hooks)) await hook({ agent, step: 1 }, () => {})
+  assert.equal(selects.length, first, 'a second step-1 wake must not re-allocate: ' + JSON.stringify(selects))
 })

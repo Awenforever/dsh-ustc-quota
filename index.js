@@ -628,7 +628,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.13.2';
+const PLUGIN_VERSION = '3.14.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1090,7 +1090,7 @@ export function apply(ctx, config) {
       // key the user set as their default. If the conversation already sits on that key, it is the
       // user's choice, not an allocation: pin it (the wall still overrides, see nextSelectionFor).
       if (currentId !== null && currentId.startsWith('ustc-') && currentId !== PROVIDER
-        && Number.isFinite(step) && step <= 1) {
+        && (sessionId === null ? false : poolSticky.get(sessionId) === undefined)) {
         try {
           const defaults = ctx.get('agentDefaultModel')
           const chosen = defaults && typeof defaults.currentSelection === 'function' ? defaults.currentSelection() : null
@@ -1118,8 +1118,11 @@ export function apply(ctx, config) {
         return filtered
       })()
       const depth = agent && agent.options && Number.isFinite(agent.options.subagentDepth) ? agent.options.subagentDepth : 0
-      // Step 1 is a new conversation (or a child's first step): allocate, do not inherit.
-      const firstStep = Number.isFinite(step) && step <= 1
+      // A conversation is new when the pool has never seen it: no sticky entry yet. `step` cannot
+      // answer this -- dsh-agent-loop resets step to 0 whenever the driver wakes, so step <= 1
+      // recurs after every idle pause, and treating that as "new" re-allocated the conversation on
+      // every user message (2026-12-15 field report: a manual key kept being switched).
+      const firstStep = sessionId === null || poolSticky.get(sessionId) === undefined
       const decision = nextSelectionFor(current, snapshotKeys, sessionId, {
         allowed,
         delegated: depth > 0,
