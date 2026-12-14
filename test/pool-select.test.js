@@ -79,7 +79,8 @@ test('the default key is not rotated while it is healthy and far from the wall',
   const { UpdateService } = await import('../index.js').catch(() => ({}))
   const source = (await import('node:fs')).readFileSync(new URL('../index.js', import.meta.url), 'utf8')
   assert.equal(source.includes('const mustMove = mustRotateDefault(currentEntry, vanished)'), true, 'rotation must be threshold driven')
-  assert.equal(source.includes("reason: mustMove ? pick.reason : 'hold'"), true, 'a held default must say so')
+  assert.equal(source.includes("mustMove ? (pick.provider === composed.provider ? 'walled-no-better' : pick.reason) : 'hold'"), true, 'a held default must say so')
+  assert.equal(source.includes("'walled-no-better'"), true, 'and "must move but nothing is quieter" must be distinguishable from a hold')
 })
 
 test('a fresh failure does not move a conversation', () => {

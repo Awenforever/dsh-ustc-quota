@@ -622,7 +622,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.13.0';
+const PLUGIN_VERSION = '3.13.1';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1231,7 +1231,10 @@ export function apply(ctx, config) {
         pick: pick.provider,
         defaultProvider: composed.provider,
         // `hold` means the default was left alone on purpose; the card shows it as "keeping".
-        reason: mustMove ? pick.reason : 'hold',
+        // `walled-no-better` is the different case where the default must move but every key is at
+        // or over the wall, so the least-loaded pick is the one already in use. Reporting that as
+        // pick.reason ("new"/"sticky") hid the reason behind an unrelated word.
+        reason: mustMove ? (pick.provider === composed.provider ? 'walled-no-better' : pick.reason) : 'hold',
         changed,
         error,
         at: Date.now(),
