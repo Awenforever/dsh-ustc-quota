@@ -453,7 +453,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.9.2';
+const PLUGIN_VERSION = '3.9.3';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -585,7 +585,22 @@ export function apply(ctx, config) {
 
   let lastPoolMove = null
   const poolMoves = []
+  // Lifetime-of-process totals. The ring above is evicted by ordinary traffic within minutes,
+  // so acceptance has to read totals that cannot disappear.
+  const moveCounts = { total: 0, changed: 0, sticky: 0, new: 0, migrate: 0, delegated: 0, firstStep: 0, sessions: 0 }
+  const seenSessions = new Set()
   const noteMove = (record) => {
+    moveCounts.total += 1
+    if (record.changed === true) moveCounts.changed += 1
+    if (record.reason === 'sticky') moveCounts.sticky += 1
+    else if (record.reason === 'new') moveCounts.new += 1
+    else if (record.reason === 'migrate') moveCounts.migrate += 1
+    if (record.delegated === true) moveCounts.delegated += 1
+    if (record.step === 1) moveCounts.firstStep += 1
+    if (typeof record.sessionId === 'string' && !seenSessions.has(record.sessionId)) {
+      seenSessions.add(record.sessionId)
+      moveCounts.sessions = seenSessions.size
+    }
     poolMoves.unshift(record)
     while (poolMoves.length > 40) poolMoves.pop()
   }
@@ -1048,7 +1063,7 @@ export function apply(ctx, config) {
       const body = JSON.stringify({
         ok: true, last: lastCall, move: lastPoolMove, moves: poolMoves.slice(0, 25),
         // A silent no-op used to look exactly like "nothing to do": report the hook's own state.
-        stepError: lastStepError, snapshotReady: poolSnapshot !== null,
+        stepError: lastStepError, snapshotReady: poolSnapshot !== null, counts: moveCounts,
       })
       response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
       response.end(body)
