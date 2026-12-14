@@ -343,3 +343,20 @@ test('a move is judged in window units, not percentage points (absolute headroom
   assert.equal(second.changed, true, 'a 16-unit gain that persists must migrate: ' + JSON.stringify(second))
   assert.equal(second.provider, 'ustc-b')
 })
+
+test('staying put is never recorded as a migration', async () => {
+  // 2026-12-15: with every key over a (test) wall the ring showed five records reading
+  // "lja->lja migrate changed=false" while counts.migrate climbed -- the acceptance counter was
+  // counting non-migrations. Whatever the pick said, a kept key must read as sticky.
+  const mod = await import('../index.js')
+  const now = 8_000_000
+  const keys = [
+    { provider: 'ustc-a', enabled: true, windows: [{ id: '12h', limit: 70, used: 60 }] },
+    { provider: 'ustc-b', enabled: true, windows: [{ id: '12h', limit: 70, used: 66 }] },
+  ]
+  const allowed = new Set(['ustc-a', 'ustc-b'])
+  // a is the least loaded, so the pick equals the current provider -> nothing moves.
+  const decision = mod.nextSelectionFor({ provider: 'ustc-a', model: 'm' }, keys, 'sess-put', { allowed, now })
+  assert.equal(decision.changed, false, 'nothing may move: ' + JSON.stringify(decision))
+  assert.equal(decision.reason, 'sticky', 'a kept key must not borrow the word migrate: ' + JSON.stringify(decision))
+})

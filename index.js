@@ -223,7 +223,13 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
     if (typeof sessionId === 'string') setSticky(sessionId, candidate.provider)
     return { provider: candidate.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'migrate' }
   }
-  if (pick.provider === current.provider) return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: pick.reason }
+  if (pick.provider === current.provider) {
+    // Nothing moved, so the record must not borrow pickPoolKey's word for it. pickPoolKey says
+    // 'migrate' when the sticky key was not the best candidate; when that candidate happens to BE
+    // the current key the pool stayed put, and reporting 'migrate' inflated the migrate counter
+    // and made the acceptance evidence read as a migration that never happened (2026-12-15).
+    return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'sticky' }
+  }
   return {
     provider: pick.provider,
     model: current.model,
@@ -622,7 +628,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.13.1';
+const PLUGIN_VERSION = '3.13.2';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
