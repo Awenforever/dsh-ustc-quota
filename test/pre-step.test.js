@@ -57,6 +57,7 @@ async function mount(t, options = {}) {
         }
       }
       if (name === 'credentials') {
+        if (options.noCredentials === true) return undefined
         return {
           // The stub fetch maps authorization back to a key, so each provider can answer with
           // its own quota instead of sharing one number.
@@ -274,4 +275,22 @@ test('S7 rotation decision: hold a healthy default, move one at the wall', async
   assert.equal(mod.mustRotateDefault(blocked, false), true, 'a blocked default must move: ' + JSON.stringify(blocked))
   assert.equal(mod.mustRotateDefault(undefined, true), true, 'a default whose key was deleted must move')
   assert.equal(mod.mustRotateDefault(undefined, false), true, 'a pool with no default must seed one')
+})
+
+test('a profile without a credentials service says so instead of a bare no-key', async (t) => {
+  // 2026-12-15: the web template mounts no credentials service, so ctx.get('credentials') is
+  // undefined and every key reported exactly "no-key" -- which reads like a bad key rather than a
+  // missing service. The row must name the missing service.
+  const keys = [{ id: 'n1', credential: 'USTC_POOL_N1_API_KEY' }]
+  const { routes } = await mount(t, { keys, ratios: { USTC_POOL_N1_API_KEY: 0.2 }, noCredentials: true })
+  const snapRoute = routes.get('/plugins/dsh-ustc-quota/snapshot')
+  assert.ok(snapRoute !== undefined, 'the snapshot route must exist')
+  const body = await new Promise((resolve) => {
+    const response = { statusCode: 200, headersSent: false, writableEnded: false, destroyed: false, writeHead(c) { this.statusCode = c; return this }, end(b) { this.writableEnded = true; resolve(String(b || '{}')) }, on() {} }
+    snapRoute.handler({ method: 'GET', url: '/plugins/dsh-ustc-quota/snapshot', headers: { host: '127.0.0.1:1', origin: 'http://127.0.0.1:1' }, socket: { remoteAddress: '127.0.0.1' }, on() {} }, response)
+  })
+  const snap = JSON.parse(body)
+  const row = (snap.keys || [])[0] || {}
+  assert.equal(row.ok, false)
+  assert.equal(row.error, 'no-key:no-credentials-service', 'the missing service must be named: ' + JSON.stringify(row.error))
 })
