@@ -453,7 +453,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.9.4';
+const PLUGIN_VERSION = '3.9.5';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -859,6 +859,11 @@ export function apply(ctx, config) {
         removedKeyIds = readRemovedIds()
       }
       dropCache()
+      // The hook decides from poolSnapshot, which is refreshed on a timer. Rebuild it now so a
+      // block/unblock applies to the very next step instead of the next poll cycle.
+      void reader.snapshot(false, 'zh')
+        .then((snap) => { if (snap && Array.isArray(snap.keys)) poolSnapshot = snap })
+        .catch(() => {})
       // Blocking a key must take effect at once: the rotation tick is 5 minutes away, and a
       // conversation created in between makes its first call on the key we just blocked
       // (the host fixes a step's selection before the pre-step hook can move it).
