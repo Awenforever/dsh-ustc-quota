@@ -188,6 +188,17 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
       return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'pinned' }
     }
     const now = typeof options.now === 'number' ? options.now : Date.now()
+    // Concurrency pressure sheds load even below the quota wall. Without this every conversation
+    // that had landed on one key stayed there until its first 429, which is exactly when the
+    // burst has already failed (user 2026-12-15: all conversations on one key, high concurrency).
+    {
+      const shed = congestionShed(current.provider, keys, allowed, now)
+      if (shed !== null) {
+        migrateWatch.delete(sessionId)
+        if (typeof sessionId === 'string') setSticky(sessionId, shed)
+        return { provider: shed, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'congestion' }
+      }
+    }
     // Absolute headroom per window, keyed by window id, so 70-unit and 30-unit windows are compared
     // in their own units instead of in percentage points.
     const headroomByWindow = (id) => {
@@ -290,6 +301,16 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
     return { provider: candidate.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'migrate' }
   }
   if (pick.provider === current.provider) {
+    // A subagent's key is sticky like anyone's, but a delegated call has no prompt cache worth
+    // protecting for a single tool call: it sheds under concurrency pressure too.
+    if (delegated) {
+      const shed = congestionShed(current.provider, keys, allowed, Date.now())
+      if (shed !== null) {
+        migrateWatch.delete(sessionId)
+        if (typeof sessionId === 'string') setSticky(sessionId, shed)
+        return { provider: shed, model: pick.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'congestion' }
+      }
+    }
     // Nothing moved, so the record must not borrow pickPoolKey's word for it. pickPoolKey says
     // 'migrate' when the sticky key was not the best candidate; when that candidate happens to BE
     // the current key the pool stayed put, and reporting 'migrate' inflated the migrate counter
@@ -641,6 +662,146 @@ export function inFlightOf(provider) {
   return inFlightStreams.get(provider) || 0
 }
 
+/**
+ * Work just assigned to a key whose stream has not started yet. Without this a burst of fresh
+ * allocations all read in-flight = 0 and choose the same key; the assignment marks that key as
+ * busy for a short hold so the next allocation in the same burst moves on to the next key.
+ */
+const recentAllocations = new Map()
+/** How long an assignment counts as live load. */
+export const ALLOCATION_HOLD_MS = 20_000
+function noteAllocation(provider) {
+  if (typeof provider !== 'string' || provider === '') return
+  const now = Date.now()
+  const list = (recentAllocations.get(provider) || []).filter((t) => now - t < ALLOCATION_HOLD_MS)
+  list.push(now)
+  recentAllocations.set(provider, list)
+}
+function recentAllocationsOf(provider) {
+  if (typeof provider !== 'string') return 0
+  const now = Date.now()
+  const list = (recentAllocations.get(provider) || []).filter((t) => now - t < ALLOCATION_HOLD_MS)
+  if (list.length === 0) recentAllocations.delete(provider)
+  else recentAllocations.set(provider, list)
+  return list.length
+}
+
+/** A key carrying this many live requests may shed work even below the quota wall. */
+export const CONGESTION_MIN_LOAD = 2
+/** A neighbour must have at least this many fewer live requests before a shed is worth the cache. */
+export const CONGESTION_GAP = 2
+
+const WINDOW_LENGTH_MS = { '3h': 3 * 3600_000, '12h': 12 * 3600_000, '24h': 24 * 3600_000 }
+
+/** What one window says about its key's pressure (units and ratios, never raw fractions across sizes). */
+function windowsForIdle(entry, now) {
+  const views = []
+  for (const window of Array.isArray(entry && entry.windows) ? entry.windows : []) {
+    if (!window) continue
+    const hasLimit = typeof window.limit === 'number' && window.limit > 0
+    const used = hasLimit
+      ? (typeof window.used === 'number' ? window.used : (typeof window.ratio === 'number' ? window.ratio * window.limit : null))
+      : null
+    const ratio = typeof window.ratio === 'number' ? window.ratio : (used !== null && hasLimit ? used / window.limit : null)
+    if (ratio === null && used === null) continue
+    const length = WINDOW_LENGTH_MS[window.id]
+    let projected = null
+    if (hasLimit && used !== null && typeof window.resetAt === 'string' && typeof length === 'number') {
+      const resetAt = Date.parse(window.resetAt)
+      if (Number.isFinite(resetAt)) {
+        // Fraction of the window already spent; clamp so a just-reset window does not divide by ~0.
+        const elapsed = Math.min(1, Math.max(0.02, 1 - (resetAt - now) / length))
+        projected = (used / window.limit) / elapsed
+      }
+    }
+    views.push({
+      id: window.id,
+      ratio: ratio === null ? 0 : ratio,
+      headroom: hasLimit && used !== null ? window.limit - used : null,
+      surplus: hasLimit && used !== null ? window.limit - used - window.limit * reserveRatioFor(window.id) : null,
+      projected,
+    })
+  }
+  return views
+}
+
+/**
+ * Layered idleness of one key; lower pressure in an earlier layer always wins.
+ *  0 quota wall     - at the wall (>= WALL_RATIO) or inside any window's reserve: not usable as an
+ *                     "idle" key, only as a last resort
+ *  1 concurrency    - live requests: streams in flight + assignments still inside their hold
+ *  2 absolute headroom - units left in the tightest window (30/70/100 are not comparable in %)
+ *  3 quota pressure - worst used/limit ratio across the windows
+ *  4 time pressure  - worst projected end-of-window ratio at the current pace (ratio / elapsed
+ *                     fraction); a window that resets soon is under less pressure for the same ratio
+ */
+export function idleView(entry, now = Date.now()) {
+  const views = windowsForIdle(entry, now)
+  let worstRatio = 0
+  let headroom = null
+  let surplus = null
+  let projected = null
+  for (const view of views) {
+    worstRatio = Math.max(worstRatio, view.ratio)
+    if (view.headroom !== null && (headroom === null || view.headroom < headroom)) headroom = view.headroom
+    if (view.surplus !== null && (surplus === null || view.surplus < surplus)) surplus = view.surplus
+    if (view.projected !== null && (projected === null || view.projected > projected)) projected = view.projected
+  }
+  const inFlight = inFlightOf(entry && entry.provider)
+  const recent = recentAllocationsOf(entry && entry.provider)
+  return {
+    provider: entry && entry.provider,
+    critical: !!(entry && entry.blocked === true) || worstRatio >= WALL_RATIO || (surplus !== null && surplus <= 0),
+    load: inFlight + recent,
+    inFlight,
+    recent,
+    headroom,
+    worstRatio,
+    projected: projected === null ? 0 : projected,
+  }
+}
+
+/** True when idleView `a` is more idle than `b` (the layered order above). */
+export function isMoreIdle(a, b) {
+  if (a.critical !== b.critical) return !a.critical
+  if (a.load !== b.load) return a.load < b.load
+  const ah = a.headroom === null ? Number.NEGATIVE_INFINITY : a.headroom
+  const bh = b.headroom === null ? Number.NEGATIVE_INFINITY : b.headroom
+  if (ah !== bh) return ah > bh
+  if (a.worstRatio !== b.worstRatio) return a.worstRatio < b.worstRatio
+  if (a.projected !== b.projected) return a.projected < b.projected
+  return false
+}
+
+/**
+ * Whether a conversation already on `currentProvider` should leave it because of live
+ * concurrency, even though the key is not at its quota wall. Returns the provider to move to, or
+ * null. Only real streams and fresh assignments count; a key carrying CONGESTION_MIN_LOAD or more
+ * sheds to the most idle comfortable neighbour only when that neighbour is CONGESTION_GAP quieter.
+ */
+export function congestionShed(currentProvider, keys, allowed = null, now = Date.now()) {
+  const owned = (provider) => typeof provider === 'string'
+    && provider.startsWith('ustc-')
+    && provider !== PROVIDER
+    && (allowed === null || allowed === undefined || allowed.has(provider))
+  const entries = (Array.isArray(keys) ? keys : []).filter((entry) => entry && owned(entry.provider))
+  const me = entries.find((entry) => entry.provider === currentProvider)
+  if (!me || !usable(me)) return null
+  const mine = idleView(me, now)
+  if (mine.critical) return null // wall / reserve: the quota paths decide
+  if (mine.load < CONGESTION_MIN_LOAD) return null
+  let bestView = null
+  for (const entry of entries) {
+    if (entry.provider === currentProvider || !usable(entry)) continue
+    const view = idleView(entry, now)
+    if (view.critical) continue
+    if (bestView === null || isMoreIdle(view, bestView)) bestView = view
+  }
+  if (bestView === null) return null
+  if (mine.load - bestView.load < CONGESTION_GAP) return null
+  return bestView.provider
+}
+
 /** Pick the key for one model call: sticky first, then the least-loaded healthy one. */
 export function pickPoolKey(keys, sessionId, allowed = null) {
   // Only providers the pool owns take part: a user-declared ustc-<name> row is theirs, and
@@ -661,30 +822,6 @@ export function pickPoolKey(keys, sessionId, allowed = null) {
     }
     return worst
   }
-  // "Least loaded" means the most absolute headroom in the tightest window. Percentages are not
-  // comparable across window sizes (30/70/100): 11% of a 30-unit 3h window has 26.7 units left,
-  // less than 45% of a 100-unit 24h window (55 left), yet max-ratio called the first one
-  // "emptier" and kept feeding it while the other keys' 3h quota expired unused (user report
-  // 2026-12-15: why lja and not flh). Fall back to ratio headroom when a row only has ratios.
-  const headroomOf = (entry) => {
-    let least = null
-    let ratioLeast = null
-    for (const window of Array.isArray(entry.windows) ? entry.windows : []) {
-      if (!window) continue
-      if (typeof window.limit === 'number' && window.limit > 0) {
-        const used = typeof window.used === 'number' ? window.used
-          : (typeof window.ratio === 'number' ? window.ratio * window.limit : null)
-        if (used !== null) {
-          const left = window.limit - used
-          if (least === null || left < least) least = left
-        }
-      } else if (typeof window.ratio === 'number') {
-        const left = 1 - window.ratio
-        if (ratioLeast === null || left < ratioLeast) ratioLeast = left
-      }
-    }
-    return least !== null ? least : ratioLeast
-  }
   const measured = all.filter((entry) => worstOf(entry) !== null)
   const entries = measured.length > 0 ? measured : all
   const stickyProvider = typeof sessionId === 'string' ? poolSticky.get(sessionId) : undefined
@@ -696,26 +833,17 @@ export function pickPoolKey(keys, sessionId, allowed = null) {
     if (held && heldWorst !== null && heldWorst < WALL_RATIO) return { provider: held.provider, reason: 'sticky' }
   }
   // Fresh allocations (a new conversation, a subagent's first step, or a conversation that must
-  // leave a broken key) are spread by in-flight streams first and by headroom second. Picking by
-  // headroom alone sent every new conversation and every sibling subagent to the same single key
-  // until the next poll or a 429; a burst of them is exactly when that hurts. Keys already at the
-  // wall are only used when nothing comfortable is left.
-  const comfortable = entries.filter((entry) => {
-    const worst = worstOf(entry)
-    return worst === null || worst < WALL_RATIO
-  })
-  const pool = comfortable.length > 0 ? comfortable : entries
+  // leave a broken key) use the full layered idleness view: not critical (quota wall / reserve),
+  // then concurrency load (in-flight streams + just-assigned work), then absolute headroom, then
+  // quota ratio, then time pressure. Picking by headroom alone sent every new conversation and
+  // every sibling subagent to the same single key until the next poll or a 429; picking by
+  // one dimension alone was the bug either way.
+  const now = Date.now()
+  const views = entries.map((entry) => idleView(entry, now))
+  const comfortable = views.filter((view) => !view.critical)
+  const pool = comfortable.length > 0 ? comfortable : views
   let best = pool[0]
-  for (const entry of pool) {
-    const load = inFlightOf(entry.provider)
-    const bestLoad = inFlightOf(best.provider)
-    const score = headroomOf(entry)
-    const bestScore = headroomOf(best)
-    const better = load !== bestLoad
-      ? load < bestLoad
-      : (score !== null && bestScore !== null && score > bestScore)
-    if (better) best = entry
-  }
+  for (const view of pool) if (isMoreIdle(view, best)) best = view
   if (typeof sessionId === 'string') setSticky(sessionId, best.provider)
   return { provider: best.provider, reason: stickyProvider === undefined ? 'new' : 'migrate' }
 };
@@ -827,7 +955,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.17.0';
+const PLUGIN_VERSION = '3.18.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1437,6 +1565,9 @@ export function apply(ctx, config) {
             model: decision.model,
             ...(decision.reasoningEffort === undefined ? {} : { reasoningEffort: decision.reasoningEffort }),
           })
+          // The stream this decision starts is not visible in quota numbers yet: hold the target
+          // as busy so the next fresh allocation in a burst goes to a different key.
+          noteAllocation(decision.provider)
         }
         lastPoolMove = { sessionId, from: current.provider, to: decision.provider, reason: decision.reason, changed: decision.changed, delegated: depth > 0, depth, step, at: Date.now() }
         noteMove(lastPoolMove)

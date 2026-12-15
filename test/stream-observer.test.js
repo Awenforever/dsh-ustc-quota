@@ -145,3 +145,58 @@ test('a burst of fresh allocations spreads by in-flight streams instead of one k
   }
   for (const p of ['ustc-a', 'ustc-b', 'ustc-c']) assert.equal(mod.inFlightOf(p), 0, 'all counts released: ' + p)
 })
+
+test('an existing conversation sheds off a congested key even below the quota wall', async (t) => {
+  const { handlers } = await mount(t)
+  const hook = (handlers.get('llm/stream') || [])[0]
+  const mod = await import('../index.js')
+  assert.ok(hook, 'stream hook mounted')
+  const now = Date.now()
+  const key = (provider, ratio) => ({
+    provider, blocked: false,
+    windows: [
+      { id: '3h', limit: 30, used: 30 * ratio, ratio, resetAt: '2026-12-16T00:00:00+08:00' },
+      { id: '12h', limit: 70, used: 70 * ratio, ratio, resetAt: '2026-12-16T12:00:00+08:00' },
+    ],
+  })
+  // All conversations sit on ustc-a; it is NOT near its wall (30% / 20%). b and c are empty.
+  const keys = [key('ustc-a', 0.3), key('ustc-b', 0.2), key('ustc-c', 0.25)]
+  const allowed = new Set(keys.map((k) => k.provider))
+  const current = { provider: 'ustc-a', model: 'deepseek-flash' }
+  const quiet = mod.nextSelectionFor(current, keys, 'shed-session-quiet', { allowed, fresh: false, now })
+  assert.equal(quiet.changed, false, 'without concurrency pressure an existing conversation stays (wall-below no migration): ' + JSON.stringify(quiet))
+  assert.equal(quiet.reason, 'sticky')
+  // Two streams are now live on ustc-a (other conversations), none anywhere else.
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  async function* upstream() {
+    yield { type: 'text-delta', text: 'x' }
+    await gate
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
+  const open = async (provider) => {
+    const stream = hook({ sessionId: 'busy-' + provider, provider, model: 'deepseek-flash' }, () => upstream())
+    const it = stream[Symbol.asyncIterator]()
+    await it.next()
+    return it
+  }
+  const opened = []
+  try {
+    opened.push(await open('ustc-a'))
+    opened.push(await open('ustc-a'))
+    assert.equal(mod.inFlightOf('ustc-a'), 2)
+    const moved = mod.nextSelectionFor(current, keys, 'shed-session-quiet', { allowed, fresh: false, now: Date.now() })
+    assert.equal(moved.changed, true, 'a congested key must shed below the wall: ' + JSON.stringify(moved))
+    assert.equal(moved.reason, 'congestion')
+    assert.equal(moved.provider, 'ustc-b', 'it moves to the most idle comfortable neighbour (largest absolute headroom): ' + JSON.stringify(moved))
+    // Now ustc-b has a stream too: the next shed goes to the remaining idle key, not to ustc-b.
+    opened.push(await open('ustc-b'))
+    const next = mod.nextSelectionFor(current, keys, 'shed-session-second', { allowed, fresh: false, now: Date.now() })
+    assert.equal(next.changed, true)
+    assert.equal(next.provider, 'ustc-c', 'shedding spreads, it does not pile everyone on one neighbour: ' + JSON.stringify(next))
+  } finally {
+    release()
+    for (const it of opened) await it.return()
+  }
+  for (const p of ['ustc-a', 'ustc-b', 'ustc-c']) assert.equal(mod.inFlightOf(p), 0, 'released: ' + p)
+})

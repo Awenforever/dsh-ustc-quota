@@ -498,3 +498,19 @@ test('a plugin reload does not re-allocate running conversations (affinity survi
   for (const hook of preStep(hooks)) await hook({ agent: second.agent, step: 1 }, () => {})
   assert.equal(second.selects.length, 0, 'a reloaded plugin must keep the conversation on its key: ' + JSON.stringify(second.selects))
 })
+
+test('a burst of new conversations spreads across keys (allocations count as live load)', async (t) => {
+  // Unique provider ids: recent assignments are module-global and earlier tests in this file
+  // have just allocated on ustc-a/b.
+  const keys = [{ id: 'ba', credential: 'USTC_POOL_BA_API_KEY' }, { id: 'bb', credential: 'USTC_POOL_BB_API_KEY' }, { id: 'bc', credential: 'USTC_POOL_BC_API_KEY' }]
+  const ratios = { USTC_POOL_BA_API_KEY: 0.10, USTC_POOL_BB_API_KEY: 0.12, USTC_POOL_BC_API_KEY: 0.15 }
+  const { hooks } = await mount(t, { keys, ratios })
+  const picks = []
+  for (let i = 0; i < 3; i += 1) {
+    // Every "new" conversation inherits whatever default the host had (here ustc-bc), not the best key.
+    const { agent, selects } = makeAgent('ustc-bc', 'burst-fresh-' + i)
+    for (const hook of preStep(hooks)) await hook({ agent, step: 1 }, () => {})
+    picks.push(selects.length > 0 ? selects[selects.length - 1].provider : 'ustc-bc')
+  }
+  assert.deepEqual(picks, ['ustc-ba', 'ustc-bb', 'ustc-bc'], 'three new conversations in one burst must spread over three keys: ' + JSON.stringify(picks))
+})
