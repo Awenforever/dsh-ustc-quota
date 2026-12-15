@@ -9,7 +9,7 @@
 
 import { networkInterfaces, homedir } from 'node:os'
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 
 import {
   WINDOW_IDS,
@@ -286,8 +286,12 @@ function loadDeriveState() {
   return deriveState
 }
 
-function saveDeriveState() {
+let lastDeriveSaveAt = 0
+function saveDeriveState(force = false) {
   if (deriveState === null) return
+  const now = Date.now()
+  if (!force && now - lastDeriveSaveAt < 30000) return
+  lastDeriveSaveAt = now
   try {
     const file = deriveFilePath()
     const payload = { version: 1, limit24: typeof deriveState.__limit24 === 'number' ? deriveState.__limit24 : null, keys: deriveState }
@@ -296,19 +300,30 @@ function saveDeriveState() {
   } catch { /* advisory only: derivation is an approximation */ }
 }
 
-/** One JSON line per snapshot so the derivation can be checked against keys that do expose 24h. */
+/**
+ * One JSON line per snapshot so the derivation can be checked against keys that do expose 24h.
+ * Identical readings are skipped (a snapshot is built far more often than the 30s poll), and the
+ * file is rotated at 8 MB so a multi-day run cannot fill the disk.
+ */
+let lastSampleSig = null
+let lastSampleAt = 0
 function appendQuotaSample(now, keys) {
   try {
-    const line = JSON.stringify({
-      t: now,
-      keys: keys.map((key) => ({
-        p: key.provider,
-        ok: key.ok !== false,
-        scope: key.budgetScope || null,
-        w: (Array.isArray(key.windows) ? key.windows : []).map((w) => [w.id, w.used, w.limit, w.state, w.source, w.resetAt]),
-      })),
-    })
-    appendFileSync(sampleFilePath(), line + '\n', 'utf8')
+    const rows = keys.map((key) => ({
+      p: key.provider,
+      ok: key.ok !== false,
+      scope: key.budgetScope || null,
+      w: (Array.isArray(key.windows) ? key.windows : []).map((w) => [w.id, w.used, w.limit, w.state, w.source, w.resetAt]),
+    }))
+    const sig = JSON.stringify(rows)
+    if (sig === lastSampleSig && now - lastSampleAt < 1000) return
+    lastSampleSig = sig
+    lastSampleAt = now
+    const file = sampleFilePath()
+    try {
+      if (existsSync(file) && statSync(file).size > 8 * 1024 * 1024) renameSync(file, file + '.1')
+    } catch { /* rotation is best effort */ }
+    appendFileSync(file, JSON.stringify({ t: now, keys: rows }) + '\n', 'utf8')
   } catch { /* never break a snapshot for a telemetry line */ }
 }
 
@@ -731,7 +746,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.16.0';
+const PLUGIN_VERSION = '3.16.1';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -2302,6 +2317,7 @@ export function createReader(ctx, settings, poolKeySource = null) {
       if (known24Limit === 0 && typeof state.__limit24 === 'number') known24Limit = state.__limit24
       if (known24Limit > 0) state.__limit24 = known24Limit
       let dirty = false
+      let boundaryChanged = false
       keys = keys.map((key) => {
         if (key.budgetScope !== 'user') return key
         const prev = state[key.provider] || null
@@ -2313,6 +2329,7 @@ export function createReader(ctx, settings, poolKeySource = null) {
             state[key.provider] = next
             dirty = true
           }
+          if (prev === null || next.endIso !== prev.endIso || nextMorning !== prevMorning) boundaryChanged = true
         }
         const current = state[key.provider] || prev
         const w24 = Array.isArray(key.windows) ? key.windows.find((w) => w && w.id === '24h') : null
@@ -2332,7 +2349,7 @@ export function createReader(ctx, settings, poolKeySource = null) {
         }
         return key
       })
-      if (dirty) saveDeriveState()
+      if (dirty) saveDeriveState(boundaryChanged)
     }
     appendQuotaSample(now, keys);
 
