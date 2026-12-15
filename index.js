@@ -36,6 +36,46 @@ const POOL_ROWS_PATH = '/plugins/dsh-ustc-quota/pool/rows'
 /** session -> key provider, so a conversation stays on the same key until it must move. */
 const poolSticky = new Map()
 const STICKY_LIMIT = 512
+// Affinity must survive a plugin reload. The plugin is reloaded whenever it is updated or toggled
+// in Settings -> Plugins, which rebuilds module state; with an in-memory-only map every existing
+// conversation then looked like a new one and was re-allocated to the single least-loaded key
+// (2026-12-15 field report: four running conversations all jumped onto wmw right after a reload).
+let stickyLoadedFrom = null
+let stickyPersistTimer = null
+const stickyFilePath = () => join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'dsh-ustc-quota.sticky.json')
+function ensureStickyLoaded() {
+  const file = stickyFilePath()
+  if (stickyLoadedFrom === file) return
+  stickyLoadedFrom = file
+  poolSticky.clear()
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    const map = parsed && parsed.sticky && typeof parsed.sticky === 'object' ? parsed.sticky : null
+    if (map !== null) {
+      for (const [sid, provider] of Object.entries(map)) {
+        if (typeof sid === 'string' && typeof provider === 'string') poolSticky.set(sid, provider)
+      }
+    }
+  } catch { /* first run or unreadable: start empty */ }
+}
+function persistStickySoon() {
+  if (stickyPersistTimer !== null) return
+  stickyPersistTimer = setTimeout(() => {
+    stickyPersistTimer = null
+    try {
+      const file = stickyFilePath()
+      const payload = JSON.stringify({ version: 1, sticky: Object.fromEntries(poolSticky) })
+      writeFileSync(file + '.tmp', payload, 'utf8')
+      renameSync(file + '.tmp', file)
+    } catch { /* affinity is advisory; losing it must never break a step */ }
+  }, 1500)
+  if (typeof stickyPersistTimer.unref === 'function') stickyPersistTimer.unref()
+}
+/** Test helper: simulate a plugin reload by dropping the in-memory map. */
+export function forgetStickyMemory() {
+  poolSticky.clear()
+  stickyLoadedFrom = null
+}
 /** The conversation a probe reuses, so repeated acceptance runs do not pile up sessions. */
 let probeSessionId = null
 /** Providers this process has confirmed as pool-owned, so a removed one can still be migrated. */
@@ -58,6 +98,7 @@ function rememberOwned(providers) {
 
 /** Remember a conversation's key without letting the map grow forever. */
 export function setSticky(sessionId, provider) {
+  const unchanged = poolSticky.get(sessionId) === provider
   poolSticky.delete(sessionId)
   poolSticky.set(sessionId, provider)
   while (poolSticky.size > STICKY_LIMIT) {
@@ -65,6 +106,7 @@ export function setSticky(sessionId, provider) {
     if (oldest.done === true) break
     poolSticky.delete(oldest.value)
   }
+  if (!unchanged) persistStickySoon()
 }
 let poolLastCall = null
 
@@ -308,6 +350,8 @@ function saveDeriveState(force = false) {
 let lastSampleSig = null
 let lastSampleAt = 0
 function appendQuotaSample(now, keys) {
+  // Unit tests must not write fixture keys into the real quota sample log.
+  if (process.env.NODE_TEST_CONTEXT) return
   try {
     const rows = keys.map((key) => ({
       p: key.provider,
@@ -746,7 +790,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.16.1';
+const PLUGIN_VERSION = '3.16.2';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1253,6 +1297,9 @@ export function apply(ctx, config) {
     // transaction rejected during startup.
     void ensureRows()
     try {
+      // Load persisted conversation affinity before anything reads poolSticky (the pin check below
+      // reads it too). Without this a plugin reload made every live conversation look new.
+      ensureStickyLoaded()
       const current = agent && agent.model && typeof agent.model.current === 'function' ? agent.model.current() : null
       // Declared before first use: referencing a const above its declaration throws a TDZ
       // ReferenceError, which the catch-all below would swallow -- and then the pool silently
@@ -1317,7 +1364,17 @@ export function apply(ctx, config) {
       // answer this -- dsh-agent-loop resets step to 0 whenever the driver wakes, so step <= 1
       // recurs after every idle pause, and treating that as "new" re-allocated the conversation on
       // every user message (2026-12-15 field report: a manual key kept being switched).
-      const firstStep = sessionId === null || poolSticky.get(sessionId) === undefined
+      // If affinity is missing (first run after an update, or a lost file), the host's own record
+      // still tells an established conversation from a brand-new one: a session has a recorded
+      // model selection only after someone (the pool or the user) selected a model on it. A new
+      // conversation has none and inherits the agent default, so only it gets a fresh allocation.
+      const recordedSelection = (() => {
+        try {
+          const model = agent && agent.model
+          return model && typeof model.recordedSelection === 'function' ? model.recordedSelection() : null
+        } catch { return null }
+      })()
+      const firstStep = sessionId === null || (poolSticky.get(sessionId) === undefined && recordedSelection === null)
       const decision = nextSelectionFor(current, snapshotKeys, sessionId, {
         allowed,
         delegated: depth > 0,

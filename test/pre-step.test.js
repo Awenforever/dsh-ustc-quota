@@ -461,3 +461,40 @@ test('S6: deleting a key moves the live conversation before its next step is pre
   assert.equal(selects.length > 0, true, 'the live conversation must be moved off the deleted key at once')
   assert.notEqual(selects[selects.length - 1].provider, 'ustc-b', JSON.stringify(selects))
 })
+
+test('a plugin reload does not re-allocate running conversations (affinity survives)', async (t) => {
+  // The 2026-12-15 field report: four running conversations all jumped onto wmw right after the
+  // plugin was reloaded (toggled in Settings -> Plugins for an update). Each reload rebuilt the
+  // module state, the in-memory sticky map was empty, so the next step of every conversation was
+  // treated as "new" and all of them were re-allocated to the single least-loaded key.
+  const mod = await import('../index.js')
+  const keys = [{ id: 'a', credential: 'USTC_POOL_A_API_KEY' }, { id: 'b', credential: 'USTC_POOL_B_API_KEY' }, { id: 'c', credential: 'USTC_POOL_C_API_KEY' }]
+  const ratios = { USTC_POOL_A_API_KEY: 0.5, USTC_POOL_B_API_KEY: 0.3, USTC_POOL_C_API_KEY: 0.1 }
+  const { hooks, routes } = await mount(t, { keys, ratios })
+  const first = makeAgent('ustc-a', 'session-reload')
+  for (const hook of preStep(hooks)) await hook({ agent: first.agent, step: 1 }, () => {})
+  const picked = first.selects.length > 0 ? first.selects[first.selects.length - 1].provider : null
+  assert.ok(picked, 'a new conversation is allocated: ' + JSON.stringify(first.selects))
+  // Wait for the debounced sticky write, then change the ranking so the current key is no longer best.
+  await sleep(1700)
+  ratios.USTC_POOL_A_API_KEY = 0.2
+  ratios.USTC_POOL_B_API_KEY = 0.3
+  ratios.USTC_POOL_C_API_KEY = 0.8
+  // Rebuild the snapshot the hook reads (an enable change forces a fresh snapshot).
+  const toggle = routes.get('/plugins/dsh-ustc-quota/key/enable')
+  await new Promise((resolve) => {
+    const response = { statusCode: 200, headersSent: false, writableEnded: false, destroyed: false, writeHead(c) { this.statusCode = c; return this }, end() { this.writableEnded = true; resolve() }, on() {} }
+    toggle.handler({
+      method: 'POST', url: '/plugins/dsh-ustc-quota/key/enable',
+      headers: { host: '127.0.0.1:1', 'content-type': 'application/json', origin: 'http://127.0.0.1:1' },
+      socket: { remoteAddress: '127.0.0.1' },
+      on: (event, handler) => { if (event === 'data') handler(Buffer.from(JSON.stringify({ id: 'a', enabled: true }))); if (event === 'end') handler() },
+    }, response)
+  })
+  await sleep(80)
+  // Simulate the plugin reload: module state gone, only the persisted file remains.
+  mod.forgetStickyMemory()
+  const second = makeAgent(picked, 'session-reload')
+  for (const hook of preStep(hooks)) await hook({ agent: second.agent, step: 1 }, () => {})
+  assert.equal(second.selects.length, 0, 'a reloaded plugin must keep the conversation on its key: ' + JSON.stringify(second.selects))
+})
