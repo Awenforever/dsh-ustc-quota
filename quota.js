@@ -418,7 +418,78 @@ export function mergeQuota({ keyInfo, userInfo, lastKnown, now = Date.now() } = 
   const parsedCount = windows.filter((window) =>
     (window.source === 'key' || window.source === 'user')
     && window.limit !== null).length
-  return { windows, blocked, stale, liveWindows, parsedCount, unknownWindows };
+  return { windows, blocked, stale, liveWindows, parsedCount, unknownWindows, scope: parsed.scope };
+}
+
+/** 12 hours in ms: the width of the 12h budget window. */
+export const TWELVE_HOURS_MS = 12 * 60 * 60 * 1000
+
+/** Local wall hour of an ISO reset string, read from the string itself (not the machine TZ). */
+function wallHour(iso) {
+  const m = typeof iso === 'string' ? /T(\d{2}):/.exec(iso) : null
+  return m === null ? null : Number(m[1])
+}
+
+/** Calendar day of an ISO string's own wall clock, shifted by `shift` days. */
+function wallDay(iso, shift = 0) {
+  const m = typeof iso === 'string' ? /^(\d{4})-(\d{2})-(\d{2})/.exec(iso) : null
+  if (m === null) return null
+  const t = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) + shift)
+  return new Date(t).toISOString().slice(0, 10)
+}
+
+/**
+ * Which half of the day the current 12h window belongs to, from its own reset time.
+ * The gateway resets 12h at 00:00 and 12:00, and 24h at 00:00:
+ *   - resetAt 12:00 -> the window started at 00:00 (morning) and covers the same span as 24h
+ *   - resetAt 00:00 -> the window started at 12:00 (afternoon): 24h = morning total + 12h
+ */
+export function twelveHalf(windows) {
+  const w = (Array.isArray(windows) ? windows : []).find((x) => x && x.id === '12h')
+  if (!w || typeof w.resetAt !== 'string') return null
+  const hour = wallHour(w.resetAt)
+  if (hour === 0) return 'afternoon'
+  if (hour === 12) return 'morning'
+  return null
+}
+
+/**
+ * Track the first-half total (M) needed to derive a user-scoped 24h budget.
+ * Observing the 12h window roll over at noon records its last value as M for that day;
+ * observing the roll at midnight starts a new day (M unknown until the next noon).
+ * @param {{ endIso?: string, used?: number|null, morning?: { day: string, value: number } | null } | null} prev
+ */
+export function nextDerivationState(prev, windows) {
+  const w = (Array.isArray(windows) ? windows : []).find((x) => x && x.id === '12h')
+  if (!w || w.used === null || typeof w.resetAt !== 'string') return prev || null
+  const endIso = w.resetAt
+  let morning = prev && prev.morning ? prev.morning : null
+  if (prev && typeof prev.endIso === 'string' && prev.endIso !== endIso && prev.used !== null) {
+    const prevHour = wallHour(prev.endIso)
+    if (prevHour === 12) morning = { day: wallDay(prev.endIso, 0), value: prev.used }
+    else if (prevHour === 0) morning = null
+  }
+  return { endIso, used: w.used, morning }
+}
+
+/**
+ * The 24h used derived from the 12h window and the captured morning total, or null when the
+ * boundary sample is missing (then the caller must show nothing rather than guess).
+ * Morning: the 24h window and the 12h window started at the same midnight, so they are equal.
+ * Afternoon: the 24h window started at midnight while this 12h window started at noon, so the
+ * 24h used is the morning total plus the current 12h value.
+ */
+export function derived24Used(state, windows) {
+  const w = (Array.isArray(windows) ? windows : []).find((x) => x && x.id === '12h')
+  if (!w || w.state !== 'active' || w.used === null || typeof w.resetAt !== 'string') return null
+  const half = twelveHalf(windows)
+  if (half === 'morning') {
+    return { used: w.used, resetAt: new Date(Date.parse(w.resetAt) + TWELVE_HOURS_MS).toISOString() }
+  }
+  if (half !== 'afternoon') return null
+  const day = wallDay(w.resetAt, -1)
+  if (!state || !state.morning || state.morning.day !== day) return null
+  return { used: state.morning.value + w.used, resetAt: w.resetAt }
 }
 
 /**

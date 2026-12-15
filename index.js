@@ -7,11 +7,14 @@
  * the Client half. Keys never leave this process.
  */
 
-import { networkInterfaces } from 'node:os'
+import { networkInterfaces, homedir } from 'node:os'
 import { randomUUID } from 'node:crypto';
+import { appendFileSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 
 import {
   WINDOW_IDS,
+  derived24Used,
+  nextDerivationState,
   discoverProvidersFromRows,
   poolKeysToRows,
   mapTokenworksSnapshot,
@@ -21,7 +24,7 @@ import {
 } from './quota.js';
 import { UpdateService } from './update.js';
 import { fileURLToPath } from 'node:url';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { keysFromConfig, removeProviderRow, syncKeyRow } from './pool-config.js';
 import { readKeys as readStoredKeys, readOwnedProviders, readRemovedIds, writeOwnedProviders } from './pool-store.js';
 import { persistKeys, registerPoolApi } from './pool-api.js';
@@ -262,6 +265,52 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
 
 /** The retired edge-pool provider id: never a per-key row, never chosen again. */
 const PROVIDER = 'ustc-lb'
+
+/**
+ * The derivation state lives beside the key store so a restart does not lose the noon boundary
+ * sample: the user-scoped 24h budget is not readable through the key API, but it is the same
+ * 12h accumulation split at noon.
+ */
+const deriveFilePath = () => join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'dsh-ustc-quota.derive.json')
+const sampleFilePath = () => join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'dsh-ustc-quota.samples.jsonl')
+let deriveState = null
+
+function loadDeriveState() {
+  if (deriveState !== null) return deriveState
+  deriveState = {}
+  try {
+    const parsed = JSON.parse(readFileSync(deriveFilePath(), 'utf8'))
+    if (parsed && typeof parsed === 'object' && parsed.keys && typeof parsed.keys === 'object') deriveState = parsed.keys
+    if (parsed && typeof parsed === 'object' && typeof parsed.limit24 === 'number') deriveState.__limit24 = parsed.limit24
+  } catch { /* absent or corrupt: start empty */ }
+  return deriveState
+}
+
+function saveDeriveState() {
+  if (deriveState === null) return
+  try {
+    const file = deriveFilePath()
+    const payload = { version: 1, limit24: typeof deriveState.__limit24 === 'number' ? deriveState.__limit24 : null, keys: deriveState }
+    writeFileSync(file + '.tmp', JSON.stringify(payload, null, 2), 'utf8')
+    renameSync(file + '.tmp', file)
+  } catch { /* advisory only: derivation is an approximation */ }
+}
+
+/** One JSON line per snapshot so the derivation can be checked against keys that do expose 24h. */
+function appendQuotaSample(now, keys) {
+  try {
+    const line = JSON.stringify({
+      t: now,
+      keys: keys.map((key) => ({
+        p: key.provider,
+        ok: key.ok !== false,
+        scope: key.budgetScope || null,
+        w: (Array.isArray(key.windows) ? key.windows : []).map((w) => [w.id, w.used, w.limit, w.state, w.source, w.resetAt]),
+      })),
+    })
+    appendFileSync(sampleFilePath(), line + '\n', 'utf8')
+  } catch { /* never break a snapshot for a telemetry line */ }
+}
 
 /** Load ratio above which a key must hand the conversation to another one. */
 export const WALL_RATIO = 0.9
@@ -682,7 +731,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.15.3';
+const PLUGIN_VERSION = '3.16.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -2237,6 +2286,56 @@ export function createReader(ctx, settings, poolKeySource = null) {
       return remaining > 0 ? { ...key, rateLimited: true, rateLimitedMs: remaining } : key;
     });
 
+    // User-scoped 24h budgets are unreadable through the key API (/user/info is 403 for a virtual
+    // key), but the gateway's 24h window starts at 00:00 and the 12h window at 00:00 and 12:00.
+    // So the 24h usage equals the 12h usage in the morning and, after noon, the morning total
+    // (captured when the 12h window rolls over at 12:00) plus the current 12h usage. Track the
+    // boundary per key and expose the derived window, marked as source 'derived' so it is never
+    // mistaken for an upstream reading.
+    {
+      let known24Limit = 0
+      for (const key of keys) {
+        const w24 = Array.isArray(key.windows) ? key.windows.find((w) => w && w.id === '24h') : null
+        if (w24 && typeof w24.limit === 'number' && w24.limit > known24Limit) known24Limit = w24.limit
+      }
+      const state = loadDeriveState()
+      if (known24Limit === 0 && typeof state.__limit24 === 'number') known24Limit = state.__limit24
+      if (known24Limit > 0) state.__limit24 = known24Limit
+      let dirty = false
+      keys = keys.map((key) => {
+        if (key.budgetScope !== 'user') return key
+        const prev = state[key.provider] || null
+        const next = nextDerivationState(prev, key.windows)
+        if (next !== null) {
+          const prevMorning = prev && prev.morning ? prev.morning.day + ':' + prev.morning.value : null
+          const nextMorning = next.morning ? next.morning.day + ':' + next.morning.value : null
+          if (prev === null || next.endIso !== prev.endIso || next.used !== prev.used || nextMorning !== prevMorning) {
+            state[key.provider] = next
+            dirty = true
+          }
+        }
+        const current = state[key.provider] || prev
+        const w24 = Array.isArray(key.windows) ? key.windows.find((w) => w && w.id === '24h') : null
+        if (w24 && w24.state === 'not-configured') {
+          const derived = derived24Used(current, key.windows)
+          if (derived !== null && known24Limit > 0) {
+            const ratio = derived.used / known24Limit
+            return {
+              ...key,
+              derived24: true,
+              ...(ratio >= 1 ? { blocked: true } : {}),
+              windows: key.windows.map((w) => (w.id === '24h'
+                ? { id: '24h', state: 'active', source: 'derived', used: derived.used, limit: known24Limit, ratio, resetAt: derived.resetAt }
+                : w)),
+            }
+          }
+        }
+        return key
+      })
+      if (dirty) saveDeriveState()
+    }
+    appendQuotaSample(now, keys);
+
     const anyResetting = keys.some((key) =>
       Array.isArray(key.windows) && key.windows.some((window) => window.state === 'resetting'));
     const anyError = keys.some((key) => key.ok === false);
@@ -2495,6 +2594,7 @@ async function readProvider(ctx, settings, provider, cache, force, now, defaultP
     error: null,
     quotaKnown,
     warnings: quotaWarnings,
+    budgetScope: typeof merged.scope === 'string' ? merged.scope : null,
     windows: merged.windows,
   };
 

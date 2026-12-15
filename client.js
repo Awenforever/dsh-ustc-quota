@@ -58,7 +58,7 @@ window.__ModuleLoader__.load({
     }
     /** The last snapshot any card instance painted; survives a remount. */
     let lastSnapshotBody = null
-    const CLIENT_VERSION = '3.15.3';
+    const CLIENT_VERSION = '3.16.0';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -312,6 +312,7 @@ window.__ModuleLoader__.load({
       sourceKey: '密钥级',
       sourceUser: '用户级',
       sourceCache: '上次查询',
+      sourceDerived: '按 12h 反推',
       'error.no-key': '未配置密钥',
       'error.unauthorized': '额度查询被上游拒绝（401/403）',
       'error.rate-limited': '请求过于频繁',
@@ -391,6 +392,7 @@ window.__ModuleLoader__.load({
       sourceKey: 'key-level',
       sourceUser: 'user-level',
       sourceCache: 'cached',
+      sourceDerived: 'derived from 12h',
       'error.no-key': 'No API key configured',
       'error.unauthorized': 'Quota query rejected by upstream (401/403)',
       'error.rate-limited': 'Rate limited',
@@ -1676,6 +1678,7 @@ function formatCountdown(iso, now) {
       function sourceLabel(source) {
         if (source === 'user') return t('sourceUser');
         if (source === 'cache') return t('sourceCache');
+        if (source === 'derived') return t('sourceDerived');
         return t('sourceKey');
       }
 

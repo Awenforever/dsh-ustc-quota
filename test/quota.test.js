@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 
 import {
   WINDOW_IDS,
+  derived24Used,
+  nextDerivationState,
+  twelveHalf,
   canonicalWindow,
   discoverProvidersFromRows,
   mapTokenworksSnapshot,
@@ -491,4 +494,43 @@ test('a blocked key keeps its row but is marked disabled', () => {
   assert.ok(providers['ustc-on'], 'an enabled key is a normal row: ' + JSON.stringify(providers))
   assert.ok(providers['ustc-off'], 'a blocked key still produces a row: ' + JSON.stringify(providers))
   assert.equal(providers['ustc-off'].__disabled, true, 'so the host can skip polling it')
+})
+
+test('the 24h window can be derived from the 12h window at noon boundaries', () => {
+  const morning = [{ id: '12h', state: 'active', used: 30.5, limit: 70, ratio: 30.5 / 70, resetAt: '2026-12-16T12:00:00+08:00' }]
+  const afternoon = [{ id: '12h', state: 'active', used: 5.25, limit: 70, ratio: 5.25 / 70, resetAt: '2026-12-17T00:00:00+08:00' }]
+  assert.equal(twelveHalf(morning), 'morning')
+  assert.equal(twelveHalf(afternoon), 'afternoon')
+  // Morning: 12h and 24h both start at 00:00, so the 24h used is the 12h value.
+  const s1 = nextDerivationState(null, morning)
+  assert.deepEqual(derived24Used(s1, morning), { used: 30.5, resetAt: '2026-12-16T16:00:00.000Z' })
+  // Noon roll: the morning total is remembered for the afternoon.
+  const s2 = nextDerivationState(s1, afternoon)
+  assert.deepEqual(s2.morning, { day: '2026-12-16', value: 30.5 })
+  assert.deepEqual(derived24Used(s2, afternoon), { used: 35.75, resetAt: '2026-12-17T00:00:00+08:00' })
+  // A restart before noon loses the morning total, so the afternoon is not guessed.
+  assert.equal(derived24Used(nextDerivationState(null, afternoon), afternoon), null)
+  // Midnight roll starts a new day: the old morning total must not leak in.
+  const midnight = [{ id: '12h', state: 'active', used: 0.4, limit: 70, ratio: 0.4 / 70, resetAt: '2026-12-17T12:00:00+08:00' }]
+  const s3 = nextDerivationState(s2, midnight)
+  assert.equal(s3.morning, null)
+  assert.deepEqual(derived24Used(s3, midnight), { used: 0.4, resetAt: '2026-12-17T16:00:00.000Z' })
+})
+
+test('mergeQuota reports a user-scoped key as scope user', () => {
+  const info = {
+    spend: 12.5,
+    max_budget: null,
+    budget_duration: null,
+    budget_limits: [
+      { budget_duration: '3h', max_budget: 30, reset_at: '2026-12-16T21:00:00+08:00' },
+      { budget_duration: '12h', max_budget: 70, reset_at: '2026-12-17T00:00:00+08:00' },
+    ],
+    budget_limits_usage: { '3h': { current_spend: 3 }, '12h': { current_spend: 3 } },
+    metadata: { platform_budget_scope: 'user' },
+  }
+  const merged = mergeQuota({ keyInfo: info, userInfo: null, now: NOW })
+  assert.equal(merged.scope, 'user')
+  const w24 = merged.windows.find((w) => w.id === '24h')
+  assert.equal(w24.state, 'not-configured')
 })
