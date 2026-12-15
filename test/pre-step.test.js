@@ -333,3 +333,20 @@ test('a wake after idle is not a new conversation (step resets to 1)', async (t)
   for (const hook of preStep(hooks)) await hook({ agent, step: 1 }, () => {})
   assert.equal(selects.length, first, 'a second step-1 wake must not re-allocate: ' + JSON.stringify(selects))
 })
+
+test('a 422 leaves a durable record on /pool/last (S3 evidence)', async (t) => {
+  const keys = [{ id: 'q1', credential: 'USTC_POOL_Q1_API_KEY' }, { id: 'q2', credential: 'USTC_POOL_Q2_API_KEY' }]
+  const { hooks, routes } = await mount(t, { keys, ratios: { USTC_POOL_Q1_API_KEY: 0.2, USTC_POOL_Q2_API_KEY: 0.1 } })
+  for (const hook of hooks.get('llm/stream') || []) {
+    async function* upstream() {
+      yield { type: 'text-delta', text: 'x' }
+      yield { type: 'finish', reason: { kind: 'error', failure: { message: '422: {"message":"ExceededBudget: Key over 3h budget.","type":"budget_exceeded","code":"422"}' } } }
+    }
+    const stream = hook({ sessionId: 'session-q', provider: 'ustc-q1', model: 'deepseek-flash' }, () => upstream())
+    for await (const chunk of stream) { void chunk }
+  }
+  const last = await j(routes, '/plugins/dsh-ustc-quota/pool/last')
+  const events = last.rateLimits || []
+  assert.equal(events.length > 0, true, 'a 422 must leave a durable event: ' + JSON.stringify(last))
+  assert.equal(events[events.length - 1].provider, 'ustc-q1', JSON.stringify(events))
+})

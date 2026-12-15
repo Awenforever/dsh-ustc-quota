@@ -430,9 +430,17 @@ export function budgetHoldUntil(entry, now, fallbackMs = 60_000) {
 }
 
 /** Remember a rate limit for one provider (never shortens an existing window). */
+/** Durable record of observed 422/429 events, so a natural one is provable later. */
+const rateLimitEvents = []
+
 function noteRateLimit(providerId, message, now, explicitUntil = null) {
   if (typeof providerId !== 'string' || providerId === '') return
   if (!isRateLimitMessage(message)) return
+  // S3 evidence: keep a small ring of every observed rate-limit rejection (provider, status, when,
+  // how long). A real 422 only happens when a key is actually spent, so without this the event
+  // leaves no trace after the cooldown expires.
+  if (rateLimitEvents.length >= 50) rateLimitEvents.shift()
+  rateLimitEvents.push({ provider: providerId, status: upstreamStatusOf(message), at: now, until: Number.isFinite(explicitUntil) ? explicitUntil : null })
   const until = Number.isFinite(explicitUntil) ? explicitUntil : parseRateLimitReset(message, now)
   const current = rateLimitedUntil.get(providerId) ?? 0
   if (until > current) rateLimitedUntil.set(providerId, until)
@@ -628,7 +636,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.14.0';
+const PLUGIN_VERSION = '3.14.1';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1292,6 +1300,7 @@ export function apply(ctx, config) {
         ok: true, last: lastCall, move: lastPoolMove, moves: poolMoves.slice(0, 25),
         // A silent no-op used to look exactly like "nothing to do": report the hook's own state.
         stepError: lastStepError, snapshotReady: poolSnapshot !== null, counts: moveCounts,
+        rateLimits: rateLimitEvents.slice(0, 20),
       })
       response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
       response.end(body)
