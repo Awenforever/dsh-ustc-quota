@@ -146,7 +146,7 @@ test('a burst of fresh allocations spreads by in-flight streams instead of one k
   for (const p of ['ustc-a', 'ustc-b', 'ustc-c']) assert.equal(mod.inFlightOf(p), 0, 'all counts released: ' + p)
 })
 
-test('an existing conversation sheds off a congested key even below the quota wall', async (t) => {
+test('a congested key below the wall NEVER moves an existing conversation (cache protection)', async (t) => {
   const { handlers } = await mount(t)
   const hook = (handlers.get('llm/stream') || [])[0]
   const mod = await import('../index.js')
@@ -155,18 +155,16 @@ test('an existing conversation sheds off a congested key even below the quota wa
   const key = (provider, ratio) => ({
     provider, blocked: false,
     windows: [
-      { id: '3h', limit: 30, used: 30 * ratio, ratio, resetAt: '2026-12-16T00:00:00+08:00' },
+      { id: '3h', limit: 30, used: 30 * ratio, ratio, resetAt: '2026-12-16T12:00:00+08:00' },
       { id: '12h', limit: 70, used: 70 * ratio, ratio, resetAt: '2026-12-16T12:00:00+08:00' },
     ],
   })
-  // All conversations sit on ustc-a; it is NOT near its wall (30% / 20%). b and c are empty.
+  // 2026-12-16 00:10 field report: after the midnight reset every key sat at 5-32%, yet a session
+  // on flh was repeatedly switched to wjh/lxy while 3.18.0 shed "congested" keys below the wall.
+  // 3.19.0: below the wall nothing but the wall (or reserve/failure) may move a conversation.
   const keys = [key('ustc-a', 0.3), key('ustc-b', 0.2), key('ustc-c', 0.25)]
   const allowed = new Set(keys.map((k) => k.provider))
   const current = { provider: 'ustc-a', model: 'deepseek-flash' }
-  const quiet = mod.nextSelectionFor(current, keys, 'shed-session-quiet', { allowed, fresh: false, now })
-  assert.equal(quiet.changed, false, 'without concurrency pressure an existing conversation stays (wall-below no migration): ' + JSON.stringify(quiet))
-  assert.equal(quiet.reason, 'sticky')
-  // Two streams are now live on ustc-a (other conversations), none anywhere else.
   let release
   const gate = new Promise((resolve) => { release = resolve })
   async function* upstream() {
@@ -184,19 +182,59 @@ test('an existing conversation sheds off a congested key even below the quota wa
   try {
     opened.push(await open('ustc-a'))
     opened.push(await open('ustc-a'))
-    assert.equal(mod.inFlightOf('ustc-a'), 2)
-    const moved = mod.nextSelectionFor(current, keys, 'shed-session-quiet', { allowed, fresh: false, now: Date.now() })
-    assert.equal(moved.changed, true, 'a congested key must shed below the wall: ' + JSON.stringify(moved))
-    assert.equal(moved.reason, 'congestion')
-    assert.equal(moved.provider, 'ustc-b', 'it moves to the most idle comfortable neighbour (largest absolute headroom): ' + JSON.stringify(moved))
-    // Now ustc-b has a stream too: the next shed goes to the remaining idle key, not to ustc-b.
-    opened.push(await open('ustc-b'))
-    const next = mod.nextSelectionFor(current, keys, 'shed-session-second', { allowed, fresh: false, now: Date.now() })
-    assert.equal(next.changed, true)
-    assert.equal(next.provider, 'ustc-c', 'shedding spreads, it does not pile everyone on one neighbour: ' + JSON.stringify(next))
+    opened.push(await open('ustc-a'))
+    assert.equal(mod.inFlightOf('ustc-a'), 3, 'three live streams on the current key')
+    assert.equal(mod.inFlightOf('ustc-b'), 0)
+    const stayed = mod.nextSelectionFor(current, keys, 'no-shed-session', { allowed, fresh: false, now: Date.now() })
+    assert.equal(stayed.changed, false, 'busy but below the wall: the conversation must stay (cache first): ' + JSON.stringify(stayed))
+    assert.equal(stayed.reason, 'sticky')
+    assert.equal(mod.congestionShed, undefined, 'the below-wall congestion shedding is gone')
   } finally {
     release()
     for (const it of opened) await it.return()
   }
-  for (const p of ['ustc-a', 'ustc-b', 'ustc-c']) assert.equal(mod.inFlightOf(p), 0, 'released: ' + p)
+  for (const p of ['ustc-a']) assert.equal(mod.inFlightOf(p), 0, 'released: ' + p)
+})
+
+test('with every key at the wall the conversation drains its current key instead of ping-ponging', async () => {
+  const mod = await import('../index.js')
+  const now = 9_000_000
+  const win = (id, limit, used) => ({ id, limit, used, ratio: used / limit, resetAt: '2026-12-16T00:00:00+08:00' })
+  // 2026-12-16 23:53 field report (session-dbd5bf62): flh 12h 91%/24h 91%, lxy 12h 91%, lja 12h 92%,
+  // wmw/wjh already exhausted. The old code hopped flh -> lxy -> flh -> lja within two minutes.
+  const keys = [
+    { provider: 'ustc-wmw', enabled: true, blocked: true, windows: [win('3h', 30, 15.5), win('12h', 70, 60), win('24h', 100, 100.02)] },
+    { provider: 'ustc-wjh', enabled: true, windows: [win('3h', 30, 16.5), win('12h', 70, 67.2), win('24h', 100, 100.07)] },
+    { provider: 'ustc-lja', enabled: true, windows: [win('3h', 30, 20.1), win('12h', 70, 65.6)] },
+    { provider: 'ustc-lxy', enabled: true, windows: [win('3h', 30, 19.8), win('12h', 70, 63.7)] },
+    { provider: 'ustc-flh', enabled: true, windows: [win('3h', 30, 24.3), win('12h', 70, 63.7), win('24h', 100, 91.0)] },
+  ]
+  const allowed = new Set(keys.map((k) => k.provider))
+  const current = { provider: 'ustc-flh', model: 'deepseek-flash' }
+  for (let i = 0; i < 4; i += 1) {
+    const stayed = mod.nextSelectionFor(current, keys, 'ping-pong-session', { allowed, fresh: false, now: now + i * 30_000 })
+    assert.equal(stayed.changed, false, 'all keys are critical: stay on flh and drain it (step ' + i + '): ' + JSON.stringify(stayed))
+    assert.equal(stayed.provider, 'ustc-flh')
+  }
+  // Once the current key reaches its reserve (2% of 70 = 1.4; 68.9 used leaves 1.1), it moves.
+  const drained = keys.map((k) => k.provider === 'ustc-flh'
+    ? { ...k, windows: [win('3h', 30, 28.0), { ...win('12h', 70, 68.9), ratio: 68.9 / 70 }, win('24h', 100, 95)] }
+    : k)
+  const moved = mod.nextSelectionFor(current, drained, 'ping-pong-session', { allowed, fresh: false, now: now + 120_000 })
+  assert.equal(moved.changed, true, 'reserve reached: leave the drained key: ' + JSON.stringify(moved))
+  assert.equal(moved.reason, 'reserve')
+  assert.notEqual(moved.provider, 'ustc-flh')
+})
+
+test('a blocked key at the wall still moves when another key is comfortable', async () => {
+  const mod = await import('../index.js')
+  const win = (id, limit, used) => ({ id, limit, used, ratio: used / limit })
+  const keys = [
+    { provider: 'ustc-a', enabled: true, windows: [win('12h', 70, 63.5)] },
+    { provider: 'ustc-b', enabled: true, windows: [win('12h', 70, 20)] },
+  ]
+  const allowed = new Set(['ustc-a', 'ustc-b'])
+  const moved = mod.nextSelectionFor({ provider: 'ustc-a', model: 'm' }, keys, 'wall-comfortable', { allowed, fresh: false, now: 10_000_000 })
+  assert.equal(moved.changed, true, 'a key at the wall moves to a comfortable neighbour: ' + JSON.stringify(moved))
+  assert.equal(moved.provider, 'ustc-b')
 })

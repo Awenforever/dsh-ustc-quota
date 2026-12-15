@@ -58,7 +58,7 @@ window.__ModuleLoader__.load({
     }
     /** The last snapshot any card instance painted; survives a remount. */
     let lastSnapshotBody = null
-    const CLIENT_VERSION = '3.18.0';
+    const CLIENT_VERSION = '3.19.0';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -313,6 +313,16 @@ window.__ModuleLoader__.load({
       sourceUser: '用户级',
       sourceCache: '上次查询',
       sourceDerived: '按 12h 反推',
+      dockHint: '配合 dsh-panel-dock 停靠到右侧 →',
+      dockDialogTitle: '把卡片停靠到对话右侧',
+      dockDialogLead: 'dsh-panel-dock 是可选配套插件：把额度卡片停靠到对话右侧的独立列，记住你选的左右位置，并与其他卡片共用外框。它本身没有需要配置的选项；不安装时卡片仍在这里，功能完全一样。',
+      dockDialogPrimary: '安装 dsh-panel-dock',
+      dockDialogInstalling: '正在安装…',
+      dockDialogInstalled: '已安装 dsh-panel-dock。若卡片还没停靠过去，请稍候或刷新页面。',
+      dockDialogFailed: '安装失败',
+      dockDialogManual: '手动安装：设置 → 插件 → 安装 bundle → dsh-panel-dock',
+      dockDialogReadme: '查看 README',
+      dockDialogClose: '关闭',
       'error.no-key': '未配置密钥',
       'error.unauthorized': '额度查询被上游拒绝（401/403）',
       'error.rate-limited': '请求过于频繁',
@@ -393,6 +403,16 @@ window.__ModuleLoader__.load({
       sourceUser: 'user-level',
       sourceCache: 'cached',
       sourceDerived: 'derived from 12h',
+      dockHint: 'Better with dsh-panel-dock →',
+      dockDialogTitle: 'Dock this card beside the conversation',
+      dockDialogLead: 'dsh-panel-dock is an optional companion: it docks this quota card in a column beside the conversation, remembers which side you chose, and gives every card one shared frame. It has nothing to configure; without it the card stays here and works the same.',
+      dockDialogPrimary: 'Install dsh-panel-dock',
+      dockDialogInstalling: 'Installing…',
+      dockDialogInstalled: 'dsh-panel-dock is installed. If the card has not docked yet, wait a moment or refresh the page.',
+      dockDialogFailed: 'Install failed',
+      dockDialogManual: 'Manual install: Settings → Plugins → install bundle → dsh-panel-dock',
+      dockDialogReadme: 'README',
+      dockDialogClose: 'Close',
       'error.no-key': 'No API key configured',
       'error.unauthorized': 'Quota query rejected by upstream (401/403)',
       'error.rate-limited': 'Rate limited',
@@ -905,6 +925,47 @@ window.__ModuleLoader__.load({
         padding: '5px 6px',
         borderRadius: 6,
       },
+      dockHint: {
+        border: 'none',
+        background: 'transparent',
+        margin: '2px 0 0',
+        padding: 0,
+        textAlign: 'left',
+        font: 'inherit',
+        fontSize: 9,
+        lineHeight: 1.4,
+        color: 'var(--dsw-alias-label-secondary)',
+        cursor: 'pointer',
+        whiteSpace: 'nowrap',
+      },
+      dockDialogLead: {
+        fontSize: 10,
+        lineHeight: 1.5,
+        color: 'var(--dsw-alias-label-secondary)',
+        whiteSpace: 'pre-wrap',
+      },
+      dockDialogOk: {
+        fontSize: 10,
+        lineHeight: 1.45,
+        color: 'var(--dsw-alias-state-success-primary)',
+      },
+      dockDialogError: {
+        fontSize: 10,
+        lineHeight: 1.45,
+        color: 'var(--dsw-alias-state-error-primary)',
+        wordBreak: 'break-word',
+      },
+      dockDialogManual: {
+        fontSize: 9,
+        lineHeight: 1.45,
+        color: 'var(--dsw-alias-label-secondary)',
+      },
+      dockDialogLink: {
+        marginRight: 'auto',
+        fontSize: 9,
+        color: 'var(--dsw-alias-brand-primary)',
+        textDecoration: 'none',
+      },
       hint: {
         display: 'flex',
         flexDirection: 'column',
@@ -1176,6 +1237,51 @@ function formatCountdown(iso, now) {
     // picker called session.selectModel, and the host persists that as the default — it silently
     // redirected every new conversation and could pick a provider that was not even a pool row.
 
+    // dsh-panel-dock is an optional peer (its README "Fallback and discovery contract"). The
+    // fallback must draw whenever the dock does not hold THIS card: a dock that is reloading
+    // exists for a moment without any registration, and testing only the global left the card
+    // rendered by neither surface. Re-read the dock on every check; older docks without has()
+    // fall back to "present means holding".
+    function panelDockPresent() {
+      try { return typeof window !== 'undefined' && Boolean(window.__dshPanelDock); } catch { return false; }
+    }
+    function panelDockHolds() {
+      const dock = typeof window !== 'undefined' ? window.__dshPanelDock : null;
+      if (!dock) return false;
+      if (typeof dock.has === 'function') {
+        try { return dock.has('ustc-quota') === true; } catch { return false; }
+      }
+      return true;
+    }
+    function usePanelDockHolds() {
+      const [holds, setHolds] = React.useState(panelDockHolds);
+      React.useEffect(() => {
+        let disposed = false;
+        let subscribed = null;
+        let unsubscribe = null;
+        const syncSubscription = () => {
+          const dock = typeof window === 'undefined' ? null : window.__dshPanelDock;
+          if (dock === subscribed) return;
+          if (unsubscribe) { try { unsubscribe(); } catch { /* old dock is gone */ } unsubscribe = null; }
+          subscribed = dock || null;
+          if (dock && typeof dock.subscribe === 'function') {
+            try { unsubscribe = dock.subscribe(() => { if (!disposed) setHolds(panelDockHolds()); }); } catch { subscribed = null; }
+          }
+        };
+        const onChange = () => { if (disposed) return; syncSubscription(); setHolds(panelDockHolds()); };
+        syncSubscription();
+        window.addEventListener('dsh-panel-dock-ready', onChange);
+        window.addEventListener('dsh-panel-dock-gone', onChange);
+        return () => {
+          disposed = true;
+          window.removeEventListener('dsh-panel-dock-ready', onChange);
+          window.removeEventListener('dsh-panel-dock-gone', onChange);
+          if (unsubscribe) { try { unsubscribe(); } catch { /* the dock may already be gone */ } }
+        };
+      }, []);
+      return holds;
+    }
+
     function QuotaStrip(props) {
       // Everything the card does not consume is forwarded to its root element, so
       // the dock can tag the panel (data-panel-dock-*) without a wrapper element.
@@ -1185,6 +1291,42 @@ function formatCountdown(iso, now) {
       const position = placement;
       const active = activeProp !== false;
       const [cardHovered, setCardHovered] = React.useState(false);
+      // The dock may come and go (plugin toggled, HMR); this keeps the fallback predicate live.
+      const dockHoldsCard = usePanelDockHolds();
+      const dockPresent = panelDockPresent();
+      // The hint row belongs to the native fallback and only while the dock is ABSENT — not
+      // during the moment a present dock has not registered us yet. DSH only: TokenWorks has
+      // no panel-dock companion, so it must not advertise one.
+      const showDockHint = DSH_VERSION !== '' && !dockHoldsCard && !dockPresent;
+      const [dockDialogOpen, setDockDialogOpen] = React.useState(false);
+      const [dockInstalling, setDockInstalling] = React.useState(false);
+      const [dockInstallError, setDockInstallError] = React.useState('');
+      const [dockInstalled, setDockInstalled] = React.useState(false);
+      const installPanelDock = async () => {
+        if (dockInstalling || dockInstalled) return;
+        setDockInstalling(true);
+        setDockInstallError('');
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 120000);
+        try {
+          const url = new URL('plugins/dsh-ustc-quota/install-panel-dock', document.baseURI);
+          const response = await fetch(url.pathname, {
+            method: 'POST',
+            cache: 'no-store',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify({ spec: 'dsh-panel-dock' }),
+            signal: controller.signal,
+          });
+          const body = await response.json().catch(() => ({}));
+          if (!response.ok || body.ok === false) throw new Error(body.message || body.error || ('HTTP ' + response.status));
+          setDockInstalled(true);
+        } catch (error) {
+          setDockInstallError(error && error.message ? error.message : String(error));
+        } finally {
+          clearTimeout(timer);
+          setDockInstalling(false);
+        }
+      };
       const [fontFamily, setFontFamily] = React.useState('');
       const snapshotSignatureRef = React.useRef('');
       const [narrow, setNarrow] = React.useState(false);
@@ -1965,7 +2107,10 @@ function formatCountdown(iso, now) {
           title: position === 'right' ? t('moveToLeft') : t('moveToRight'),
           onClick: () => {
             const dock = window.__dshPanelDock;
-            if (dock && typeof dock.toggleSide === 'function') dock.toggleSide('ustc-quota');
+            if (dock && typeof dock.toggleSide === 'function' && panelDockHolds()) { dock.toggleSide('ustc-quota'); return; }
+            // No dock (or one that does not hold this card): the old press was silently ignored.
+            // Show what the dock adds and let the user install it explicitly.
+            if (DSH_VERSION !== '') setDockDialogOpen(true);
           },
           onMouseEnter: () => { setMarkHovered(true); },
           onMouseLeave: () => { setMarkHovered(false); },
@@ -2148,13 +2293,68 @@ function formatCountdown(iso, now) {
         ))
         : null;
 
+      const dockHintRow = showDockHint
+        ? h('button', {
+          type: 'button',
+          'data-ustc-dock-hint': '',
+          onClick: () => setDockDialogOpen(true),
+          style: STYLE.dockHint,
+        }, t('dockHint'))
+        : null;
+      const dockDialog = dockDialogOpen && showDockHint
+        ? h('div', {
+          style: STYLE.modalOverlay,
+          onMouseDown: (event) => {
+            if (event.target === event.currentTarget && !dockInstalling) setDockDialogOpen(false);
+          },
+        },
+        h('div', {
+          style: { ...STYLE.modal, 'data-ustc-dock-dialog': '' },
+          role: 'dialog',
+          'aria-modal': 'true',
+          'aria-label': t('dockDialogTitle'),
+          onMouseDown: (event) => event.stopPropagation(),
+        },
+        h('div', { style: STYLE.modalTitle }, t('dockDialogTitle')),
+        h('div', { style: STYLE.dockDialogLead }, t('dockDialogLead')),
+        dockInstalled
+          ? h('div', { style: STYLE.dockDialogOk, role: 'status' }, t('dockDialogInstalled'))
+          : null,
+        dockInstallError
+          ? h('div', { style: STYLE.dockDialogError, role: 'alert' }, t('dockDialogFailed') + ': ' + dockInstallError)
+          : null,
+        h('div', { style: STYLE.dockDialogManual }, t('dockDialogManual')),
+        h('div', { style: STYLE.modalActions },
+          h('a', {
+            href: 'https://github.com/Awenforever/dsh-panel-dock#readme',
+            target: '_blank',
+            rel: 'noreferrer',
+            style: STYLE.dockDialogLink,
+          }, t('dockDialogReadme')),
+          h('button', {
+            type: 'button',
+            disabled: dockInstalling,
+            onClick: () => setDockDialogOpen(false),
+            style: STYLE.secondaryButton,
+          }, t('dockDialogClose')),
+          h('button', {
+            type: 'button',
+            'data-ustc-dock-install': '',
+            disabled: dockInstalling || dockInstalled,
+            onClick: installPanelDock,
+            style: { ...STYLE.primaryButton, opacity: dockInstalling || dockInstalled ? 0.6 : 1 },
+          }, dockInstalling ? t('dockDialogInstalling') : t('dockDialogPrimary'))
+        )
+        ))
+        : null;
+
       return h('div', Object.assign({}, dockProps, {
         // The dock owns geometry: it passes flex sizing through props.style and the
         // card must apply it last, otherwise it would size itself.
         // A docked card is framed by the dock; only the standalone fallback paints a surface.
         style: Object.assign({},
           STYLE.root,
-          (typeof window !== 'undefined' && Boolean(window.__dshPanelDock)) ? {} : STYLE.surface,
+          dockHoldsCard ? {} : STYLE.surface,
           placement === 'right' ? STYLE.rootDocked : {},
           styleProp || {}),
         ref: rootRef,
@@ -2167,7 +2367,9 @@ function formatCountdown(iso, now) {
       header,
       restartBanner,
       body,
-      updateModal
+      dockHintRow,
+      updateModal,
+      dockDialog
       );
     }
 
@@ -2281,7 +2483,10 @@ function formatCountdown(iso, now) {
     // seat renders nothing once the dock is present, so the card never appears
     // twice.
     function QuotaFallback(props) {
-      const docked = typeof window !== 'undefined' && Boolean(window.__dshPanelDock);
+      // One predicate: draw the native fallback unless the dock HOLDS this card. A dock that is
+      // reloading exists without any registration for a moment; testing only the global left
+      // neither surface drawing the card (panel-dock README, "Fallback and discovery contract").
+      const docked = usePanelDockHolds();
       if (docked) return null;
       const t = typeof props.t === 'function' ? props.t : fallbackT;
       return h(QuotaStrip, Object.assign({}, props, {
@@ -2322,21 +2527,39 @@ function formatCountdown(iso, now) {
           inject: () => ({ t }),
         }, QuotaFallback));
         ctx.effect(() => {
-          let dispose = null;
+          // dsh-panel-dock contract #2: re-read, never capture. Retry 250ms → 2s with back-off while
+          // the dock is missing or does not hold this card; listen for ready/gone and subscribe so
+          // a dock reload or a replacement is re-registered within a movement; the disposer is tied
+          // to the dock instance that handed it out. No attempt ceiling: the user may enable the
+          // companion at any time, and a bounded retry left the card out of the dock for good.
           let disposed = false;
           let timer = 0;
-          let attempts = 0;
-          const register = () => {
-            const dock = typeof window === 'undefined' ? null : window.__dshPanelDock;
-            if (!dock) {
-              // The dock plugin may not be installed at all. Retry briefly, then stop:
-              // re-arming every 250ms forever would wake the CPU four times a second.
-              attempts += 1;
-              if (attempts > 40) return;
-              timer = setTimeout(register, attempts <= 20 ? 250 : 2_000);
-              return;
-            }
-            if (disposed) return;
+          let delay = 250;
+          let definedOn = null;
+          let dispose = null;
+          let subscribed = null;
+          let unsubscribe = null;
+          let ensuring = false;
+          const clearTimer = () => { if (timer) { clearTimeout(timer); timer = 0; } };
+          const dropDefinition = () => {
+            if (dispose) { try { dispose(); } catch { /* the dock may already be gone */ } }
+            dispose = null;
+            definedOn = null;
+          };
+          const dropSubscription = () => {
+            if (unsubscribe) { try { unsubscribe(); } catch { /* old dock is gone */ } }
+            unsubscribe = null;
+            subscribed = null;
+          };
+          const schedule = () => {
+            if (disposed || timer) return;
+            timer = setTimeout(() => { timer = 0; ensure(); }, delay);
+            if (typeof timer.unref === 'function') timer.unref();
+            delay = Math.min(2_000, delay * 2);
+          };
+          const definePanel = (dock) => {
+            dropDefinition();
+            definedOn = dock;
             try {
               dispose = dock.define({
                 id: 'ustc-quota',
@@ -2352,13 +2575,57 @@ function formatCountdown(iso, now) {
               });
             } catch (error) {
               console.error('dsh-ustc-quota: panel registration failed', error);
+              dispose = null;
+              definedOn = null;
             }
           };
-          register();
+          function ensure() {
+            if (disposed || ensuring) return;
+            ensuring = true;
+            try {
+              const dock = typeof window === 'undefined' ? null : window.__dshPanelDock;
+              if (!dock) {
+                dropDefinition();
+                dropSubscription();
+                schedule();
+                return;
+              }
+              if (subscribed !== dock) {
+                dropSubscription();
+                subscribed = dock;
+                if (typeof dock.subscribe === 'function') {
+                  try {
+                    unsubscribe = dock.subscribe(() => {
+                      if (disposed || ensuring) return;
+                      // Registration changes: a cleared registry or a dropped entry must be
+                      // redefined, not left for the next unrelated event.
+                      if (!panelDockHolds()) ensure();
+                    });
+                  } catch { unsubscribe = null; subscribed = null; }
+                } else {
+                  subscribed = null;
+                }
+              }
+              if (definedOn === dock && dispose && panelDockHolds()) { delay = 250; clearTimer(); return; }
+              definePanel(dock);
+              if (panelDockHolds()) { delay = 250; clearTimer(); return; }
+              schedule();
+            } finally {
+              ensuring = false;
+            }
+          }
+          const onReady = () => { delay = 250; clearTimer(); ensure(); };
+          const onGone = () => { clearTimer(); dropDefinition(); dropSubscription(); delay = 250; schedule(); };
+          window.addEventListener('dsh-panel-dock-ready', onReady);
+          window.addEventListener('dsh-panel-dock-gone', onGone);
+          ensure();
           return () => {
             disposed = true;
-            if (timer) clearTimeout(timer);
-            if (dispose) { try { dispose(); } catch {} }
+            clearTimer();
+            window.removeEventListener('dsh-panel-dock-ready', onReady);
+            window.removeEventListener('dsh-panel-dock-gone', onGone);
+            dropSubscription();
+            dropDefinition();
           };
         }, 'dsh-ustc-quota: panel');
       },

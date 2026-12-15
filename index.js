@@ -35,6 +35,8 @@ const POOL_ROWS_PATH = '/plugins/dsh-ustc-quota/pool/rows'
 
 /** session -> key provider, so a conversation stays on the same key until it must move. */
 const poolSticky = new Map()
+/** provider -> last near-wall forced refresh, so a hot key is re-polled at most every 10s. */
+const lastNearWallRefreshAt = new Map()
 const STICKY_LIMIT = 512
 // Affinity must survive a plugin reload. The plugin is reloaded whenever it is updated or toggled
 // in Settings -> Plugins, which rebuilds module state; with an in-memory-only map every existing
@@ -188,129 +190,79 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
       return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'pinned' }
     }
     const now = typeof options.now === 'number' ? options.now : Date.now()
-    // Concurrency pressure sheds load even below the quota wall. Without this every conversation
-    // that had landed on one key stayed there until its first 429, which is exactly when the
-    // burst has already failed (user 2026-12-15: all conversations on one key, high concurrency).
-    {
-      const shed = congestionShed(current.provider, keys, allowed, now)
-      if (shed !== null) {
-        migrateWatch.delete(sessionId)
-        if (typeof sessionId === 'string') setSticky(sessionId, shed)
-        return { provider: shed, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'congestion' }
-      }
-    }
-    // Absolute headroom per window, keyed by window id, so 70-unit and 30-unit windows are compared
-    // in their own units instead of in percentage points.
-    const headroomByWindow = (id) => {
+    const others = (Array.isArray(keys) ? keys : []).filter((entry) => entry && typeof entry.provider === 'string'
+      && entry.provider.startsWith('ustc-') && entry.provider !== PROVIDER
+      && (allowed === null || allowed === undefined || allowed.has(entry.provider))
+      && usable(entry) && entry.provider !== current.provider)
+    // Per-window headroom in units, so 70-unit and 30-unit windows are compared in their own units.
+    const surplusOf = (id) => {
       const entry = (Array.isArray(keys) ? keys : []).find((k) => k && k.provider === id)
-      const map = new Map()
+      let least = null
       for (const window of Array.isArray(entry && entry.windows) ? entry.windows : []) {
         if (!window || typeof window.limit !== 'number' || window.limit <= 0) continue
         const used = typeof window.used === 'number' ? window.used : (typeof window.ratio === 'number' ? window.ratio * window.limit : window.limit)
-        map.set(window.id, window.limit - used)
+        const margin = (window.limit - used) - window.limit * reserveRatioFor(window.id)
+        if (least === null || margin < least) least = margin
       }
-      return map
+      return least === null ? Number.POSITIVE_INFINITY : least
     }
-    // A move is worth its cache only when some window could take at least MIGRATE_UNITS more
-    // work than the current key can in that same window.
-    const betterByUnits = (candidateId) => {
-      const mine = headroomByWindow(current.provider)
-      const theirs = headroomByWindow(candidateId)
-      let best = 0
-      for (const [id, left] of theirs) {
-        if (!mine.has(id)) continue
-        const gain = left - mine.get(id)
-        if (gain > best) best = gain
+    // Most idle candidate by the layered view: live requests first, then absolute headroom, then
+    // quota ratio, then time pressure. Only ever called for FRESH allocations or for choosing
+    // where a conversation that must leave its key goes — never to disturb a healthy one.
+    const mostIdle = (list) => {
+      let best = null
+      for (const entry of list) {
+        const view = idleView(entry, now)
+        if (best === null || isMoreIdle(view, best)) best = view
       }
       return best
     }
-    // Run the current key down to its reserve, then move once: the goal is to spend every key
-    // down to the last usable drop without ever being refused. Reserve is checked before the
-    // margin, because "nearly out" is exactly when a small improvement is worth a migration.
+    const stay = () => ({ provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'sticky' })
+
+    // 1) Inside this key's per-window reserve: leave BEFORE the refusal. Any other key with room
+    // above its reserve is a valid destination; a comfortable one is preferred by idleView.
     const surplus = surplusOf(current.provider)
     if (surplus !== Number.POSITIVE_INFINITY && surplus <= 0) {
-      const best = (Array.isArray(keys) ? keys : [])
-        .filter((entry) => entry && typeof entry.provider === 'string'
-          && entry.provider.startsWith('ustc-') && entry.provider !== PROVIDER
-          && (allowed === null || allowed === undefined || allowed.has(entry.provider))
-          && usable(entry) && entry.provider !== current.provider)
-        .map((entry) => ({ provider: entry.provider, surplus: surplusOf(entry.provider) }))
-        .filter((entry) => entry.surplus > 0)
-        .sort((a, b) => b.surplus - a.surplus)[0]
-      if (best !== undefined) {
+      const withRoom = others.filter((entry) => surplusOf(entry.provider) > 0)
+      if (withRoom.length === 0) {
+        // Every key is inside its reserve: a pointless move is worse than staying.
         migrateWatch.delete(sessionId)
-        if (typeof sessionId === 'string') setSticky(sessionId, best.provider)
-        return { provider: best.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'reserve' }
+        return stay()
       }
-      // Every key is inside its reserve: staying put cannot be worse than a pointless move.
-    }
-    const candidate = pickPoolKey(keys, null, allowed)
-    // Compare only windows both keys report. A key without a readable 24h window (user-scoped
-    // budget, /user/info is 403 for a virtual key) must not look emptier than one whose 24h is
-    // known: comparing wmw's 24h 45% with lja's 3h 11% moved a conversation for no real gain
-    // (user report 2026-12-15), and the move cost its prompt cache.
-    const ratioMapOf = (id) => {
-      const entry = (Array.isArray(keys) ? keys : []).find((k) => k && k.provider === id)
-      const map = new Map()
-      for (const window of Array.isArray(entry && entry.windows) ? entry.windows : []) {
-        if (window && typeof window.ratio === 'number' && window.id !== undefined) map.set(window.id, window.ratio)
-      }
-      return map
-    }
-    const commonWorst = (a, b) => {
-      const mine = ratioMapOf(a)
-      const theirs = ratioMapOf(b)
-      let worstA = null
-      let worstB = null
-      for (const [id, ratio] of mine) {
-        if (!theirs.has(id)) continue
-        if (worstA === null || ratio > worstA) worstA = ratio
-        const other = theirs.get(id)
-        if (worstB === null || other > worstB) worstB = other
-      }
-      return { a: worstA, b: worstB }
-    }
-    if (candidate === null || candidate.provider === current.provider) {
+      const comfortable = withRoom.filter((entry) => idleView(entry, now).critical === false)
+      const target = mostIdle(comfortable.length > 0 ? comfortable : withRoom)
       migrateWatch.delete(sessionId)
-      return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'sticky' }
+      if (typeof sessionId === 'string') setSticky(sessionId, target.provider)
+      return { provider: target.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'reserve' }
     }
-    // R-S2: a candidate must be clearly quieter. With every key inside 0.911-0.929 the pool used
-    // to hand one conversation back and forth five times in eight minutes (2026-12-14 field
-    // report); each move threw away a prompt cache and none of them helped.
-    const pairWorst = commonWorst(current.provider, candidate.provider)
-    const gain = betterByUnits(candidate.provider)
-    const ratioSaysMove = pairWorst.a !== null && pairWorst.b !== null
-      && pairWorst.b <= pairWorst.a - MIGRATE_MARGIN
-    const unitsSayMove = gain >= MIGRATE_UNITS
-    if (!(unitsSayMove || ratioSaysMove)) {
-      migrateWatch.delete(sessionId)
-      return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'sticky' }
-    }
-    // Below the wall there is nothing to fix: moving for a quieter neighbour would throw away
-    // this conversation's prompt cache for no safety gain (user report 2026-12-15: three
-    // conversations on three different keys were all pulled onto wmw because its 3h window sat
-    // 24 points lower; none of them was near a wall). Move only when the current key is in
-    // trouble: at the wall (>= WALL_RATIO), inside its per-window reserve (above), or blocked,
-    // failed or deleted (before this branch).
+
+    // 2) Below the wall there is nothing to fix: moving for a quieter neighbour would throw away
+    // this conversation's prompt cache for no safety gain (R-S2 margin, then 3.15.0 "never move
+    // below the wall", user 2026-12-15). Concurrency pressure is NOT a reason to move a running
+    // conversation either (2026-12-16 field report: after midnight, all keys ~5-30%, a session
+    // was still bounced flh -> wjh -> lxy several times because 3.18.0 shed below the wall).
     if (!atWall) {
       migrateWatch.delete(sessionId)
-      return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'sticky' }
+      return stay()
     }
+
+    // 3) At/over the wall but still above the reserve. Move only to a genuinely COMFORTABLE key:
+    // below the wall, outside its own reserve, not blocked, usable. When every key is at the wall
+    // the conversation stays on this key and drains it to the reserve first: hopping between
+    // 90-something neighbours (2026-12-16 field report: flh -> lxy -> flh -> lja) bought no
+    // safety and destroyed every prompt cache. Only successful evidence of exhaustion (blocked,
+    // reserve, upstream 422/429) moves it.
+    const comfortable = others.filter((entry) => idleView(entry, now).critical === false)
+    if (comfortable.length === 0) {
+      migrateWatch.delete(sessionId)
+      return stay()
+    }
+    const target = mostIdle(comfortable)
     migrateWatch.delete(sessionId)
-    if (typeof sessionId === 'string') setSticky(sessionId, candidate.provider)
-    return { provider: candidate.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'migrate' }
+    if (typeof sessionId === 'string') setSticky(sessionId, target.provider)
+    return { provider: target.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'migrate' }
   }
   if (pick.provider === current.provider) {
-    // A subagent's key is sticky like anyone's, but a delegated call has no prompt cache worth
-    // protecting for a single tool call: it sheds under concurrency pressure too.
-    if (delegated) {
-      const shed = congestionShed(current.provider, keys, allowed, Date.now())
-      if (shed !== null) {
-        migrateWatch.delete(sessionId)
-        if (typeof sessionId === 'string') setSticky(sessionId, shed)
-        return { provider: shed, model: pick.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'congestion' }
-      }
-    }
     // Nothing moved, so the record must not borrow pickPoolKey's word for it. pickPoolKey says
     // 'migrate' when the sticky key was not the best candidate; when that candidate happens to BE
     // the current key the pool stayed put, and reporting 'migrate' inflated the migrate counter
@@ -686,11 +638,6 @@ function recentAllocationsOf(provider) {
   return list.length
 }
 
-/** A key carrying this many live requests may shed work even below the quota wall. */
-export const CONGESTION_MIN_LOAD = 2
-/** A neighbour must have at least this many fewer live requests before a shed is worth the cache. */
-export const CONGESTION_GAP = 2
-
 const WINDOW_LENGTH_MS = { '3h': 3 * 3600_000, '12h': 12 * 3600_000, '24h': 24 * 3600_000 }
 
 /** What one window says about its key's pressure (units and ratios, never raw fractions across sizes). */
@@ -773,34 +720,6 @@ export function isMoreIdle(a, b) {
   return false
 }
 
-/**
- * Whether a conversation already on `currentProvider` should leave it because of live
- * concurrency, even though the key is not at its quota wall. Returns the provider to move to, or
- * null. Only real streams and fresh assignments count; a key carrying CONGESTION_MIN_LOAD or more
- * sheds to the most idle comfortable neighbour only when that neighbour is CONGESTION_GAP quieter.
- */
-export function congestionShed(currentProvider, keys, allowed = null, now = Date.now()) {
-  const owned = (provider) => typeof provider === 'string'
-    && provider.startsWith('ustc-')
-    && provider !== PROVIDER
-    && (allowed === null || allowed === undefined || allowed.has(provider))
-  const entries = (Array.isArray(keys) ? keys : []).filter((entry) => entry && owned(entry.provider))
-  const me = entries.find((entry) => entry.provider === currentProvider)
-  if (!me || !usable(me)) return null
-  const mine = idleView(me, now)
-  if (mine.critical) return null // wall / reserve: the quota paths decide
-  if (mine.load < CONGESTION_MIN_LOAD) return null
-  let bestView = null
-  for (const entry of entries) {
-    if (entry.provider === currentProvider || !usable(entry)) continue
-    const view = idleView(entry, now)
-    if (view.critical) continue
-    if (bestView === null || isMoreIdle(view, bestView)) bestView = view
-  }
-  if (bestView === null) return null
-  if (mine.load - bestView.load < CONGESTION_GAP) return null
-  return bestView.provider
-}
 
 /** Pick the key for one model call: sticky first, then the least-loaded healthy one. */
 export function pickPoolKey(keys, sessionId, allowed = null) {
@@ -955,7 +874,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.18.0';
+const PLUGIN_VERSION = '3.19.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1461,6 +1380,78 @@ export function apply(ctx, config) {
   // the very step about to run already uses the chosen key.
   // Async: a near-wall key forces one extra quota poll before this step decides, so the pool
   // moves the conversation off a key that is already at its limit instead of after it errors.
+  // R-A (2026-12-16 field report). The host captures a step's modelSelection right after the
+  // inbox claim and BEFORE the agent/pre-step waterfall runs:
+  //   const claimed = this.inbox.claim(target, position.turn); const selection = this.model.current();
+  //   ... waterfall('agent/pre-step', { ... modelSelection: selection }, ...)
+  // so an agent.model.select() made in pre-step only takes effect on the NEXT step. When a
+  // conversation woke after a long idle with its recorded selection on a key that had since hit
+  // its wall, the first request went to the exhausted key and failed with 422 (two sessions at
+  // 23:48-23:49 on wmw/wjh). The inbox emits 'agent/inbox/claimed' synchronously inside claim(),
+  // BEFORE the selection is captured, so selecting here takes effect on THIS very step. The
+  // handler stays synchronous on purpose: it runs inside inbox.claim(); it decides from the
+  // cached snapshot and never awaits.
+  ctx.on('agent/inbox/claimed', (payload) => {
+    try {
+      const agent = payload && payload.agent ? payload.agent : null
+      if (!agent || !agent.model || typeof agent.model.current !== 'function') return
+      if (poolSnapshot === null) return
+      ensureStickyLoaded()
+      const current = agent.model.current()
+      if (!current || typeof current.provider !== 'string' || !current.provider.startsWith('ustc-') || current.provider === PROVIDER) return
+      const sessionId = agent.session && typeof agent.session.id === 'string' ? agent.session.id : null
+      let recorded = null
+      try { recorded = typeof agent.model.recordedSelection === 'function' ? agent.model.recordedSelection() : null } catch { recorded = null }
+      const firstStep = sessionId === null || (poolSticky.get(sessionId) === undefined && recorded === null)
+      const now = Date.now()
+      const wasRemoved = (provider) => typeof provider === 'string' && removedKeyIds.has(provider.replace(/^ustc-/, ''))
+      const snapshotKeys = (poolSnapshot === null ? [] : (poolSnapshot.keys || []))
+        .filter((entry) => entry === null || typeof entry === 'undefined' || !wasRemoved(entry.provider))
+        .map((entry) => {
+          if (!entry) return entry
+          let row = entry
+          if (enabledOverride.has(entry.provider) && row.enabled !== enabledOverride.get(entry.provider)) {
+            row = { ...row, enabled: enabledOverride.get(entry.provider) }
+          }
+          if (rateLimitedFor(entry.provider, now) <= 0) return row
+          return row.rateLimited === true ? row : { ...row, rateLimited: true }
+        })
+      const allowed = (() => {
+        const raw = poolProviders()
+        if (removedKeyIds.size === 0) return raw
+        const filtered = new Set()
+        for (const provider of raw) if (!wasRemoved(provider)) filtered.add(provider)
+        return filtered
+      })()
+      const depth = agent && agent.options && Number.isFinite(agent.options.subagentDepth) ? agent.options.subagentDepth : 0
+      const decision = nextSelectionFor(current, snapshotKeys, sessionId, {
+        allowed,
+        delegated: depth > 0,
+        fresh: firstStep,
+        previouslyPooled: (() => {
+          if (removedKeyIds.size === 0) return poolOwnedEver
+          const union = new Set(poolOwnedEver)
+          for (const id of removedKeyIds) union.add('ustc-' + id)
+          return union
+        })(),
+        now,
+      })
+      if (decision === null || decision.changed !== true) return
+      if (sessionId !== null) appliedByPool.set(sessionId, decision.provider)
+      agent.model.select({
+        provider: decision.provider,
+        model: decision.model,
+        ...(decision.reasoningEffort === undefined ? {} : { reasoningEffort: decision.reasoningEffort }),
+      })
+      noteAllocation(decision.provider)
+      lastPoolMove = { sessionId, from: current.provider, to: decision.provider, reason: decision.reason, changed: true, delegated: depth > 0, depth, step: 0, at: now }
+      noteMove(lastPoolMove)
+    } catch (error) {
+      // Never break a claim, but never hide the failure either.
+      lastStepError = { error: String(error && (error.message || error)).slice(0, 160), at: Date.now() }
+    }
+  })
+
   ctx.on('agent/pre-step', async ({ agent, step }, next) => {
     // Cheap no-op unless the last pass failed; this is what eventually repairs a row the HMR
     // transaction rejected during startup.
@@ -1480,7 +1471,7 @@ export function apply(ctx, config) {
       // conversation on a key whose row is gone.
       const wasRemoved = (provider) => typeof provider === 'string'
         && removedKeyIds.has(provider.replace(/^ustc-/, ''))
-      const snapshotKeys = (poolSnapshot === null ? [] : (poolSnapshot.keys || []))
+      let snapshotKeys = (poolSnapshot === null ? [] : (poolSnapshot.keys || []))
         .filter((entry) => entry === null || typeof entry === 'undefined' || !wasRemoved(entry.provider))
         .map((entry) => {
           if (!entry) return entry
@@ -1521,6 +1512,42 @@ export function apply(ctx, config) {
           }
         } catch { /* keep the cached view */ }
       }
+      // Near-wall freshness: the cached snapshot can be up to a minute old, and a key at 90% can
+      // reach its reserve inside that minute. When the key we are on is close to the wall, poll
+      // it once more (at most every 10s) before deciding. The row is refreshed silently; a failed
+      // poll keeps the previous reading.
+      const worstNow = (() => {
+        const row = poolSnapshot === null ? null : (poolSnapshot.keys || []).find((entry) => entry && entry.provider === currentId)
+        let worstRatio = null
+        for (const window of Array.isArray(row && row.windows) ? row.windows : []) {
+          if (window && typeof window.ratio === 'number' && (worstRatio === null || window.ratio > worstRatio)) worstRatio = window.ratio
+        }
+        return worstRatio
+      })()
+      if (currentId !== null && worstNow !== null && worstNow >= WALL_RATIO - 0.05
+        && Date.now() - lastNearWallRefreshAt.get(currentId) >= 10_000) {
+        lastNearWallRefreshAt.set(currentId, Date.now())
+        try {
+          const fresh = await reader.refreshProvider(currentId)
+          if (fresh !== null) {
+            const rest = poolSnapshot === null ? [] : (poolSnapshot.keys || []).filter((entry) => entry && entry.provider !== currentId)
+            poolSnapshot = { ...(poolSnapshot || {}), keys: [fresh, ...rest] }
+          }
+        } catch { /* keep the cached view */ }
+      }
+      // Rebuild the decision view from the (possibly just refreshed) snapshot: the first mapping
+      // above was taken before the resume/near-wall polls and must not decide on stale numbers.
+      snapshotKeys = (poolSnapshot === null ? [] : (poolSnapshot.keys || []))
+        .filter((entry) => entry === null || typeof entry === 'undefined' || !wasRemoved(entry.provider))
+        .map((entry) => {
+          if (!entry) return entry
+          let row = entry
+          if (enabledOverride.has(entry.provider) && row.enabled !== enabledOverride.get(entry.provider)) {
+            row = { ...row, enabled: enabledOverride.get(entry.provider) }
+          }
+          if (rateLimitedFor(entry.provider, Date.now()) <= 0) return row
+          return row.rateLimited === true ? row : { ...row, rateLimited: true }
+        })
       const allowed = (() => {
         const raw = poolProviders()
         if (removedKeyIds.size === 0) return raw
@@ -2252,6 +2279,50 @@ export function apply(ctx, config) {
       })
     }, ['POST']),
   }), 'dsh-ustc-quota: pool rotate')
+  // Companion discovery: the fallback card offers a quiet row that opens a small dialog; its
+  // primary button installs the OPTIONAL dsh-panel-dock bundle through the host plugin manager.
+  // Nothing is installed unless the user presses that button (panel-dock contract, rule 3).
+  // The spec is the npm package name, so the user gets npm's current release, not a pinned old tag.
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: '/plugins/dsh-ustc-quota/install-panel-dock',
+    handler: guarded((request, response) => {
+      runRoute(response, async () => {
+        const reply = (status, payload) => {
+          response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          response.end(JSON.stringify(payload))
+        }
+        let manager = null
+        try { manager = ctx.get('pluginManager') } catch { manager = null }
+        if (!manager || typeof manager.installBundle !== 'function') {
+          reply(409, {
+            ok: false,
+            code: 'PANEL_DOCK_INSTALL_UNAVAILABLE',
+            message: '当前载体没有插件管理器；请在 设置 → 插件 → 安装 bundle 中手动安装 dsh-panel-dock',
+            spec: 'dsh-panel-dock',
+          })
+          return
+        }
+        try {
+          const result = await manager.installBundle('dsh-panel-dock', { enabled: true, saveExact: true })
+          const ok = result && result.ok !== false && result.application !== 'failed'
+          reply(ok ? 200 : 502, {
+            ok: !!ok,
+            spec: 'dsh-panel-dock',
+            application: result && result.application ? result.application : (ok ? 'applied' : 'failed'),
+            message: result && (result.message || (result.error && (result.error.message || result.error.code))) || null,
+          })
+        } catch (error) {
+          reply(500, {
+            ok: false,
+            code: 'PANEL_DOCK_INSTALL_FAILED',
+            message: String(error && (error.message || error)),
+            spec: 'dsh-panel-dock',
+          })
+        }
+      })
+    }, ['POST']),
+  }), 'dsh-ustc-quota: install panel dock')
   // Compatibility bridge: conversations created while the retired edge pool was the default
   // still select "ustc-lb". Until they are migrated, that id must resolve to a working row,
   // otherwise their next turn dies with a missing adapter.

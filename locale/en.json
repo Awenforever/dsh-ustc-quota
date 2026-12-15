@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "USTC Token Quota",
-    "description": "Live 3h/12h/24h quota progress, usage, and reset times for USTC models, between the session list and the account row in DSH and TokenWorks."
+    "description": "Live 3h/12h/24h quota progress, usage, and reset times for USTC models, between the session list and the account row in DSH and TokenWorks. Pairs with dsh-panel-dock to dock this card beside the conversation."
   }
 }

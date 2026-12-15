@@ -89,7 +89,16 @@ test('a docked card does not paint its own surface', async () => {
   // dsh-panel-dock frames every card and flattens our surface; painting it anyway is a
   // wasted layer that drifts from the other cards.
   assert.match(source, /surface: \{/, 'the fallback surface must exist')
-  assert.match(source, /__dshPanelDock\)\) \? \{\} : STYLE\.surface/, 'the docked path must skip the surface')
+  // The docked path is decided by the same live predicate as the fallback: a dock that exists
+  // without holding this card must not flatten the native fallback's surface either.
+  assert.match(source, /dockHoldsCard \? \{\} : STYLE\.surface/, 'the docked path must skip the surface only while the dock holds this card')
+  assert.match(source, /dock\.has\('ustc-quota'\) === true/, 'the predicate must ask the dock whether it holds this card')
+  assert.doesNotMatch(source, /attempts > 40/, 'dock registration must not give up after a fixed number of attempts')
+  assert.match(source, /addEventListener\('dsh-panel-dock-ready'/, 'must follow dock-ready')
+  assert.match(source, /addEventListener\('dsh-panel-dock-gone'/, 'must follow dock-gone')
+  assert.match(source, /dock\.subscribe\(/, 'must follow dock registration changes')
+  assert.match(source, /'data-ustc-dock-hint'/, 'the fallback must carry the quiet hint row')
+  assert.match(source, /'data-ustc-dock-install'/, 'the dialog must carry the explicit install button')
 })
 
 test('the snapshot names the credential each row describes', async () => {

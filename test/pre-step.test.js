@@ -514,3 +514,55 @@ test('a burst of new conversations spreads across keys (allocations count as liv
   }
   assert.deepEqual(picks, ['ustc-ba', 'ustc-bb', 'ustc-bc'], 'three new conversations in one burst must spread over three keys: ' + JSON.stringify(picks))
 })
+
+test('R-A: the inbox claim hook selects before the host captures the step modelSelection', async (t) => {
+  // 2026-12-16 23:48 field report: a session woke after a long idle with its recorded selection on
+  // wmw, which had hit its wall hours earlier. The pre-step handler selected lxy, but the host
+  // had already captured modelSelection for that step, so the request still went to wmw and got
+  // 422. The inbox emits agent/inbox/claimed synchronously inside claim(), before the selection
+  // is captured; the pool's handler must select there so the SAME step goes to the live key.
+  const keys = [{ id: 'ca', credential: 'USTC_POOL_CA_API_KEY' }, { id: 'cb', credential: 'USTC_POOL_CB_API_KEY' }]
+  const ratios = { USTC_POOL_CA_API_KEY: 0.97, USTC_POOL_CB_API_KEY: 0.2 }
+  const { hooks } = await mount(t, { keys, ratios })
+  const claimHooks = hooks.get('agent/inbox/claimed') || []
+  assert.ok(claimHooks.length > 0, 'the plugin must listen for agent/inbox/claimed')
+  const { agent, selects } = makeAgent('ustc-ca', 'session-claim-wall')
+  for (const hook of claimHooks) await hook({ agent, message: { role: 'user' }, turn: 1 })
+  assert.equal(selects.length, 1, 'the claim hook must select before the step is prepared: ' + JSON.stringify(selects))
+  assert.equal(selects[0].provider, 'ustc-cb', 'it must move off the key at its wall: ' + JSON.stringify(selects))
+  // The pre-step that follows sees the updated provider (pending selection = cb) and must not
+  // select a second time.
+  const afterClaim = makeAgent('ustc-cb', 'session-claim-wall')
+  for (const hook of preStep(hooks)) await hook({ agent: afterClaim.agent, step: 1 }, () => {})
+  assert.equal(afterClaim.selects.length, 0, 'no second selection once the key is healthy: ' + JSON.stringify(afterClaim.selects))
+})
+
+test('R-A: a new conversation is allocated by the claim hook (first request, not just step 2)', async (t) => {
+  const keys = [{ id: 'na', credential: 'USTC_POOL_NA_API_KEY' }, { id: 'nb', credential: 'USTC_POOL_NB_API_KEY' }]
+  const ratios = { USTC_POOL_NA_API_KEY: 0.6, USTC_POOL_NB_API_KEY: 0.1 }
+  const { hooks } = await mount(t, { keys, ratios })
+  const claimHooks = hooks.get('agent/inbox/claimed') || []
+  // A fresh conversation inherits the agent default (ustc-na) before any pool decision.
+  const { agent, selects } = makeAgent('ustc-na', 'session-claim-fresh')
+  for (const hook of claimHooks) await hook({ agent, message: { role: 'user' }, turn: 1 })
+  assert.equal(selects.length, 1, 'the first allocation must happen in the claim hook: ' + JSON.stringify(selects))
+  assert.equal(selects[0].provider, 'ustc-nb', 'the idlest key wins: ' + JSON.stringify(selects))
+})
+
+test('R-C: below the wall the claim hook never moves an established conversation', async (t) => {
+  const keys = [{ id: 'wa', credential: 'USTC_POOL_WA_API_KEY' }, { id: 'wb', credential: 'USTC_POOL_WB_API_KEY' }]
+  // wa is the busier key and wb the idler: a new conversation is allocated to wb and sticks there.
+  const ratios = { USTC_POOL_WA_API_KEY: 0.3, USTC_POOL_WB_API_KEY: 0.05 }
+  const { hooks } = await mount(t, { keys, ratios })
+  const claimHooks = hooks.get('agent/inbox/claimed') || []
+  const first = makeAgent('ustc-wa', 'session-claim-sticky')
+  for (const hook of preStep(hooks)) await hook({ agent: first.agent, step: 1 }, () => {})
+  assert.equal(first.selects.length, 1, 'new conversation allocated once')
+  const allocated = first.selects[0].provider
+  assert.equal(allocated, 'ustc-wb', 'the idler key is allocated: ' + JSON.stringify(first.selects))
+  // Now the busier neighbour (wa) is 25 points emptier-looking than nothing — it is simply lower
+  // than the wall. A later message arrives: the claim hook must leave the conversation on wb.
+  const probe = makeAgent(allocated, 'session-claim-sticky')
+  for (const hook of claimHooks) await hook({ agent: probe.agent, message: { role: 'user' }, turn: 2 })
+  assert.equal(probe.selects.length, 0, 'below the wall an existing conversation keeps its key: ' + JSON.stringify(probe.selects))
+})
