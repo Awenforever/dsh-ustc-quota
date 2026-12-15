@@ -233,19 +233,29 @@ test('a neighbouring key is not worth a migration (R-S2 margin)', async () => {
   assert.equal(later.changed, false, 'time alone must not make a neighbour attractive: ' + JSON.stringify(later))
 })
 
-test('a clearly quieter key is taken after it stays quiet (R-S2 stability)', async () => {
+test('below the wall a quieter neighbour never moves the conversation (cache protection)', async () => {
   const { nextSelectionFor } = await import('../index.js')
   const now = 2_000_000
+  // The 2026-12-15 field report: three conversations on three different keys were all pulled onto
+  // wmw because its 3h window sat 24 points lower (3h 32% vs 56%), none of them near a wall.
+  // Each move threw away a prompt cache and concentrated every conversation on one key.
   const keys = [
-    { provider: 'ustc-a', enabled: true, windows: [{ id: '12h', ratio: 0.10 }] },
-    { provider: 'ustc-b', enabled: true, windows: [{ id: '12h', ratio: 0.60 }] },
+    { provider: 'ustc-wmw', enabled: true, windows: [
+      { id: '3h', limit: 30, used: 9.5, ratio: 9.5 / 30 },
+      { id: '12h', limit: 70, used: 9.5, ratio: 9.5 / 70 },
+      { id: '24h', limit: 100, used: 46.8, ratio: 46.8 / 100 },
+    ] },
+    { provider: 'ustc-wjh', enabled: true, windows: [
+      { id: '3h', limit: 30, used: 16.9, ratio: 16.9 / 30 },
+      { id: '12h', limit: 70, used: 16.9, ratio: 16.9 / 70 },
+      { id: '24h', limit: 100, used: 49.6, ratio: 49.6 / 100 },
+    ] },
   ]
-  const allowed = new Set(['ustc-a', 'ustc-b'])
-  const first = nextSelectionFor({ provider: 'ustc-b', model: 'm' }, keys, 'sess-margin-2', { allowed, now })
-  assert.equal(first.changed, false, 'one snapshot is not evidence yet: ' + JSON.stringify(first))
-  const after = nextSelectionFor({ provider: 'ustc-b', model: 'm' }, keys, 'sess-margin-2', { allowed, now: now + 121_000 })
-  assert.equal(after.changed, true, 'a 60-point gap that persists must migrate: ' + JSON.stringify(after))
-  assert.equal(after.provider, 'ustc-a')
+  const allowed = new Set(['ustc-wmw', 'ustc-wjh'])
+  const first = nextSelectionFor({ provider: 'ustc-wjh', model: 'm' }, keys, 'sess-herd', { allowed, now })
+  assert.equal(first.changed, false, 'a 24-point gap below the wall must not move the conversation: ' + JSON.stringify(first))
+  const after = nextSelectionFor({ provider: 'ustc-wjh', model: 'm' }, keys, 'sess-herd', { allowed, now: now + 600_000 })
+  assert.equal(after.changed, false, 'time alone must not make a neighbour attractive: ' + JSON.stringify(after))
 })
 
 test('a pinned conversation keeps its key until the wall (R-S1)', async () => {
@@ -318,13 +328,13 @@ test('when every key is inside its reserve the conversation stays put', async ()
 test('a move is judged in window units, not percentage points (absolute headroom)', async () => {
   const mod = await import('../index.js')
   const now = 7_000_000
-  // The discriminating case: the two keys' WORST ratios are 0.867 vs 0.857 -- only one point
-  // apart, so the percentage rule refuses the move. In units, the current key has 4.0 left in its
-  // 30-unit window while the candidate has 20.0: a 16-unit gain. That is what "absolute headroom"
+  // The discriminating case at the wall: worst ratios are 0.917 vs 0.857 -- six points apart, so the
+  // percentage rule refuses the move. In units, the current key has 2.5 left in its
+  // 30-unit window while the candidate has 20.0: a 17.5-unit gain. That is what "absolute headroom"
   // means, and it is the case the ratio margin could not express.
   const keys = [
     { provider: 'ustc-a', enabled: true, windows: [
-      { id: '3h', limit: 30, used: 26.0, ratio: 26 / 30 },
+      { id: '3h', limit: 30, used: 27.5, ratio: 27.5 / 30 },
       { id: '12h', limit: 70, used: 30.0, ratio: 30 / 70 },
     ] },
     { provider: 'ustc-b', enabled: true, windows: [
@@ -334,9 +344,9 @@ test('a move is judged in window units, not percentage points (absolute headroom
   ]
   const allowed = new Set(['ustc-a', 'ustc-b'])
   const first = mod.nextSelectionFor({ provider: 'ustc-a', model: 'm' }, keys, 'sess-units', { allowed, now })
-  const ratioOnly = 0.857 <= 0.867 - 0.10
+  const ratioOnly = 0.857 <= 27.5 / 30 - 0.10
   assert.equal(ratioOnly, false, 'the percentage rule alone must not trigger here (premise of the test)')
-  assert.equal(first.changed, false, 'the first reading only starts the watch: ' + JSON.stringify(first))
+  assert.equal(first.changed, true, 'at the wall a units gain moves at once: ' + JSON.stringify(first))
   // Two minutes later the advantage has persisted, so the move is allowed even though the
   // percentage rule would never fire (its gap is one point).
   const second = mod.nextSelectionFor({ provider: 'ustc-a', model: 'm' }, keys, 'sess-units', { allowed, now: now + 121_000 })

@@ -230,17 +230,15 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
       migrateWatch.delete(sessionId)
       return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'sticky' }
     }
-    // Below the wall the gap must also persist: a single poll is a moving number. At the wall
-    // waiting is itself risky, so a clearly quieter key is taken at once.
+    // Below the wall there is nothing to fix: moving for a quieter neighbour would throw away
+    // this conversation's prompt cache for no safety gain (user report 2026-12-15: three
+    // conversations on three different keys were all pulled onto wmw because its 3h window sat
+    // 24 points lower; none of them was near a wall). Move only when the current key is in
+    // trouble: at the wall (>= WALL_RATIO), inside its per-window reserve (above), or blocked,
+    // failed or deleted (before this branch).
     if (!atWall) {
-      const watch = typeof sessionId === 'string' ? migrateWatch.get(sessionId) : undefined
-      if (!watch || watch.provider !== candidate.provider) {
-        if (typeof sessionId === 'string') migrateWatch.set(sessionId, { provider: candidate.provider, since: now })
-        return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'sticky' }
-      }
-      if (now - watch.since < MIGRATE_STABLE_MS) {
-        return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'sticky' }
-      }
+      migrateWatch.delete(sessionId)
+      return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'sticky' }
     }
     migrateWatch.delete(sessionId)
     if (typeof sessionId === 'string') setSticky(sessionId, candidate.provider)
@@ -684,7 +682,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.14.2';
+const PLUGIN_VERSION = '3.15.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
