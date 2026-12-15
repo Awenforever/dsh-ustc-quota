@@ -437,7 +437,7 @@ export function registerPoolApi(ctx, options) {
         }
       }
     }
-    changed('delete')
+    changed('delete', { id })
     json(response, {
       ok: true,
       removed: id,

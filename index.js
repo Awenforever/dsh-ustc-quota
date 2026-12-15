@@ -682,7 +682,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.15.2';
+const PLUGIN_VERSION = '3.15.3';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1099,6 +1099,40 @@ export function apply(ctx, config) {
       if (kind === 'delete') {
         keyGeneration += 1
         removedKeyIds = readRemovedIds()
+        // Move live conversations off the deleted key NOW. The host captures a step's model
+        // selection before agent/pre-step runs, so a migration decided in pre-step only takes
+        // effect on the following step -- the next request after a delete would still be sent to
+        // the provider row that was just removed and fail (R-S6-1, 2026-12-15). Selecting the new
+        // provider here, before the next step is prepared, is the only point where the host will
+        // actually use it.
+        const deletedId = detail && typeof detail.id === 'string' ? detail.id : null
+        if (deletedId !== null) {
+          try {
+            const registry = ctx.get('agents')
+            const live = registry && typeof registry.list === 'function' ? registry.list() : []
+            const deletedProvider = 'ustc-' + deletedId
+            const snapshotKeys = poolSnapshot === null ? [] : (poolSnapshot.keys || [])
+            const allowedNow = poolProviders()
+            for (const agent of Array.isArray(live) ? live : []) {
+              try {
+                const current = agent && agent.model && typeof agent.model.current === 'function' ? agent.model.current() : null
+                if (!current || current.provider !== deletedProvider) continue
+                if (!agent.model || typeof agent.model.select !== 'function') continue
+                const pick = pickPoolKey(snapshotKeys, null, allowedNow)
+                if (pick === null || pick.provider === deletedProvider) continue
+                const sessionId = agent.session && typeof agent.session.id === 'string' ? agent.session.id : null
+                agent.model.select({
+                  provider: pick.provider,
+                  model: current.model,
+                  ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }),
+                })
+                if (sessionId !== null) setSticky(sessionId, pick.provider)
+                lastPoolMove = { sessionId, from: deletedProvider, to: pick.provider, reason: 'deleted', changed: true, delegated: false, depth: 0, step: 0, at: Date.now() }
+                noteMove(lastPoolMove)
+              } catch { /* one bad agent must not stop the delete */ }
+            }
+          } catch { /* no agent registry available */ }
+        }
       }
       dropCache()
       // Apply the local change at once: the pre-step hook runs on the very next step, possibly

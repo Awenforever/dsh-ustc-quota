@@ -68,7 +68,7 @@ async function mount(t, options = {}) {
       }
       if (name === 'profileContext') return { dir: join(home, 'profiles', 'desktop') }
       if (name === 'connection') return { requestRejection: () => null }
-      if (name === 'agents') return { get: () => null }
+      if (name === 'agents') return options.agents || { get: () => null, list: () => [] }
       if (name === 'sessionController') return { list: async () => ({ items: [] }), create: async () => ({ sessionId: 's' }), prompt: async () => true }
       if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'ustc-' + (keys[0] && keys[0].id), model: 'deepseek-flash' }), saveSelection: async () => {} }
       return undefined
@@ -430,4 +430,34 @@ test('S6 (real-host shape): a delete marker survives the read inside the same sa
   const second = makeAgent(picked, 'session-del-real')
   for (const hook of preStep(hooks)) await hook({ agent: second.agent, step: 1 }, () => {})
   assert.equal(second.selects.length > 0, true, 'the next step must move off the deleted key ' + picked)
+})
+
+test('S6: deleting a key moves the live conversation before its next step is prepared', async (t) => {
+  // The host captures a step's model selection before agent/pre-step runs, so a pre-step
+  // migration only affects the step AFTER the next one. The next request after a delete would
+  // still go to the removed provider row and fail (R-S6-1). The delete must select the new
+  // provider on the live agent right away.
+  const selects = []
+  const live = {
+    session: { id: 'session-live' },
+    model: {
+      current: () => (selects.length > 0 ? selects[selects.length - 1] : { provider: 'ustc-b', model: 'm' }),
+      select: (choice) => selects.push(choice),
+    },
+  }
+  const { routes } = await mount(t, { keys: twoKeys, ratios: { USTC_POOL_A_API_KEY: 0.2, USTC_POOL_B_API_KEY: 0.1 }, agents: { get: () => live, list: () => [live] } })
+  await sleep(60)
+  const del = routes.get('/plugins/dsh-ustc-quota/key/delete')
+  await new Promise((resolve) => {
+    const response = { statusCode: 200, headersSent: false, writableEnded: false, destroyed: false, writeHead(c) { this.statusCode = c; return this }, end() { this.writableEnded = true; resolve() }, on() {} }
+    del.handler({
+      method: 'POST', url: '/plugins/dsh-ustc-quota/key/delete',
+      headers: { host: '127.0.0.1:1', 'content-type': 'application/json', origin: 'http://127.0.0.1:1' },
+      socket: { remoteAddress: '127.0.0.1' },
+      on: (event, handler) => { if (event === 'data') handler(Buffer.from(JSON.stringify({ id: 'b' }))); if (event === 'end') handler() },
+    }, response)
+  })
+  await sleep(80)
+  assert.equal(selects.length > 0, true, 'the live conversation must be moved off the deleted key at once')
+  assert.notEqual(selects[selects.length - 1].provider, 'ustc-b', JSON.stringify(selects))
 })
