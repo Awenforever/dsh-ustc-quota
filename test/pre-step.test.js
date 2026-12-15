@@ -350,3 +350,29 @@ test('a 422 leaves a durable record on /pool/last (S3 evidence)', async (t) => {
   assert.equal(events.length > 0, true, 'a 422 must leave a durable event: ' + JSON.stringify(last))
   assert.equal(events[events.length - 1].provider, 'ustc-q1', JSON.stringify(events))
 })
+
+test('S2 block: a key blocked right now is left on the very next step', async (t) => {
+  // The 2026-12-14/15 field report: blocking the key a conversation was on did not move it,
+  // because the pre-step hook still used the snapshot taken before the click. The block must be
+  // visible on the next step without waiting for the 60s poll.
+  const { hooks, routes } = await mount(t, { keys: twoKeys, ratios: { USTC_POOL_A_API_KEY: 0.2, USTC_POOL_B_API_KEY: 0.1 } })
+  await sleep(60)
+  const first = makeAgent('ustc-a', 'session-block-next')
+  for (const hook of preStep(hooks)) await hook({ agent: first.agent, step: 1 }, () => {})
+  const picked = first.selects.length > 0 ? first.selects[first.selects.length - 1].provider : 'ustc-b'
+  const id = picked.replace(/^ustc-/, '')
+  const enable = routes.get('/plugins/dsh-ustc-quota/key/enable')
+  await new Promise((resolve) => {
+    const response = { statusCode: 200, headersSent: false, writableEnded: false, destroyed: false, writeHead(c) { this.statusCode = c; return this }, end() { this.writableEnded = true; resolve() }, on() {} }
+    enable.handler({
+      method: 'POST', url: '/plugins/dsh-ustc-quota/key/enable',
+      headers: { host: '127.0.0.1:1', 'content-type': 'application/json', origin: 'http://127.0.0.1:1' },
+      socket: { remoteAddress: '127.0.0.1' },
+      on: (event, handler) => { if (event === 'data') handler(Buffer.from(JSON.stringify({ id, enabled: false }))); if (event === 'end') handler() },
+    }, response)
+  })
+  const second = makeAgent(picked, 'session-block-next')
+  for (const hook of preStep(hooks)) await hook({ agent: second.agent, step: 1 }, () => {})
+  assert.equal(second.selects.length > 0, true, 'the next step must move off the blocked key: ' + picked)
+  assert.notEqual(second.selects[second.selects.length - 1].provider, picked, JSON.stringify(second.selects))
+})

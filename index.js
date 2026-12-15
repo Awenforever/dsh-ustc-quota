@@ -682,7 +682,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.15.0';
+const PLUGIN_VERSION = '3.15.1';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -767,6 +767,19 @@ export function apply(ctx, config) {
   // Bumped whenever a key is removed, so a delayed row sync cannot resurrect the row.
   let keyGeneration = 0
   let poolSnapshot = null
+  // Bumped whenever a local change (block / enable / delete) alters what the next step should see.
+  // A snapshot build that started before the change must never overwrite the one taken after it:
+  // the 60s timer joined a build from before the click and painted the just-blocked key as usable
+  // again, so the pre-step hook kept selecting it (user report 2026-12-15, blocking keys did not
+  // move conversations).
+  let snapshotGeneration = 0
+  // Generation of the newest snapshot that has actually been applied. A build only wins when
+  // its generation is at least this high, so an older build can never paint a stale block state.
+  let appliedSnapshotGeneration = -1
+  // Local enable/disable decisions, applied on top of any snapshot row until a newer snapshot
+  // reports the same state. Set synchronously on /key/enable so the next step sees it even if the
+  // async rebuild has not finished yet.
+  const enabledOverride = new Map()
   const guarded = (handler, methods) => (request, response) => {
     // Loopback alone is not authentication: any local process can reach this port without an
     // Origin header. The host's own API additionally requires its connection fence, so the pool
@@ -1088,10 +1101,35 @@ export function apply(ctx, config) {
         removedKeyIds = readRemovedIds()
       }
       dropCache()
+      // Apply the local change at once: the pre-step hook runs on the very next step, possibly
+      // before the async rebuild below finishes. Without this the hook still saw the key as
+      // enabled for one step and kept selecting it (2026-12-15 field report).
+      if (kind === 'enable' && detail && typeof detail.id === 'string' && typeof detail.enabled === 'boolean') {
+        enabledOverride.set('ustc-' + detail.id, detail.enabled === true)
+        const providerId = 'ustc-' + detail.id
+        if (poolSnapshot && Array.isArray(poolSnapshot.keys)) {
+          poolSnapshot = {
+            ...poolSnapshot,
+            keys: poolSnapshot.keys.map((entry) => (entry && entry.provider === providerId
+              ? { ...entry, enabled: detail.enabled === true }
+              : entry)),
+          }
+        }
+      }
       // The hook decides from poolSnapshot, which is refreshed on a timer. Rebuild it now so a
-      // block/unblock applies to the very next step instead of the next poll cycle.
-      void reader.snapshot(false, 'zh')
-        .then((snap) => { if (snap && Array.isArray(snap.keys)) poolSnapshot = snap })
+      // block/unblock applies to the very next step instead of the next poll cycle. Force it: a
+      // plain call joins whatever build is already in flight (the 60s timer's), and that build
+      // was started before this change, so it still says the key is enabled.
+      snapshotGeneration += 1
+      const wantGeneration = snapshotGeneration
+      void reader.snapshot(true, 'zh')
+        .then((snap) => {
+          if (wantGeneration < appliedSnapshotGeneration) return
+          if (snap && Array.isArray(snap.keys)) {
+            poolSnapshot = snap
+            appliedSnapshotGeneration = wantGeneration
+          }
+        })
         .catch(() => {})
       // Blocking a key must take effect at once: the rotation tick is 5 minutes away, and a
       // conversation created in between makes its first call on the key we just blocked
@@ -1131,8 +1169,13 @@ export function apply(ctx, config) {
       const snapshotKeys = (poolSnapshot === null ? [] : (poolSnapshot.keys || []))
         .filter((entry) => entry === null || typeof entry === 'undefined' || !wasRemoved(entry.provider))
         .map((entry) => {
-          if (!entry || rateLimitedFor(entry.provider, Date.now()) <= 0) return entry
-          return entry.rateLimited === true ? entry : { ...entry, rateLimited: true }
+          if (!entry) return entry
+          let row = entry
+          if (enabledOverride.has(entry.provider) && row.enabled !== enabledOverride.get(entry.provider)) {
+            row = { ...row, enabled: enabledOverride.get(entry.provider) }
+          }
+          if (rateLimitedFor(entry.provider, Date.now()) <= 0) return row
+          return row.rateLimited === true ? row : { ...row, rateLimited: true }
         })
       const sessionId = agent && agent.session && typeof agent.session.id === 'string' ? agent.session.id : null
       // The pool snapshot is polled on a timer, so a key that just crossed the wall still looks
@@ -1212,7 +1255,13 @@ export function apply(ctx, config) {
   // Keep a fresh snapshot for the pre-step hook without awaiting inside it.
   ctx.effect(() => {
     const refresh = () => {
-      void reader.snapshot(false, 'zh').then((snap) => { poolSnapshot = snap && Array.isArray(snap.keys) ? snap : null }).catch(() => {})
+      const wantGeneration = snapshotGeneration
+      void reader.snapshot(false, 'zh').then((snap) => {
+        // An older poll must not replace a snapshot taken after a local change.
+        if (wantGeneration < appliedSnapshotGeneration) return
+        poolSnapshot = snap && Array.isArray(snap.keys) ? snap : null
+        appliedSnapshotGeneration = wantGeneration
+      }).catch(() => {})
     }
     refresh()
     const timer = setInterval(refresh, 60_000)
