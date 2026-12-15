@@ -619,6 +619,28 @@ export function usable(entry) {
   return (entry.failingMs || 0) < FAILURE_GRACE_MS
 }
 
+/**
+ * LLM streams currently being consumed, per provider. Quota numbers only move on the poll and
+ * lag upstream, so within a burst (many new conversations, or one conversation spawning many
+ * subagents) they all read the same snapshot. In-flight streams are the signal that changes
+ * inside the burst itself, and the only one that lets fresh allocations spread out.
+ */
+const inFlightStreams = new Map()
+function noteStreamStart(provider) {
+  if (typeof provider !== 'string' || provider === '') return
+  inFlightStreams.set(provider, (inFlightStreams.get(provider) || 0) + 1)
+}
+function noteStreamEnd(provider) {
+  if (typeof provider !== 'string' || provider === '') return
+  const remaining = (inFlightStreams.get(provider) || 0) - 1
+  if (remaining > 0) inFlightStreams.set(provider, remaining)
+  else inFlightStreams.delete(provider)
+}
+/** In-flight LLM streams for one provider (0 when idle). */
+export function inFlightOf(provider) {
+  return inFlightStreams.get(provider) || 0
+}
+
 /** Pick the key for one model call: sticky first, then the least-loaded healthy one. */
 export function pickPoolKey(keys, sessionId, allowed = null) {
   // Only providers the pool owns take part: a user-declared ustc-<name> row is theirs, and
@@ -673,11 +695,26 @@ export function pickPoolKey(keys, sessionId, allowed = null) {
     const heldWorst = held === undefined ? null : worstOf(held)
     if (held && heldWorst !== null && heldWorst < WALL_RATIO) return { provider: held.provider, reason: 'sticky' }
   }
-  let best = entries[0]
-  for (const entry of entries) {
+  // Fresh allocations (a new conversation, a subagent's first step, or a conversation that must
+  // leave a broken key) are spread by in-flight streams first and by headroom second. Picking by
+  // headroom alone sent every new conversation and every sibling subagent to the same single key
+  // until the next poll or a 429; a burst of them is exactly when that hurts. Keys already at the
+  // wall are only used when nothing comfortable is left.
+  const comfortable = entries.filter((entry) => {
+    const worst = worstOf(entry)
+    return worst === null || worst < WALL_RATIO
+  })
+  const pool = comfortable.length > 0 ? comfortable : entries
+  let best = pool[0]
+  for (const entry of pool) {
+    const load = inFlightOf(entry.provider)
+    const bestLoad = inFlightOf(best.provider)
     const score = headroomOf(entry)
     const bestScore = headroomOf(best)
-    if (score !== null && bestScore !== null && score > bestScore) best = entry
+    const better = load !== bestLoad
+      ? load < bestLoad
+      : (score !== null && bestScore !== null && score > bestScore)
+    if (better) best = entry
   }
   if (typeof sessionId === 'string') setSticky(sessionId, best.provider)
   return { provider: best.provider, reason: stickyProvider === undefined ? 'new' : 'migrate' }
@@ -790,7 +827,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.16.2';
+const PLUGIN_VERSION = '3.17.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -998,6 +1035,8 @@ export function apply(ctx, config) {
           // for-await forwards return() to the upstream generator, so a cancelled turn still runs
           // its cleanup; it does not forward throw(), which is why the catch below is explicit.
           const session = callSession
+          const trackedProvider = typeof callProvider === 'string' ? callProvider : null
+          if (trackedProvider !== null) noteStreamStart(trackedProvider)
           try {
             for await (const chunk of chained) {
               if (chunk && (chunk.type === 'text-delta' || chunk.type === 'block-end') && typeof session === 'string') {
@@ -1035,6 +1074,8 @@ export function apply(ctx, config) {
             }
             if (typeof session === 'string') lastTurnErrorBySession.set(session, lastTurnError)
             throw error
+          } finally {
+            if (trackedProvider !== null) noteStreamEnd(trackedProvider)
           }
         })()
       }
