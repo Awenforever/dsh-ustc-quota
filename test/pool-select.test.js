@@ -360,3 +360,35 @@ test('staying put is never recorded as a migration', async () => {
   assert.equal(decision.changed, false, 'nothing may move: ' + JSON.stringify(decision))
   assert.equal(decision.reason, 'sticky', 'a kept key must not borrow the word migrate: ' + JSON.stringify(decision))
 })
+
+test('least loaded means most absolute headroom, not the lowest percentage', () => {
+  // 2026-12-15 field case (user screenshot): lja showed 11% of its 30-unit 3h window (26.7 left)
+  // and looked "emptier" than flh (0/30, 0/70, 30.8/100 = 30+ left before any wall), so the pool
+  // kept choosing lja while the other keys' 3h quota expired unused. Ratios over windows of
+  // different sizes (30/70/100) are not comparable; absolute headroom is.
+  const win = (id, limit, used) => ({ id, limit, used, ratio: used / limit })
+  const keys = [
+    { provider: 'ustc-wmw', windows: [win('3h', 30, 4.7), win('12h', 70, 4.7), win('24h', 100, 44.7)] },
+    { provider: 'ustc-lja', windows: [win('3h', 30, 3.3), win('12h', 70, 3.3)] },
+    { provider: 'ustc-flh', windows: [win('3h', 30, 0), win('12h', 70, 0), win('24h', 100, 30.8)] },
+  ]
+  const picked = pickPoolKey(keys, null)
+  assert.equal(picked.provider, 'ustc-flh', 'flh has the most usable quota now: ' + JSON.stringify(picked))
+})
+
+test('migration margin compares only windows both keys report', async () => {
+  const { nextSelectionFor } = await import('../index.js')
+  const now = 3_000_000
+  // lja has no readable 24h window (user-scoped budget; /user/info is 403 for a virtual key).
+  // Comparing its 3h 11% with wmw's 24h 45% moved a conversation for no real gain and cost the
+  // prompt cache (2026-12-15 field report). On the shared 3h/12h windows the gap is 5 points.
+  const keys = [
+    { provider: 'ustc-wmw', enabled: true, windows: [{ id: '3h', ratio: 0.16 }, { id: '12h', ratio: 0.07 }, { id: '24h', ratio: 0.447 }] },
+    { provider: 'ustc-lja', enabled: true, windows: [{ id: '3h', ratio: 0.11 }, { id: '12h', ratio: 0.05 }] },
+  ]
+  const allowed = new Set(['ustc-wmw', 'ustc-lja'])
+  const first = nextSelectionFor({ provider: 'ustc-wmw', model: 'm' }, keys, 'sess-unknown24', { allowed, now })
+  assert.equal(first.changed, false)
+  const later = nextSelectionFor({ provider: 'ustc-wmw', model: 'm' }, keys, 'sess-unknown24', { allowed, now: now + 180_000 })
+  assert.equal(later.changed, false, 'a 5-point gap on the shared windows must not move: ' + JSON.stringify(later))
+})

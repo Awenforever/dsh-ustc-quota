@@ -189,9 +189,31 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
       // Every key is inside its reserve: staying put cannot be worse than a pointless move.
     }
     const candidate = pickPoolKey(keys, null, allowed)
-    const worstOfProvider = (id) => (keys || []).filter((entry) => entry && entry.provider === id)
-      .map((entry) => Math.max(0, ...(Array.isArray(entry.windows) ? entry.windows : []).map((window) => (window && typeof window.ratio === 'number' ? window.ratio : 0)), 0))
-      .reduce((a, b) => Math.max(a, b), 0)
+    // Compare only windows both keys report. A key without a readable 24h window (user-scoped
+    // budget, /user/info is 403 for a virtual key) must not look emptier than one whose 24h is
+    // known: comparing wmw's 24h 45% with lja's 3h 11% moved a conversation for no real gain
+    // (user report 2026-12-15), and the move cost its prompt cache.
+    const ratioMapOf = (id) => {
+      const entry = (Array.isArray(keys) ? keys : []).find((k) => k && k.provider === id)
+      const map = new Map()
+      for (const window of Array.isArray(entry && entry.windows) ? entry.windows : []) {
+        if (window && typeof window.ratio === 'number' && window.id !== undefined) map.set(window.id, window.ratio)
+      }
+      return map
+    }
+    const commonWorst = (a, b) => {
+      const mine = ratioMapOf(a)
+      const theirs = ratioMapOf(b)
+      let worstA = null
+      let worstB = null
+      for (const [id, ratio] of mine) {
+        if (!theirs.has(id)) continue
+        if (worstA === null || ratio > worstA) worstA = ratio
+        const other = theirs.get(id)
+        if (worstB === null || other > worstB) worstB = other
+      }
+      return { a: worstA, b: worstB }
+    }
     if (candidate === null || candidate.provider === current.provider) {
       migrateWatch.delete(sessionId)
       return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'sticky' }
@@ -199,9 +221,10 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
     // R-S2: a candidate must be clearly quieter. With every key inside 0.911-0.929 the pool used
     // to hand one conversation back and forth five times in eight minutes (2026-12-14 field
     // report); each move threw away a prompt cache and none of them helped.
-    const candidateWorst = worstOfProvider(candidate.provider)
+    const pairWorst = commonWorst(current.provider, candidate.provider)
     const gain = betterByUnits(candidate.provider)
-    const ratioSaysMove = candidateWorst <= worst - MIGRATE_MARGIN
+    const ratioSaysMove = pairWorst.a !== null && pairWorst.b !== null
+      && pairWorst.b <= pairWorst.a - MIGRATE_MARGIN
     const unitsSayMove = gain >= MIGRATE_UNITS
     if (!(unitsSayMove || ratioSaysMove)) {
       migrateWatch.delete(sessionId)
@@ -510,6 +533,30 @@ export function pickPoolKey(keys, sessionId, allowed = null) {
     }
     return worst
   }
+  // "Least loaded" means the most absolute headroom in the tightest window. Percentages are not
+  // comparable across window sizes (30/70/100): 11% of a 30-unit 3h window has 26.7 units left,
+  // less than 45% of a 100-unit 24h window (55 left), yet max-ratio called the first one
+  // "emptier" and kept feeding it while the other keys' 3h quota expired unused (user report
+  // 2026-12-15: why lja and not flh). Fall back to ratio headroom when a row only has ratios.
+  const headroomOf = (entry) => {
+    let least = null
+    let ratioLeast = null
+    for (const window of Array.isArray(entry.windows) ? entry.windows : []) {
+      if (!window) continue
+      if (typeof window.limit === 'number' && window.limit > 0) {
+        const used = typeof window.used === 'number' ? window.used
+          : (typeof window.ratio === 'number' ? window.ratio * window.limit : null)
+        if (used !== null) {
+          const left = window.limit - used
+          if (least === null || left < least) least = left
+        }
+      } else if (typeof window.ratio === 'number') {
+        const left = 1 - window.ratio
+        if (ratioLeast === null || left < ratioLeast) ratioLeast = left
+      }
+    }
+    return least !== null ? least : ratioLeast
+  }
   const measured = all.filter((entry) => worstOf(entry) !== null)
   const entries = measured.length > 0 ? measured : all
   const stickyProvider = typeof sessionId === 'string' ? poolSticky.get(sessionId) : undefined
@@ -522,8 +569,9 @@ export function pickPoolKey(keys, sessionId, allowed = null) {
   }
   let best = entries[0]
   for (const entry of entries) {
-    const score = worstOf(entry) ?? 0
-    if (score < (worstOf(best) ?? 0)) best = entry
+    const score = headroomOf(entry)
+    const bestScore = headroomOf(best)
+    if (score !== null && bestScore !== null && score > bestScore) best = entry
   }
   if (typeof sessionId === 'string') setSticky(sessionId, best.provider)
   return { provider: best.provider, reason: stickyProvider === undefined ? 'new' : 'migrate' }
@@ -636,7 +684,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.14.1';
+const PLUGIN_VERSION = '3.14.2';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
