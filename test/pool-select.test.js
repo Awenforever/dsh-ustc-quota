@@ -392,3 +392,23 @@ test('migration margin compares only windows both keys report', async () => {
   const later = nextSelectionFor({ provider: 'ustc-wmw', model: 'm' }, keys, 'sess-unknown24', { allowed, now: now + 180_000 })
   assert.equal(later.changed, false, 'a 5-point gap on the shared windows must not move: ' + JSON.stringify(later))
 })
+
+test('S2: blocking the key the conversation is on records reason migrate (not new)', async () => {
+  const { nextSelectionFor } = await import('../index.js')
+  const now = 4_000_000
+  const keys = [
+    { provider: 'ustc-a', enabled: true, windows: [{ id: '12h', limit: 70, used: 7, ratio: 0.10 }] },
+    { provider: 'ustc-b', enabled: true, windows: [{ id: '12h', limit: 70, used: 14, ratio: 0.20 }] },
+  ]
+  const allowed = new Set(['ustc-a', 'ustc-b'])
+  const first = nextSelectionFor({ provider: 'ustc-b', model: 'm' }, keys, 'sess-s2', { allowed, fresh: true, now })
+  assert.equal(first.changed, true)
+  assert.equal(first.provider, 'ustc-a', 'a new conversation goes to the least loaded key: ' + JSON.stringify(first))
+  const second = nextSelectionFor({ provider: 'ustc-a', model: 'm' }, keys, 'sess-s2', { allowed, fresh: false, now: now + 5_000 })
+  assert.equal(second.changed, false, JSON.stringify(second))
+  keys[0].enabled = false
+  const third = nextSelectionFor({ provider: 'ustc-a', model: 'm' }, keys, 'sess-s2', { allowed, fresh: false, now: now + 9_000 })
+  assert.equal(third.changed, true, 'blocking the current key must move the conversation: ' + JSON.stringify(third))
+  assert.equal(third.provider, 'ustc-b')
+  assert.equal(third.reason, 'migrate', 'a moved conversation must not be recorded as a fresh allocation: ' + JSON.stringify(third))
+})
