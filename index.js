@@ -682,7 +682,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.15.1';
+const PLUGIN_VERSION = '3.15.2';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1396,6 +1396,12 @@ export function apply(ctx, config) {
         // A silent no-op used to look exactly like "nothing to do": report the hook's own state.
         stepError: lastStepError, snapshotReady: poolSnapshot !== null, counts: moveCounts,
         rateLimits: rateLimitEvents.slice(0, 20),
+        // Diagnostics for the 2026-12-15 S6 report: a deleted key kept being kept as pinned on the
+        // real host while the unit test migrated. Expose the removed set and the snapshot rows the
+        // hook would see, so the next window can tell which side is stale.
+        removedIds: Array.from(removedKeyIds),
+        snapshotKeys: poolSnapshot === null || !Array.isArray(poolSnapshot.keys) ? null
+          : poolSnapshot.keys.map((k) => ({ p: k.provider, e: k.enabled !== false, ok: k.ok !== false })),
       })
       response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
       response.end(body)

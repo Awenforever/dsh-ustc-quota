@@ -22,18 +22,28 @@ let lastRemoved = []
 
 /** Ids the user deleted on purpose (read from the key file). */
 export function readRemovedIds() {
+  // Pending removals count even before the file write lands: readKeys() resets lastRemoved from
+  // the file, so a marker remembered just before a save used to be forgotten (2026-12-15 S6: the
+  // deleted key stayed selectable because its marker never reached the file).
+  const ids = new Set()
   try {
     const parsed = JSON.parse(readFileSync(keysFilePath(), 'utf8'))
-    return new Set(Array.isArray(parsed.removed) ? parsed.removed.filter((id) => typeof id === 'string') : [])
-  } catch {
-    return new Set()
-  }
+    for (const id of Array.isArray(parsed.removed) ? parsed.removed : []) {
+      if (typeof id === 'string') ids.add(id)
+    }
+  } catch { /* absent or unreadable */ }
+  for (const id of pendingRemoved) ids.add(id)
+  return ids
 }
 
 /** Mark an id as deleted so a later auto-adoption leaves it alone. */
+// Removals taken since the last successful write: a read of the file must not clear them.
+let pendingRemoved = []
+
 export function rememberRemoved(id) {
   if (typeof id !== 'string' || id === '') return
   if (!lastRemoved.includes(id)) lastRemoved = lastRemoved.concat(id).slice(-512)
+  if (!pendingRemoved.includes(id)) pendingRemoved = pendingRemoved.concat(id).slice(-512)
 }
 
 export function keysFilePath() {
@@ -163,7 +173,10 @@ export async function restoreKeysIfCurrent(rawBefore, expectedRaw) {
 export function writeKeys(keys, extra = {}) {
   const file = keysFilePath()
   const requested = Array.isArray(extra.removed) ? extra.removed : null
-  const removed = (requested === null ? lastRemoved : requested).filter((id) => typeof id === 'string')
+  const merged = requested === null
+    ? Array.from(new Set(lastRemoved.concat(pendingRemoved)))
+    : requested
+  const removed = merged.filter((id) => typeof id === 'string')
   const payload = { version: 1, keys: Array.isArray(keys) ? keys : [] }
   if (removed.length > 0) payload.removed = removed
   const body = JSON.stringify(payload, null, 2) + '\n'
@@ -172,6 +185,7 @@ export function writeKeys(keys, extra = {}) {
     const tmp = file + '.tmp-' + process.pid
     writeFileSync(tmp, body, 'utf8')
     renameSync(tmp, file)
+    pendingRemoved = []
     return { ok: true, file, raw: body }
   } catch (error) {
     return { ok: false, reason: String(error && (error.message || error)).slice(0, 160) }

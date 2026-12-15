@@ -376,3 +376,58 @@ test('S2 block: a key blocked right now is left on the very next step', async (t
   assert.equal(second.selects.length > 0, true, 'the next step must move off the blocked key: ' + picked)
   assert.notEqual(second.selects[second.selects.length - 1].provider, picked, JSON.stringify(second.selects))
 })
+
+test('S6: deleting the key a conversation is on moves it on the next step', async (t) => {
+  const { hooks, routes } = await mount(t, { keys: twoKeys, ratios: { USTC_POOL_A_API_KEY: 0.2, USTC_POOL_B_API_KEY: 0.1 } })
+  await sleep(60)
+  const first = makeAgent('ustc-a', 'session-del-next')
+  for (const hook of preStep(hooks)) await hook({ agent: first.agent, step: 1 }, () => {})
+  const picked = first.selects.length > 0 ? first.selects[first.selects.length - 1].provider : 'ustc-b'
+  const id = picked.replace(/^ustc-/, '')
+  const del = routes.get('/plugins/dsh-ustc-quota/key/delete')
+  await new Promise((resolve) => {
+    const response = { statusCode: 200, headersSent: false, writableEnded: false, destroyed: false, writeHead(c) { this.statusCode = c; return this }, end() { this.writableEnded = true; resolve() }, on() {} }
+    del.handler({
+      method: 'POST', url: '/plugins/dsh-ustc-quota/key/delete',
+      headers: { host: '127.0.0.1:1', 'content-type': 'application/json', origin: 'http://127.0.0.1:1' },
+      socket: { remoteAddress: '127.0.0.1' },
+      on: (event, handler) => { if (event === 'data') handler(Buffer.from(JSON.stringify({ id }))); if (event === 'end') handler() },
+    }, response)
+  })
+  await sleep(80)
+  const second = makeAgent(picked, 'session-del-next')
+  for (const hook of preStep(hooks)) await hook({ agent: second.agent, step: 1 }, () => {})
+  assert.equal(second.selects.length > 0, true, 'deleting the current key must move the conversation: ' + picked)
+})
+
+test('S6 (real-host shape): a delete marker survives the read inside the same save', async (t) => {
+  // The 2026-12-15 valentines failure: with a real key file already on disk, deleteKey called
+  // rememberRemoved(id) and then persistKeys; persistKeys reads the file first, and readKeys reset
+  // lastRemoved from that file, so the marker never reached disk and the hook kept the deleted key.
+  const { hooks, routes } = await mount(t, { keys: twoKeys, ratios: { USTC_POOL_A_API_KEY: 0.2, USTC_POOL_B_API_KEY: 0.1 } })
+  writeFileSync(join(process.env.DSH_HOME, 'dsh-ustc-quota.keys.json'), JSON.stringify({ version: 1, keys: [
+    { id: 'a', label: 'a', credential: 'USTC_POOL_A_API_KEY', enabled: true },
+    { id: 'b', label: 'b', credential: 'USTC_POOL_B_API_KEY', enabled: true },
+  ] }, null, 2), 'utf8')
+  await sleep(60)
+  const first = makeAgent('ustc-a', 'session-del-real')
+  for (const hook of preStep(hooks)) await hook({ agent: first.agent, step: 1 }, () => {})
+  const picked = first.selects.length > 0 ? first.selects[first.selects.length - 1].provider : 'ustc-b'
+  const id = picked.replace(/^ustc-/, '')
+  const del = routes.get('/plugins/dsh-ustc-quota/key/delete')
+  await new Promise((resolve) => {
+    const response = { statusCode: 200, headersSent: false, writableEnded: false, destroyed: false, writeHead(c) { this.statusCode = c; return this }, end() { this.writableEnded = true; resolve() }, on() {} }
+    del.handler({
+      method: 'POST', url: '/plugins/dsh-ustc-quota/key/delete',
+      headers: { host: '127.0.0.1:1', 'content-type': 'application/json', origin: 'http://127.0.0.1:1' },
+      socket: { remoteAddress: '127.0.0.1' },
+      on: (event, handler) => { if (event === 'data') handler(Buffer.from(JSON.stringify({ id }))); if (event === 'end') handler() },
+    }, response)
+  })
+  await sleep(80)
+  const { readRemovedIds } = await import('../pool-store.js')
+  assert.equal(readRemovedIds().has(id), true, 'the removed marker must persist for ' + id)
+  const second = makeAgent(picked, 'session-del-real')
+  for (const hook of preStep(hooks)) await hook({ agent: second.agent, step: 1 }, () => {})
+  assert.equal(second.selects.length > 0, true, 'the next step must move off the deleted key ' + picked)
+})
