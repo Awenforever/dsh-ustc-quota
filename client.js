@@ -61,7 +61,7 @@ window.__ModuleLoader__.load({
     }
     /** The last snapshot any card instance painted; survives a remount. */
     let lastSnapshotBody = null
-    const CLIENT_VERSION = '3.25.6';
+    const CLIENT_VERSION = '3.25.7';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -1524,6 +1524,9 @@ function formatCountdown(iso, now) {
 
       // Best effort: a missing or older pool plugin must not disturb the quota card.
       const loadPool = React.useCallback(async () => {
+        // The standalone pool plugin is retired (POOL_ENDPOINT === ''). Previously this still
+        // called fetch('') on every snapshot poll, re-downloading the app page and failing JSON.parse.
+        if (!POOL_ENDPOINT) return;
         try {
           const response = await fetch(POOL_ENDPOINT, { cache: 'no-store', headers: { accept: 'application/json' } });
           if (!response.ok) { setPoolKeys(null); return; }
