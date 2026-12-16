@@ -62,7 +62,7 @@ window.__ModuleLoader__.load({
     }
     /** The last snapshot any card instance painted; survives a remount. */
     let lastSnapshotBody = null
-    const CLIENT_VERSION = '3.26.1';
+    const CLIENT_VERSION = '3.26.2';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -2296,10 +2296,9 @@ function formatCountdown(iso, now) {
         return widest > 0 ? Math.ceil(widest + 1) : 0;
       }, [keys]);
       // Stale windows render an '≈ ' prefix, so the value column needs those chars too.
-      const keyStarPad = 0;
-      const keyDotPad = keys.some((key) => keyNeedsAttention(key)) ? 14 : 0;
+      // No star and no exclamation badge take part in the key column width any more.
       const keyColumnWidth = measuredKeyWidth > 0
-        ? Math.max(estimatedKeyWidth, Math.ceil(measuredKeyWidth) + keyStarPad + keyDotPad + 10)
+        ? Math.max(estimatedKeyWidth, Math.ceil(measuredKeyWidth) + 10)
         : estimatedKeyWidth;
       const hasStaleWindow = keys.some((key) => (key.windows || []).some((window) => window.state === 'stale'));
       if (hasStaleWindow) valueChars += 2;

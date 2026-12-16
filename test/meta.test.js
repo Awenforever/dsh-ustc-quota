@@ -486,6 +486,7 @@ test('UI 3.26.0: key colours, percent bars, pressure label colours, hint dismiss
   assert.match(source, /const unavailable = blocked === true \|\| key\.rateLimited === true \|\| keyError !== null \|\| limited === true;/, 'usage is unavailable predicate')
   assert.match(source, /const keyColor = unavailable \? '#dc2626' : keyPressureColor\(inflightCount\);/, 'keyRow uses red for unavailable keys, pressure colour otherwise')
   assert.doesNotMatch(source, /issueDot|style: STYLE\.issueDot/, 'no exclamation badge remains')
+  assert.doesNotMatch(source, /keyNeedsAttention|keyDotPad/, 'no dangling references to removed badge helpers (render crash 3.26.1)')
   assert.match(source, /title: \[\.\.\.\[key\.provider, label, keyError, issue\]\.filter\(Boolean\), quotaNote, inflightTitle, unavailable \? null : pressureTitle\]/, 'label hover title carries issue reason, quota note and pressure')
   assert.match(source, /style: \{ \.\.\.STYLE\.keyLabel, color: keyColor, transition: 'color 150ms linear' \}/, 'label carries the pressure colour')
   const gradBody = source.slice(source.indexOf('function keyBarGradient(index)'), source.indexOf('function keyPressureColor'))
