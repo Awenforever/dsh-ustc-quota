@@ -527,3 +527,25 @@ test('RPM relief: a hot request-rate key migrates before 429 when another key is
   const near = nextSelectionFor({ provider: 'ustc-a', model: 'm' }, [mk('ustc-a', 17), mk('ustc-b', 14)], 'sess-rpm-hyst', { allowed, now })
   assert.equal(near.changed, false, '0.15 advantage must not trigger a move: ' + JSON.stringify(near))
 })
+
+test('RPM relief refuses hot-to-hot chasing and cannot bounce back within cooldown / return window', async () => {
+  const { nextSelectionFor } = await import('../index.js')
+  const now = 12_000_000
+  const mk = (provider, rpmUsed) => ({ provider, enabled: true, windows: [{ id: '12h', limit: 70, used: 30, ratio: 30 / 70 }], rpmLimit: 20, maxParallelRequests: 20, rpmUsed, inflight: 0 })
+  const allowed = new Set(['ustc-a', 'ustc-b'])
+  // Current 0.85, target 0.60: advantage 0.25 clears the margin but the target is NOT cool (above 0.5).
+  const hotToHot = nextSelectionFor({ provider: 'ustc-a', model: 'm' }, [mk('ustc-a', 17), mk('ustc-b', 12)], 'sess-rpm-hot2hot', { allowed, now })
+  assert.equal(hotToHot.changed, false, 'a 0.60 key is not spare capacity: ' + JSON.stringify(hotToHot))
+  // Current 0.85, target 0.50: cool enough and advantage 0.35 -> move.
+  const move = nextSelectionFor({ provider: 'ustc-a', model: 'm' }, [mk('ustc-a', 17), mk('ustc-b', 10)], 'sess-rpm-cool', { allowed, now })
+  assert.equal(move.changed, true)
+  assert.equal(move.provider, 'ustc-b')
+  assert.equal(move.reason, 'rpm')
+  // 30s later the roles swapped (b hot 17, a cool 5): cooldown blocks the move.
+  const swapped = [mk('ustc-a', 5), mk('ustc-b', 17)]
+  const inCooldown = nextSelectionFor({ provider: 'ustc-b', model: 'm' }, swapped, 'sess-rpm-cool', { allowed, now: now + 30_000 })
+  assert.equal(inCooldown.changed, false, 'cooldown must block an immediate bounce: ' + JSON.stringify(inCooldown))
+  // 90s later cooldown expired, but ustc-a is the key we left < 5min ago: no-return blocks it.
+  const returnBlocked = nextSelectionFor({ provider: 'ustc-b', model: 'm' }, swapped, 'sess-rpm-cool', { allowed, now: now + 90_000 })
+  assert.equal(returnBlocked.changed, false, 'must not rpm-migrate straight back to the key just left: ' + JSON.stringify(returnBlocked))
+})

@@ -210,32 +210,45 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
       }
       return best
     }
-    const hasRpmPressure = (entry, nowMs) => requestPressureOf(entry, nowMs) !== null
-
-    // 1a) Platform request-rate pressure: when THIS key is heading for its rpm_limit / parallel
-    // cap while another usable key has materially lower pressure (margin 0.2 = 4 requests/min on
-    // the 20/min keys), move before the 429 instead of after. Hysteresis makes the new key sticky
-    // until it genuinely heats up, so this cannot oscillate. Applies even when every quota window
-    // is above the wall: RPM relief is orthogonal to budget ratios.
+    const stay = () => ({ provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'sticky' })
     const heldNow = (Array.isArray(keys) ? keys : []).find((k) => k && k.provider === current.provider) || null
     const currentPressure = heldNow === null ? null : requestPressureOf(heldNow, typeof options.now === 'number' ? options.now : Date.now())
+    // 1a) Platform request-rate pressure: when THIS key is heading for its rpm_limit / parallel
+    // cap while another usable key has materially lower pressure, real spare capacity, and we did
+    // not just leave that key, move before the 429 instead of after.
+    //   - current >= 0.8 (16/20 requests per minute)
+    //   - target  <= current - 0.2 and <= 0.5 (target must be genuinely cool, <= half the limit):
+    //     if every key is already above half pressure NO rpm migration happens, so sessions do not
+    //     chase each other between hot keys when the pool as a whole is near its request-rate limit.
+    //   - per-session cooldown 60s and no return to the key just left for 5 minutes.
+    // The 24h quota wall does not block this: RPM relief is orthogonal to budget ratios, but
+    // reserve/blocked checks inside surplusOf/usable still apply.
     if (currentPressure !== null && currentPressure >= RPM_RELIEF_PRESSURE) {
-      const relief = others
-        .filter((entry) => {
-          if (!hasRpmPressure(entry, typeof options.now === 'number' ? options.now : Date.now())) return false
+      const reliefNow = typeof options.now === 'number' ? options.now : Date.now()
+      const lastReliefAt = typeof sessionId === 'string' ? (rpmReliefAt.get(sessionId) || 0) : 0
+      const lastLeft = typeof sessionId === 'string' ? rpmLeftFrom.get(sessionId) : null
+      const cooling = lastReliefAt > 0 && reliefNow - lastReliefAt < RPM_RELIEF_COOLDOWN_MS
+      if (!cooling) {
+        const relief = others.filter((entry) => {
+          if (lastLeft && lastLeft.provider === entry.provider && reliefNow - lastLeft.at < RPM_RELIEF_RETURN_MS) return false
           if (surplusOf(entry.provider) <= 0) return false
-          const p = requestPressureOf(entry, typeof options.now === 'number' ? options.now : Date.now())
-          return p !== null && p <= currentPressure - RPM_RELIEF_MARGIN
+          const p = requestPressureOf(entry, reliefNow)
+          return p !== null && p <= RPM_RELIEF_TARGET_MAX && p <= currentPressure - RPM_RELIEF_MARGIN
         })
-      if (relief.length > 0) {
-        const target = mostIdle(relief)
-        migrateWatch.delete(sessionId)
-        if (typeof sessionId === 'string') setSticky(sessionId, target.provider)
-        return { provider: target.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'rpm' }
+        if (relief.length > 0) {
+          const target = mostIdle(relief)
+          migrateWatch.delete(sessionId)
+          if (typeof sessionId === 'string') {
+            setSticky(sessionId, target.provider)
+            rpmReliefAt.set(sessionId, reliefNow)
+            rpmLeftFrom.set(sessionId, { provider: current.provider, at: reliefNow })
+            while (rpmReliefAt.size > 512) rpmReliefAt.delete(rpmReliefAt.keys().next().value)
+            while (rpmLeftFrom.size > 512) rpmLeftFrom.delete(rpmLeftFrom.keys().next().value)
+          }
+          return { provider: target.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'rpm' }
+        }
       }
     }
-
-    const stay = () => ({ provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'sticky' })
 
     // 1) Inside this key's per-window reserve: leave BEFORE the refusal. Any other key with room
     // above its reserve is a valid destination; a comfortable one is preferred by idleView.
@@ -879,6 +892,14 @@ export const RPM_CRITICAL_PRESSURE = 0.9
 export const RPM_RELIEF_PRESSURE = 0.8
 /** Required pressure advantage (hysteresis) before an RPM-motivated migration happens. */
 export const RPM_RELIEF_MARGIN = 0.2
+/** An RPM-relief target must be genuinely cool: at most half the platform limit (10/20 requests). */
+export const RPM_RELIEF_TARGET_MAX = 0.5
+/** At most one RPM-motivated migration per session per minute. */
+export const RPM_RELIEF_COOLDOWN_MS = 60_000
+/** Never RPM-migrate a session straight back to the key it just left for this long. */
+export const RPM_RELIEF_RETURN_MS = 5 * 60_000
+const rpmReliefAt = new Map()
+const rpmLeftFrom = new Map()
 
 /** Pick the key for one model call: sticky first, then the least-loaded healthy one. */
 export function pickPoolKey(keys, sessionId, allowed = null) {
@@ -1033,7 +1054,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.27.0';
+const PLUGIN_VERSION = '3.27.1';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
