@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
     // with it when that plugin is installed and stays untouched when it is not.
     // The standalone pool plugin is retired; its state endpoint no longer exists.
     const POOL_ENDPOINT = '';
-    const KEY_LABEL_FONT = 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace';
+    const KEY_LABEL_FONT = "'Cascadia Mono', 'Cascadia Code', 'Consolas', 'DejaVu Sans Mono', ui-monospace, monospace";
 
     /** Pressure → colour for the key label only; null means "leave the theme alone". */
     function poolPressureColor(state) {
@@ -61,7 +61,7 @@ window.__ModuleLoader__.load({
     }
     /** The last snapshot any card instance painted; survives a remount. */
     let lastSnapshotBody = null
-    const CLIENT_VERSION = '3.25.0';
+    const CLIENT_VERSION = '3.25.1';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -673,8 +673,11 @@ window.__ModuleLoader__.load({
         flex: '0 0 auto',
       },
       keyLabel: {
-        // Monospace keeps three-letter key names (wmw / lja / flh) visually equal-width.
+        // Crisp sans-serif monospace at a slightly larger size: Consolas bold at 10.5px smeared 'wmw'.
         fontFamily: KEY_LABEL_FONT,
+        fontSize: '11px',
+        fontWeight: 600,
+        letterSpacing: '0.15px',
         // The provider key names the row: they must never be clipped, even when the
         // card is squeezed to the sidebar width.
         minWidth: 'max-content',
@@ -2220,7 +2223,7 @@ function formatCountdown(iso, now) {
       const measuredKeyWidth = React.useMemo(() => {
         let widest = 0;
         for (const key of keys) {
-          widest = Math.max(widest, measureTextPx(keyDisplayLabel(key), 10.5, 650, KEY_LABEL_FONT));
+          widest = Math.max(widest, measureTextPx(keyDisplayLabel(key), 11, 600, KEY_LABEL_FONT));
         }
         return widest > 0 ? Math.ceil(widest + 1) : 0;
       }, [keys]);
