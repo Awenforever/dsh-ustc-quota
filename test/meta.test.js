@@ -474,7 +474,7 @@ test('key colors: sidebar timestamps tinted (lightweight); card uses far-left in
   assert.match(source, /const top = Math\.max\(24, 60 - 8 \* count\)/, 'bar darkens with more streams, floored')
   assert.match(source, /'data-ustc-key-indicator'/, 'card row carries left indicator bar')
   assert.match(source, /height: isCurrent \? '16px' : '8px'/, 'card bar length indicates current key (idle 8px, active 16px)')
-  assert.match(source, /position: 'absolute',[\s\S]{0,220}left: '-6px',\s*top: '50%',\s*transform: 'translateY\(-50%\)',\s*width: '4px'/, 'card bar pinned inside the surface left border')
+  assert.match(source, /position: 'absolute',[\s\S]{0,220}left: '-5px',\s*top: '50%',\s*transform: 'translateY\(-50%\)',\s*width: '4px'/, 'card bar pinned inside the surface left border')
   assert.match(source, /left: 4,\s*top: '50%'/, 'toggle shifted right to leave room for bar')
   assert.match(source, /fontFamily: KEY_LABEL_FONT/, 'key label uses monospace')
   assert.match(source, /paddingLeft: 0,/, 'no asymmetric left padding')
