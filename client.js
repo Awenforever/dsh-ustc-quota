@@ -14,7 +14,7 @@ window.__ModuleLoader__.load({
     // with it when that plugin is installed and stays untouched when it is not.
     // The standalone pool plugin is retired; its state endpoint no longer exists.
     const POOL_ENDPOINT = '';
-    const KEY_LABEL_FONT = "'Cascadia Mono', 'Cascadia Code', 'Consolas', 'DejaVu Sans Mono', ui-monospace, monospace";
+    const KEY_LABEL_FONT = "Consolas, 'DejaVu Sans Mono', 'Liberation Mono', monospace";
 
     /** Pressure → colour for the key label only; null means "leave the theme alone". */
     function poolPressureColor(state) {
@@ -61,7 +61,7 @@ window.__ModuleLoader__.load({
     }
     /** The last snapshot any card instance painted; survives a remount. */
     let lastSnapshotBody = null
-    const CLIENT_VERSION = '3.25.1';
+    const CLIENT_VERSION = '3.25.2';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -641,11 +641,12 @@ window.__ModuleLoader__.load({
         alignItems: 'center',
         // The label stays centred, but the toggle is taken out of the centring flow below so
         // every row's button lands on one column instead of moving with its label width.
-        justifyContent: 'center',
+        justifyContent: 'flex-end',
         gap: 2,
         minWidth: 0,
         position: 'relative',
         paddingLeft: 0,
+        paddingRight: '2px',
         color: 'var(--dsw-alias-label-primary)',
         fontWeight: 650,
         fontSize: 10.5,
@@ -673,7 +674,7 @@ window.__ModuleLoader__.load({
         flex: '0 0 auto',
       },
       keyLabel: {
-        // Crisp sans-serif monospace at a slightly larger size: Consolas bold at 10.5px smeared 'wmw'.
+        // Consolas first (DejaVu Sans Mono fallback on systems without it), 11px/600 for crisp 'wmw'.
         fontFamily: KEY_LABEL_FONT,
         fontSize: '11px',
         fontWeight: 600,
