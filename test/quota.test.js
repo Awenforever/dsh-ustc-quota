@@ -558,3 +558,15 @@ test('a missing 24h window stays not-configured while the 3h window is resetting
   assert.ok(Math.abs(derived.used - (53.8363 + 37.7)) < 1e-6)
   assert.equal(derived.resetAt, '2026-12-17T00:00:00+08:00')
 })
+
+test('mergeQuota exposes platform request-rate limits rpm_limit and max_parallel_requests', () => {
+  const merged = mergeQuota({
+    keyInfo: { spend: 10, rpm_limit: 20, max_parallel_requests: 20, tpm_limit: null, budget_limits: [{ budget_duration: '3h', max_budget: 30, reset_at: '2026-12-16T21:00:00+08:00' }], budget_limits_usage: { '3h': { current_spend: 1 } } },
+    userInfo: null, now: Date.parse('2026-12-16T19:00:00+08:00'),
+  })
+  assert.equal(merged.rpmLimit, 20)
+  assert.equal(merged.maxParallelRequests, 20)
+  const absent = mergeQuota({ keyInfo: { spend: 0 }, userInfo: null, now: Date.now() })
+  assert.equal(absent.rpmLimit, null)
+  assert.equal(absent.maxParallelRequests, null)
+})

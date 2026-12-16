@@ -494,3 +494,36 @@ test('a resetting window is neither a reason to leave the current key nor a migr
   const fresh = pickPoolKey([wmw, wjh, flh], null)
   assert.equal(fresh.provider, 'ustc-flh', 'fresh allocation skips resetting keys')
 })
+
+test('platform pressure: max(requests/60s vs rpm_limit, inflight vs max_parallel_requests) and lower-pressure targets', async () => {
+  const mod = await import('../index.js')
+  assert.equal(mod.requestPressureOf({ provider: 'ustc-a', rpmLimit: 20, maxParallelRequests: 20, rpmUsed: 5, inflight: 2 }), 0.25)
+  assert.equal(mod.requestPressureOf({ provider: 'ustc-a', rpmLimit: 20, maxParallelRequests: 20, rpmUsed: 2, inflight: 10 }), 0.5)
+  assert.equal(mod.requestPressureOf({ provider: 'ustc-a' }), null, 'unknown limits stay null (legacy rows/tests)')
+  const w = (id, limit, used) => ({ id, limit, used, ratio: used / limit })
+  const keys = [
+    { provider: 'ustc-a', enabled: true, windows: [w('12h', 70, 10)], rpmLimit: 20, maxParallelRequests: 20, rpmUsed: 19, inflight: 0 },
+    { provider: 'ustc-b', enabled: true, windows: [w('12h', 70, 10)], rpmLimit: 20, maxParallelRequests: 20, rpmUsed: 2, inflight: 0 },
+  ]
+  assert.equal(pickPoolKey(keys, null).provider, 'ustc-b', 'fresh allocation avoids the key at 95% of rpm_limit')
+})
+
+test('RPM relief: a hot request-rate key migrates before 429 when another key is materially cooler, with hysteresis', async () => {
+  const { nextSelectionFor } = await import('../index.js')
+  const now = 11_000_000
+  const mk = (provider, rpmUsed) => ({ provider, enabled: true, windows: [{ id: '12h', limit: 70, used: 30, ratio: 30 / 70 }], rpmLimit: 20, maxParallelRequests: 20, rpmUsed, inflight: 0 })
+  const hot = mk('ustc-a', 17) // 0.85
+  const cool = mk('ustc-b', 5) // 0.25
+  const allowed = new Set(['ustc-a', 'ustc-b'])
+  const move = nextSelectionFor({ provider: 'ustc-a', model: 'm' }, [hot, cool], 'sess-rpm-relief', { allowed, now })
+  assert.equal(move.changed, true, JSON.stringify(move))
+  assert.equal(move.provider, 'ustc-b')
+  assert.equal(move.reason, 'rpm')
+  // Next step: the cool key is at 0.25 (< 0.8) and stays; no bounce back.
+  const after = nextSelectionFor({ provider: 'ustc-b', model: 'm' }, [hot, cool], 'sess-rpm-relief', { allowed, now: now + 5_000 })
+  assert.equal(after.changed, false, JSON.stringify(after))
+  assert.equal(after.provider, 'ustc-b')
+  // Advantage below the 0.2 hysteresis: 0.85 vs 0.70 -> stay.
+  const near = nextSelectionFor({ provider: 'ustc-a', model: 'm' }, [mk('ustc-a', 17), mk('ustc-b', 14)], 'sess-rpm-hyst', { allowed, now })
+  assert.equal(near.changed, false, '0.15 advantage must not trigger a move: ' + JSON.stringify(near))
+})

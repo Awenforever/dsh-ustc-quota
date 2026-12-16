@@ -161,7 +161,13 @@ export function parseKeyInfo(info, now = Date.now()) {
     }
   }
 
-  return { windows, blocked, scope };
+  const rpmLimit = numeric(source.rpm_limit);
+  const maxParallelRequests = numeric(source.max_parallel_requests);
+  return {
+    windows, blocked, scope,
+    rpmLimit: rpmLimit !== null && rpmLimit > 0 ? rpmLimit : null,
+    maxParallelRequests: maxParallelRequests !== null && maxParallelRequests > 0 ? maxParallelRequests : null,
+  };
 }
 
 /**
@@ -412,7 +418,14 @@ export function mergeQuota({ keyInfo, userInfo, lastKnown, now = Date.now() } = 
   const parsedCount = windows.filter((window) =>
     (window.source === 'key' || window.source === 'user')
     && window.limit !== null).length
-  return { windows, blocked, stale, liveWindows, parsedCount, unknownWindows, scope: parsed.scope };
+  return {
+    windows, blocked, stale, liveWindows, parsedCount, unknownWindows, scope: parsed.scope,
+    // Platform request-rate limits (LiteLLM key/info): rpm_limit=20 and max_parallel_requests=20 on
+    // the USTC keys. Not part of the budget windows; exposed so callers can measure pressure
+    // against the platform's own definitions instead of a hard-coded number of streams.
+    rpmLimit: parsed.rpmLimit === undefined ? null : parsed.rpmLimit,
+    maxParallelRequests: parsed.maxParallelRequests === undefined ? null : parsed.maxParallelRequests,
+  };
 }
 
 /** 12 hours in ms: the width of the 12h budget window. */

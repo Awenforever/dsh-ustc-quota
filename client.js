@@ -62,7 +62,7 @@ window.__ModuleLoader__.load({
     }
     /** The last snapshot any card instance painted; survives a remount. */
     let lastSnapshotBody = null
-    const CLIENT_VERSION = '3.26.2';
+    const CLIENT_VERSION = '3.27.0';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -329,7 +329,8 @@ window.__ModuleLoader__.load({
       dockDialogManual: '手动安装：设置 → 插件 → 安装 bundle → dsh-panel-dock',
       dockDialogReadme: '查看 README',
       dockDialogClose: '关闭',
-      inflightLabel: '并发中',
+      inflightLabel: '在途',
+      rpmWindowLabel: '近60s请求',
       'error.no-key': '未配置密钥',
       'error.unauthorized': '额度查询被上游拒绝（401/403）',
       'error.rate-limited': '请求过于频繁',
@@ -423,6 +424,7 @@ window.__ModuleLoader__.load({
       dockDialogReadme: 'README',
       dockDialogClose: 'Close',
       inflightLabel: 'in flight',
+      rpmWindowLabel: 'requests/60s',
       'error.no-key': 'No API key configured',
       'error.unauthorized': 'Quota query rejected by upstream (401/403)',
       'error.rate-limited': 'Rate limited',
@@ -1355,13 +1357,11 @@ function formatCountdown(iso, now) {
       const hue = keyHue(index);
       return 'linear-gradient(180deg, hsl(' + hue + ' 82% 60%) 0%, hsl(' + hue + ' 72% 42%) 100%)';
     }
-    /** Concurrency pressure on the key label: 0 -> default text colour (black in the light theme),
-     *  half pressure -> amber, full pressure (PRESSURE_FULL_STREAMS in-flight) -> red. */
-    const PRESSURE_FULL_STREAMS = 4;
-    function keyPressureColor(inflight) {
-      const count = typeof inflight === 'number' && inflight > 0 ? inflight : 0;
-      if (count <= 0) return 'var(--dsw-alias-label-primary)';
-      const load = Math.min(1, count / PRESSURE_FULL_STREAMS);
+    /** Pressure (0..1, platform-normalised) -> label colour: 0 default/black, 0.5 amber, 1.0 red. */
+    const PRESSURE_FALLBACK_STREAMS = 4;
+    function keyPressureColor(pressure) {
+      const load = typeof pressure === 'number' && pressure > 0 ? Math.min(1, pressure) : 0;
+      if (load <= 0) return 'var(--dsw-alias-label-primary)';
       if (load <= 0.5) {
         const amber = Math.round(load * 200);
         if (amber >= 100) return '#f59e0b';
@@ -1370,6 +1370,18 @@ function formatCountdown(iso, now) {
       const red = Math.round((load - 0.5) * 200);
       if (red >= 100) return '#dc2626';
       return 'color-mix(in srgb, #dc2626 ' + red + '%, #f59e0b)';
+    }
+    /**
+     * Platform-aligned pressure: the worse of requests in the last 60s / rpm_limit and active
+     * streams / max_parallel_requests (both read from the upstream key/info). Falls back to the
+     * old in-flight/4 heuristic only when the platform limits are unavailable.
+     */
+    function pressureFromCounters(inflight, rpmUsed, rpmLimit, maxParallelRequests) {
+      const parts = [];
+      if (typeof rpmLimit === 'number' && rpmLimit > 0 && typeof rpmUsed === 'number' && Number.isFinite(rpmUsed)) parts.push(Math.max(0, rpmUsed) / rpmLimit);
+      if (typeof maxParallelRequests === 'number' && maxParallelRequests > 0 && typeof inflight === 'number' && Number.isFinite(inflight)) parts.push(Math.max(0, inflight) / maxParallelRequests);
+      if (parts.length > 0) return Math.max.apply(null, parts);
+      return typeof inflight === 'number' && inflight > 0 ? inflight / PRESSURE_FALLBACK_STREAMS : 0;
     }
     function keyTintColor(index) {
       return 'hsl(' + keyHue(index) + ' 68% 43%)';
@@ -2172,14 +2184,19 @@ function formatCountdown(iso, now) {
         const poolState = typeof pressureOf === 'function' ? pressureOf(key.provider) : null;
         const pressureColor = poolPressureColor(poolState);
         const pressureTitle = poolPressureTitle(poolState, t);
-        // 3.21.0: the label always wears the key's own hue; more in-flight streams = darker.
         const live = inflightNow && typeof inflightNow === 'object' ? inflightNow[key.provider] : null;
         const inflightCount = live && typeof live.inflight === 'number' ? live.inflight : (typeof key.inflight === 'number' ? key.inflight : 0);
+        const rpmUsed = live && typeof live.rpmUsed === 'number' ? live.rpmUsed : (typeof key.rpmUsed === 'number' ? key.rpmUsed : null);
+        const rpmLimit = typeof key.rpmLimit === 'number' && key.rpmLimit > 0 ? key.rpmLimit : null;
+        const maxParallel = typeof key.maxParallelRequests === 'number' && key.maxParallelRequests > 0 ? key.maxParallelRequests : null;
+        const pressure = pressureFromCounters(inflightCount, rpmUsed, rpmLimit, maxParallel);
         const keyBar = keyBarGradient(keyPaletteIndex(key.provider));
-        // Unavailable -> red label (reason in hover title); healthy -> pressure colour.
-        const keyColor = unavailable ? '#dc2626' : keyPressureColor(inflightCount);
+        // Unavailable -> red label (reason in hover title); healthy -> platform-aligned pressure colour.
+        const keyColor = unavailable ? '#dc2626' : keyPressureColor(pressure);
         const keyHueNow = keyHue(keyPaletteIndex(key.provider));
-        const inflightTitle = inflightCount > 0 ? t('inflightLabel') + ' ' + inflightCount : null;
+        // Hover: the platform's own two counters, not just a concurrency count.
+        const inflightTitle = t('rpmWindowLabel') + ' ' + (typeof rpmUsed === 'number' ? rpmUsed : '—') + '/' + (rpmLimit !== null ? rpmLimit : '—')
+          + ' · ' + t('inflightLabel') + ' ' + inflightCount + '/' + (maxParallel !== null ? maxParallel : '—');
         const isCurrent = typeof currentProvider === 'string'
           ? key.provider === currentProvider
           : key.default || key.provider === defaultProvider;

@@ -210,6 +210,31 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
       }
       return best
     }
+    const hasRpmPressure = (entry, nowMs) => requestPressureOf(entry, nowMs) !== null
+
+    // 1a) Platform request-rate pressure: when THIS key is heading for its rpm_limit / parallel
+    // cap while another usable key has materially lower pressure (margin 0.2 = 4 requests/min on
+    // the 20/min keys), move before the 429 instead of after. Hysteresis makes the new key sticky
+    // until it genuinely heats up, so this cannot oscillate. Applies even when every quota window
+    // is above the wall: RPM relief is orthogonal to budget ratios.
+    const heldNow = (Array.isArray(keys) ? keys : []).find((k) => k && k.provider === current.provider) || null
+    const currentPressure = heldNow === null ? null : requestPressureOf(heldNow, typeof options.now === 'number' ? options.now : Date.now())
+    if (currentPressure !== null && currentPressure >= RPM_RELIEF_PRESSURE) {
+      const relief = others
+        .filter((entry) => {
+          if (!hasRpmPressure(entry, typeof options.now === 'number' ? options.now : Date.now())) return false
+          if (surplusOf(entry.provider) <= 0) return false
+          const p = requestPressureOf(entry, typeof options.now === 'number' ? options.now : Date.now())
+          return p !== null && p <= currentPressure - RPM_RELIEF_MARGIN
+        })
+      if (relief.length > 0) {
+        const target = mostIdle(relief)
+        migrateWatch.delete(sessionId)
+        if (typeof sessionId === 'string') setSticky(sessionId, target.provider)
+        return { provider: target.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'rpm' }
+      }
+    }
+
     const stay = () => ({ provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'sticky' })
 
     // 1) Inside this key's per-window reserve: leave BEFORE the refusal. Any other key with room
@@ -281,6 +306,23 @@ const PROVIDER = 'ustc-lb'
  */
 const deriveFilePath = () => join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'dsh-ustc-quota.derive.json')
 const sampleFilePath = () => join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'dsh-ustc-quota.samples.jsonl')
+/** Shared, persistent host-wide log of every key switch (and rate-limit failure), for debugging across sessions. */
+const switchLogFilePath = () => join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'dsh-ustc-quota.switches.jsonl')
+function safeLogText(text) {
+  return String(text || '')
+    .replace(/api_key:\s*[A-Za-z0-9_-]+/gi, 'api_key:[redacted]')
+    .slice(0, 260)
+}
+function appendSwitchLog(record) {
+  if (process.env.NODE_TEST_CONTEXT) return
+  try {
+    const file = switchLogFilePath()
+    try {
+      if (existsSync(file) && statSync(file).size > 4 * 1024 * 1024) renameSync(file, file + '.1')
+    } catch { /* rotation is best effort */ }
+    appendFileSync(file, JSON.stringify(record) + '\n', 'utf8')
+  } catch { /* never break a turn for telemetry */ }
+}
 let deriveState = null
 
 function loadDeriveState() {
@@ -594,6 +636,16 @@ function noteRateLimit(providerId, message, now, explicitUntil = null) {
   if (until > current) rateLimitedUntil.set(providerId, until)
 }
 
+function logRateLimitFailure(providerId, sessionId, errorText, now) {
+  const ms = typeof providerId === 'string' ? rateLimitedFor(providerId, now) : 0
+  const status = upstreamStatusOf(errorText)
+  appendSwitchLog({
+    type: 'rate-limit', at: now, iso: new Date(now).toISOString(), provider: providerId || null,
+    sessionId: typeof sessionId === 'string' ? sessionId : null, status,
+    until: ms > 0 ? now + ms : null, message: safeLogText(errorText),
+  })
+}
+
 /** Remaining cooldown for a provider, in ms (0 when it is not limited). */
 export function rateLimitedFor(providerId, now) {
   const until = rateLimitedUntil.get(providerId)
@@ -684,6 +736,48 @@ function recentAllocationsOf(provider) {
   return list.length
 }
 
+/** Rolling 60s window of LLM request starts per provider (the platform's rpm_limit is a requests rate). */
+export const REQUEST_WINDOW_MS = 60_000
+const requestStarts = new Map()
+function noteRequestStart(provider, now = Date.now()) {
+  if (typeof provider !== 'string' || provider === '') return
+  const cutoff = now - REQUEST_WINDOW_MS
+  const list = (requestStarts.get(provider) || []).filter((t) => t > cutoff)
+  list.push(now)
+  requestStarts.set(provider, list)
+}
+/** Requests sent through this host for one provider during the last 60s. */
+export function requestsLastMinute(provider, now = Date.now()) {
+  if (typeof provider !== 'string') return 0
+  const list = requestStarts.get(provider)
+  if (!Array.isArray(list)) return 0
+  const cutoff = now - REQUEST_WINDOW_MS
+  const kept = list.filter((t) => t > cutoff)
+  if (kept.length === 0) requestStarts.delete(provider)
+  else requestStarts.set(provider, kept)
+  return kept.length
+}
+/** Test helper: clear the rolling request counter. */
+export function forgetRequestStarts() { requestStarts.clear() }
+
+/**
+ * Platform-aligned pressure of one key: the worse of
+ *   - requests in the last 60s / rpm_limit      (what the 429 "Limit type: requests, Current limit: 20" is)
+ *   - active streams / max_parallel_requests    (the platform's parallel-request cap)
+ * Returns null when the platform limits are unknown (older rows, tests); callers then keep their old heuristic.
+ */
+export function requestPressureOf(entry, now = Date.now()) {
+  if (!entry || typeof entry !== 'object') return null
+  const parts = []
+  const rpmLimit = typeof entry.rpmLimit === 'number' && entry.rpmLimit > 0 ? entry.rpmLimit : null
+  const rpmUsed = typeof entry.rpmUsed === 'number' ? entry.rpmUsed : (typeof entry.provider === 'string' ? requestsLastMinute(entry.provider, now) : null)
+  if (rpmLimit !== null && rpmUsed !== null) parts.push(rpmUsed / rpmLimit)
+  const maxParallel = typeof entry.maxParallelRequests === 'number' && entry.maxParallelRequests > 0 ? entry.maxParallelRequests : null
+  const inflight = typeof entry.inflight === 'number' ? entry.inflight : (typeof entry.provider === 'string' ? inFlightOf(entry.provider) : null)
+  if (maxParallel !== null && inflight !== null) parts.push(inflight / maxParallel)
+  return parts.length > 0 ? Math.max(...parts) : null
+}
+
 const WINDOW_LENGTH_MS = { '3h': 3 * 3600_000, '12h': 12 * 3600_000, '24h': 24 * 3600_000 }
 
 /** What one window says about its key's pressure (units and ratios, never raw fractions across sizes). */
@@ -746,10 +840,14 @@ export function idleView(entry, now = Date.now()) {
     .some((window) => window && window.state === 'resetting')
   const inFlight = inFlightOf(entry && entry.provider)
   const recent = recentAllocationsOf(entry && entry.provider)
+  const pressure = requestPressureOf(entry, now)
   return {
     provider: entry && entry.provider,
     resetting,
-    critical: !!(entry && entry.blocked === true) || resetting || worstRatio >= WALL_RATIO || (surplus !== null && surplus <= 0),
+    pressure,
+    inFlight,
+    critical: !!(entry && entry.blocked === true) || resetting || worstRatio >= WALL_RATIO || (surplus !== null && surplus <= 0)
+      || (pressure !== null && pressure >= RPM_CRITICAL_PRESSURE),
     load: inFlight + recent,
     inFlight,
     recent,
@@ -762,6 +860,9 @@ export function idleView(entry, now = Date.now()) {
 /** True when idleView `a` is more idle than `b` (the layered order above). */
 export function isMoreIdle(a, b) {
   if (a.critical !== b.critical) return !a.critical
+  const ap = typeof a.pressure === 'number' ? a.pressure : 0
+  const bp = typeof b.pressure === 'number' ? b.pressure : 0
+  if (ap !== bp) return ap < bp
   if (a.load !== b.load) return a.load < b.load
   const ah = a.headroom === null ? Number.NEGATIVE_INFINITY : a.headroom
   const bh = b.headroom === null ? Number.NEGATIVE_INFINITY : b.headroom
@@ -771,6 +872,13 @@ export function isMoreIdle(a, b) {
   return false
 }
 
+
+/** Pressure at/above which a key is not a "comfortable" target (platform-aligned, 0..1). */
+export const RPM_CRITICAL_PRESSURE = 0.9
+/** Pressure at/above which a healthy conversation looks for a materially lower-pressure key. */
+export const RPM_RELIEF_PRESSURE = 0.8
+/** Required pressure advantage (hysteresis) before an RPM-motivated migration happens. */
+export const RPM_RELIEF_MARGIN = 0.2
 
 /** Pick the key for one model call: sticky first, then the least-loaded healthy one. */
 export function pickPoolKey(keys, sessionId, allowed = null) {
@@ -925,7 +1033,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.26.2';
+const PLUGIN_VERSION = '3.27.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1072,7 +1180,7 @@ export function apply(ctx, config) {
   const poolMoves = []
   // Lifetime-of-process totals. The ring above is evicted by ordinary traffic within minutes,
   // so acceptance has to read totals that cannot disappear.
-  const moveCounts = { total: 0, changed: 0, sticky: 0, new: 0, migrate: 0, delegated: 0, firstStep: 0, sessions: 0 }
+  const moveCounts = { total: 0, changed: 0, sticky: 0, new: 0, migrate: 0, reserve: 0, rpm: 0, deleted: 0, delegated: 0, firstStep: 0, sessions: 0 }
   const seenSessions = new Set()
   const noteMove = (record) => {
     moveCounts.total += 1
@@ -1080,6 +1188,9 @@ export function apply(ctx, config) {
     if (record.reason === 'sticky') moveCounts.sticky += 1
     else if (record.reason === 'new') moveCounts.new += 1
     else if (record.reason === 'migrate') moveCounts.migrate += 1
+    else if (record.reason === 'reserve') moveCounts.reserve += 1
+    else if (record.reason === 'rpm') moveCounts.rpm += 1
+    else if (record.reason === 'deleted') moveCounts.deleted += 1
     if (record.delegated === true) moveCounts.delegated += 1
     if (record.step === 1) moveCounts.firstStep += 1
     if (typeof record.sessionId === 'string' && !seenSessions.has(record.sessionId)) {
@@ -1088,6 +1199,31 @@ export function apply(ctx, config) {
     }
     poolMoves.unshift(record)
     while (poolMoves.length > 40) poolMoves.pop()
+    // Persistent host-wide switch log: every real key change gets one JSON line with its
+    // motivation and the snapshot (quota ratios, rpmUsed/rpmLimit, inflight/maxParallel, flags)
+    // that produced it, so interrupted sessions can be debugged after the in-memory ring is gone.
+    if (record.changed === true) {
+      try {
+        const at = typeof record.at === 'number' ? record.at : Date.now()
+        const rows = (poolSnapshot !== null && Array.isArray(poolSnapshot.keys) ? poolSnapshot.keys : []).map((k) => {
+          if (!k || typeof k.provider !== 'string') return null
+          const worst = Math.max(0, ...(Array.isArray(k.windows) ? k.windows : []).map((w) => (w && typeof w.ratio === 'number' ? w.ratio : 0)))
+          return {
+            p: k.provider.replace(/^ustc-/, ''), ok: k.ok !== false, blocked: k.blocked === true, rl: k.rateLimited === true,
+            worst: Math.round(worst * 1000) / 1000,
+            rpmUsed: typeof k.rpmUsed === 'number' ? k.rpmUsed : null, rpmLimit: k.rpmLimit === undefined ? null : k.rpmLimit,
+            inflight: typeof k.inflight === 'number' ? k.inflight : null, maxParallel: k.maxParallelRequests === undefined ? null : k.maxParallelRequests,
+          }
+        }).filter(Boolean)
+        appendSwitchLog({
+          type: 'switch', at, iso: new Date(at).toISOString(),
+          trigger: record.reason === 'deleted' ? 'cleanup' : (record.step === 0 ? 'inbox-claim' : 'pre-step'),
+          sessionId: record.sessionId || null, from: record.from || null, to: record.to || null,
+          reason: record.reason || null, step: typeof record.step === 'number' ? record.step : null,
+          delegated: record.delegated === true, changed: true, result: 'selected', keys: rows,
+        })
+      } catch { /* logging must never break selection */ }
+    }
   }
   // Observation only: the waterfall hands us the frozen options and the next() chain, so we
   // record and pass through. Rewriting here is impossible (the host's fallback keeps the
@@ -1134,7 +1270,10 @@ export function apply(ctx, config) {
           // its cleanup; it does not forward throw(), which is why the catch below is explicit.
           const session = callSession
           const trackedProvider = typeof callProvider === 'string' ? callProvider : null
-          if (trackedProvider !== null) noteStreamStart(trackedProvider)
+          if (trackedProvider !== null) {
+            noteStreamStart(trackedProvider)
+            noteRequestStart(trackedProvider)
+          }
           try {
             for await (const chunk of chained) {
               if (chunk && (chunk.type === 'text-delta' || chunk.type === 'block-end') && typeof session === 'string') {
@@ -1156,6 +1295,7 @@ export function apply(ctx, config) {
                   const status = upstreamStatusOf(lastTurnError.error)
                   const hold = status === 422 ? budgetHoldUntilForMessage(entry, lastTurnError.error, now) : null
                   noteRateLimit(callProvider, lastTurnError.error, now, hold)
+                  logRateLimitFailure(callProvider, session, lastTurnError.error, now)
                 }
               }
               yield chunk
@@ -1169,6 +1309,7 @@ export function apply(ctx, config) {
               const status = upstreamStatusOf(lastTurnError.error)
               const hold = status === 422 ? budgetHoldUntilForMessage(entry, lastTurnError.error, now) : null
               noteRateLimit(callProvider, lastTurnError.error, now, hold)
+              logRateLimitFailure(callProvider, session, lastTurnError.error, now)
             }
             if (typeof session === 'string') lastTurnErrorBySession.set(session, lastTurnError)
             throw error
@@ -1464,6 +1605,7 @@ export function apply(ctx, config) {
           if (enabledOverride.has(entry.provider) && row.enabled !== enabledOverride.get(entry.provider)) {
             row = { ...row, enabled: enabledOverride.get(entry.provider) }
           }
+          row = { ...row, rpmUsed: requestsLastMinute(entry.provider, now), inflight: inFlightOf(entry.provider) }
           if (rateLimitedFor(entry.provider, now) <= 0) return row
           return row.rateLimited === true ? row : { ...row, rateLimited: true }
         })
@@ -1530,6 +1672,7 @@ export function apply(ctx, config) {
           if (enabledOverride.has(entry.provider) && row.enabled !== enabledOverride.get(entry.provider)) {
             row = { ...row, enabled: enabledOverride.get(entry.provider) }
           }
+          row = { ...row, rpmUsed: requestsLastMinute(entry.provider, Date.now()), inflight: inFlightOf(entry.provider) }
           if (rateLimitedFor(entry.provider, Date.now()) <= 0) return row
           return row.rateLimited === true ? row : { ...row, rateLimited: true }
         })
@@ -1596,6 +1739,7 @@ export function apply(ctx, config) {
           if (enabledOverride.has(entry.provider) && row.enabled !== enabledOverride.get(entry.provider)) {
             row = { ...row, enabled: enabledOverride.get(entry.provider) }
           }
+          row = { ...row, rpmUsed: requestsLastMinute(entry.provider, Date.now()), inflight: inFlightOf(entry.provider) }
           if (rateLimitedFor(entry.provider, Date.now()) <= 0) return row
           return row.rateLimited === true ? row : { ...row, rateLimited: true }
         })
@@ -1801,6 +1945,7 @@ export function apply(ctx, config) {
         // A silent no-op used to look exactly like "nothing to do": report the hook's own state.
         stepError: lastStepError, snapshotReady: poolSnapshot !== null, counts: moveCounts,
         rateLimits: rateLimitEvents.slice(0, 20),
+        switchLog: switchLogFilePath(),
         // Diagnostics for the 2026-12-15 S6 report: a deleted key kept being kept as pinned on the
         // real host while the unit test migrated. Expose the removed set and the snapshot rows the
         // hook would see, so the next window can tell which side is stale.
@@ -1812,6 +1957,25 @@ export function apply(ctx, config) {
       response.end(body)
     }, ['GET']),
   }), 'dsh-ustc-quota: pool last call')
+  // Read the shared switch log (last N JSON lines) for fast debugging of key changes across sessions.
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: '/plugins/dsh-ustc-quota/pool/switches',
+    handler: guarded((request, response) => {
+      let entries = []
+      try {
+        const file = switchLogFilePath()
+        if (existsSync(file)) {
+          const lines = readFileSync(file, 'utf8').trim().split('\n').slice(-200)
+          for (const line of lines) { try { entries.push(JSON.parse(line)) } catch { /* skip partial line */ } }
+        }
+      } catch { /* empty tail */ }
+      let limit = 50
+      try { const v = new URL(request.url || '/', 'http://127.0.0.1').searchParams.get('limit'); if (v !== null && Number.isFinite(Number(v))) limit = Math.max(1, Math.min(200, Number(v))) } catch { /* default */ }
+      response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+      response.end(JSON.stringify({ ok: true, file: switchLogFilePath(), count: Math.min(entries.length, limit), entries: entries.slice(-limit) }))
+    }, ['GET']),
+  }), 'dsh-ustc-quota: pool switch log')
   // Migrate conversations that still point at the retired edge provider onto a real key.
   // This must run BEFORE that provider row is withdrawn, otherwise their next turn has no
   // adapter and fails outright.
@@ -1880,7 +2044,7 @@ export function apply(ctx, config) {
     path: '/plugins/dsh-ustc-quota/pool/inflight',
     handler: guarded((request, response) => {
       const keys = {}
-      for (const provider of poolProviders()) keys[provider] = { inflight: inFlightOf(provider), allocating: recentAllocationsOf(provider) }
+      for (const provider of poolProviders()) keys[provider] = { inflight: inFlightOf(provider), allocating: recentAllocationsOf(provider), rpmUsed: requestsLastMinute(provider) }
       response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
       response.end(JSON.stringify({ ok: true, at: Date.now(), keys }))
     }, ['GET']),
@@ -2666,7 +2830,7 @@ export function createReader(ctx, settings, poolKeySource = null) {
     });
     // Live concurrency per key for the card's pressure colour:
     keys = keys.map((key) => key && typeof key.provider === 'string'
-      ? { ...key, inflight: inFlightOf(key.provider), allocating: recentAllocationsOf(key.provider) }
+      ? { ...key, inflight: inFlightOf(key.provider), allocating: recentAllocationsOf(key.provider), rpmUsed: requestsLastMinute(key.provider) }
       : key);
 
     // User-scoped 24h budgets are unreadable through the key API (/user/info is 403 for a virtual
@@ -2988,6 +3152,9 @@ async function readProvider(ctx, settings, provider, cache, force, now, defaultP
     quotaKnown,
     warnings: quotaWarnings,
     budgetScope: typeof merged.scope === 'string' ? merged.scope : null,
+    // Platform limits from key/info: rpm_limit and max_parallel_requests.
+    rpmLimit: typeof merged.rpmLimit === 'number' ? merged.rpmLimit : null,
+    maxParallelRequests: typeof merged.maxParallelRequests === 'number' ? merged.maxParallelRequests : null,
     windows: settledWindows,
   };
 
