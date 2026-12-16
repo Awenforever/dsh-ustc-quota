@@ -58,7 +58,7 @@ window.__ModuleLoader__.load({
     }
     /** The last snapshot any card instance painted; survives a remount. */
     let lastSnapshotBody = null
-    const CLIENT_VERSION = '3.21.0';
+    const CLIENT_VERSION = '3.21.1';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -1360,13 +1360,17 @@ function formatCountdown(iso, now) {
         const index = keyPaletteIndex(provider);
         const row = typeof marker.closest === 'function' ? marker.closest('[data-row-key]') : null;
         if (!row) return undefined;
-        let time = marker.previousElementSibling;
-        if (!time || !time.tagName || time.tagName.toLowerCase() !== 'span') {
-          time = null;
-          for (const span of Array.from(row.querySelectorAll('span'))) {
-            const text = (span.textContent || '').trim();
-            if (span !== marker && text.length > 0 && text.length <= 14 && /(前|ago|now|刚刚|分钟|小时|天)$/.test(text) && !span.hasAttribute('data-ustc-row-tint')) { time = span; break; }
-          }
+        // DSH wraps slot items in display:contents spans, so do not rely on sibling order:
+        // pick the LEAF span inside the row whose text is a relative time label. A non-leaf
+        // candidate (e.g. the rowResting wrapper) would colour a container whose timestamp
+        // child has its own theme colour and would look unchanged.
+        // (2026-12-16 live DOM: wrapper text "18分钟", real span class "wnFoaW_time wnFoaW_timestamp")
+        let time = null;
+        const relTime = /^(刚刚|now|\d+\s*(秒|分钟|小时|天|个月|年|s|sec|min|m|h|d|mo|y)(\s*ago)?|\d+\s*(秒|分钟|小时|天)前)$/i;
+        for (const span of Array.from(row.querySelectorAll('span'))) {
+          if (span === marker || span.hasAttribute('data-ustc-row-tint') || span.childElementCount !== 0) continue;
+          const text = (span.textContent || '').trim();
+          if (text.length > 0 && text.length <= 14 && relTime.test(text)) { time = span; break; }
         }
         if (!time) return undefined;
         const previous = time.style.getPropertyValue('color');
