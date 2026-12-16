@@ -167,18 +167,6 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
     const entry = (Array.isArray(keys) ? keys : []).find((k) => k && k.provider === id)
     return entry && Array.isArray(entry.windows) ? entry.windows : []
   }
-  const surplusOf = (id) => {
-    // Smallest margin above reserve across windows; negative means "at or inside reserve".
-    let surplus = null
-    for (const window of windowsOf(id)) {
-      if (!window || typeof window.limit !== 'number' || window.limit <= 0) continue
-      const limit = window.limit
-      const used = typeof window.used === 'number' ? window.used : (typeof window.ratio === 'number' ? window.ratio * limit : limit)
-      const margin = (limit - used) - limit * reserveRatioFor(window.id)
-      if (surplus === null || margin < surplus) surplus = margin
-    }
-    return surplus === null ? Number.POSITIVE_INFINITY : surplus
-  }
   if (!delegated && !fresh && healthy) {
     // Respect the key this conversation is already on: a manual choice must survive, and a
     // healthy key must not be abandoned just because another one is quieter.
@@ -200,7 +188,12 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
       let least = null
       for (const window of Array.isArray(entry && entry.windows) ? entry.windows : []) {
         if (!window || typeof window.limit !== 'number' || window.limit <= 0) continue
-        const used = typeof window.used === 'number' ? window.used : (typeof window.ratio === 'number' ? window.ratio * window.limit : window.limit)
+        const used = typeof window.used === 'number' ? window.used : (typeof window.ratio === 'number' ? window.ratio * window.limit : null)
+        // A resetting window carries no settled number. It is rolling over, not spent:
+        // reading null as "used = limit" made the pool leave a key whose 3h was merely
+        // refreshing, and even pick it as a target via idleView (which skips it) only
+        // to bounce off on the next step (2026-12-16 18:06 lxy→wjh→flh within 8s).
+        if (used === null) continue
         const margin = (window.limit - used) - window.limit * reserveRatioFor(window.id)
         if (least === null || margin < least) least = margin
       }
@@ -747,11 +740,16 @@ export function idleView(entry, now = Date.now()) {
     if (view.surplus !== null && (surplus === null || view.surplus < surplus)) surplus = view.surplus
     if (view.projected !== null && (projected === null || view.projected > projected)) projected = view.projected
   }
+  // A key with a window mid-rollover has unknown quota for a few seconds. It is not a
+  // comfortable target for a fresh allocation or a migration until fresh numbers arrive.
+  const resetting = (Array.isArray(entry && entry.windows) ? entry.windows : [])
+    .some((window) => window && window.state === 'resetting')
   const inFlight = inFlightOf(entry && entry.provider)
   const recent = recentAllocationsOf(entry && entry.provider)
   return {
     provider: entry && entry.provider,
-    critical: !!(entry && entry.blocked === true) || worstRatio >= WALL_RATIO || (surplus !== null && surplus <= 0),
+    resetting,
+    critical: !!(entry && entry.blocked === true) || resetting || worstRatio >= WALL_RATIO || (surplus !== null && surplus <= 0),
     load: inFlight + recent,
     inFlight,
     recent,
@@ -927,7 +925,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.25.7';
+const PLUGIN_VERSION = '3.26.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -2703,7 +2701,9 @@ export function createReader(ctx, settings, poolKeySource = null) {
         }
         const current = state[key.provider] || prev
         const w24 = Array.isArray(key.windows) ? key.windows.find((w) => w && w.id === '24h') : null
-        if (w24 && w24.state === 'not-configured') {
+        // User-scoped keys have no upstream 24h window; a placeholder without a source must
+        // always be replaced by the derived reading, even while a 3h/12h window is resetting.
+        if (w24 && (w24.state === 'not-configured' || (w24.state === 'resetting' && w24.source == null))) {
           const derived = derived24Used(current, key.windows)
           if (derived !== null && known24Limit > 0) {
             const ratio = derived.used / known24Limit

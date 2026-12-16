@@ -308,11 +308,14 @@ export function mapTokenworksSnapshot(snapshot, now = Date.now()) {
   };
 }
 
-function fillWindow(id, candidate, now, anyResetting) {
+function fillWindow(id, candidate, now) {
   if (!candidate) {
+    // A window with no candidate is not configured/known. It must NOT borrow "resetting"
+    // from another window: at 18:00 the 3h roll made the absent 24h of user-scoped keys
+    // show "重置中…" instead of the derived value (2026-12-16 field bug).
     return {
       id,
-      state: anyResetting ? 'resetting' : 'not-configured',
+      state: 'not-configured',
       source: null,
       used: null,
       limit: null,
@@ -363,22 +366,13 @@ export function mergeQuota({ keyInfo, userInfo, lastKnown, now = Date.now() } = 
   const candidates = new Map(parsed.windows);
   if (chosen24) candidates.set('24h', chosen24);
 
-  let anyResetting = false;
-  for (const window of candidates.values()) {
-    const when = resetMs(window.resetAt);
-    if (when !== null && when <= now + RESET_GRACE_MS) {
-      anyResetting = true;
-      break;
-    }
-  }
-
   const windows = WINDOW_IDS.map((id) => {
     let candidate = candidates.get(id) || null;
     if (!candidate) {
       const cached = lastKnownWindow(lastKnown, id);
       if (cached) candidate = { ...cached, source: 'cache' };
     }
-    return fillWindow(id, candidate, now, anyResetting);
+    return fillWindow(id, candidate, now);
   });
 
   const blocked = parsed.blocked || windows.some((window) =>

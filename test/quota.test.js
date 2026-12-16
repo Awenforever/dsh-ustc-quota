@@ -534,3 +534,27 @@ test('mergeQuota reports a user-scoped key as scope user', () => {
   const w24 = merged.windows.find((w) => w.id === '24h')
   assert.equal(w24.state, 'not-configured')
 })
+
+test('a missing 24h window stays not-configured while the 3h window is resetting (18:00 field bug)', () => {
+  const now = Date.parse('2026-12-16T18:00:30+08:00')
+  const info = {
+    spend: 120,
+    max_budget: null,
+    budget_duration: null,
+    budget_limits: [
+      { budget_duration: '3h', max_budget: 30, reset_at: '2026-12-16T18:00:00+08:00' },
+      { budget_duration: '12h', max_budget: 70, reset_at: '2026-12-17T00:00:00+08:00' },
+    ],
+    budget_limits_usage: { '3h': { current_spend: 17.09 }, '12h': { current_spend: 37.7 } },
+    metadata: { platform_budget_scope: 'user' },
+  }
+  const merged = mergeQuota({ keyInfo: info, userInfo: null, now })
+  assert.equal(merged.windows[0].state, 'resetting', 'the 3h window is genuinely rolling over')
+  assert.equal(merged.windows[2].state, 'not-configured', 'the absent 24h window must not borrow resetting from 3h')
+  assert.equal(merged.windows[2].used, null)
+  // The derived 24h reading is still computable while 3h is resetting: it only needs 12h.
+  const derived = derived24Used({ endIso: '2026-12-17T00:00:00+08:00', used: 37.7, morning: { day: '2026-12-16', value: 53.8363 } }, merged.windows)
+  assert.ok(derived, 'derived 24h available during the 3h rollover')
+  assert.ok(Math.abs(derived.used - (53.8363 + 37.7)) < 1e-6)
+  assert.equal(derived.resetAt, '2026-12-17T00:00:00+08:00')
+})

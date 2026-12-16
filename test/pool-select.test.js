@@ -462,3 +462,35 @@ test('a 422 names the window whose reset decides the hold (even when the snapsho
   // No window named and no spent window known: unchanged fallback.
   assert.equal(mod.budgetHoldUntilForMessage(entry, '422 something', now), now + 60_000)
 })
+
+test('a resetting window is neither a reason to leave the current key nor a migration target (18:06 flapping)', async () => {
+  const { nextSelectionFor } = await import('../index.js')
+  const now = 9_000_000
+  const win = (id, limit, used, state = 'active') => state === 'resetting'
+    ? { id, state, limit, used: null, ratio: null }
+    : { id, state, limit, used, ratio: used / limit }
+  // wmw is at the wall through its still-active 24h window; its 3h is rolling over.
+  const wmw = { provider: 'ustc-wmw', enabled: true, blocked: false, windows: [win('3h', 30, 0, 'resetting'), win('12h', 70, 33.2), win('24h', 100, 91.8)] }
+  // wjh looks emptier than flh, but its 3h window is resetting (unknown) right now.
+  const wjh = { provider: 'ustc-wjh', enabled: true, blocked: false, windows: [win('3h', 30, 0, 'resetting'), win('12h', 70, 34.6), win('24h', 100, 83)] }
+  const flh = { provider: 'ustc-flh', enabled: true, blocked: false, windows: [win('3h', 30, 0), win('12h', 70, 35.6), win('24h', 100, 72)] }
+  const allowed = new Set(['ustc-wmw', 'ustc-wjh', 'ustc-flh'])
+
+  // 1) Session on wjh (mid-rollover key): stays; the resetting window is not "spent".
+  const stay = nextSelectionFor({ provider: 'ustc-wjh', model: 'm' }, [wmw, wjh, flh], 'sess-reset-stay', { allowed, now })
+  assert.equal(stay.changed, false, 'a rolling 3h window must not push the conversation off: ' + JSON.stringify(stay))
+  assert.equal(stay.provider, 'ustc-wjh')
+
+  // 2) A conversation that must leave wmw skips the resetting wjh and picks the settled flh.
+  const move = nextSelectionFor({ provider: 'ustc-wmw', model: 'm' }, [wmw, wjh, flh], 'sess-reset-target', { allowed, now })
+  assert.equal(move.changed, true, JSON.stringify(move))
+  assert.equal(move.provider, 'ustc-flh', 'never migrate onto a key whose quota is mid-rollover')
+
+  // 3) The next step on flh stays put (no second move, the 18:06 wjh->flh bounce).
+  const after = nextSelectionFor({ provider: 'ustc-flh', model: 'm' }, [wmw, wjh, flh], 'sess-reset-target', { allowed, now: now + 8_000 })
+  assert.equal(after.changed, false, JSON.stringify(after))
+
+  // 4) Fresh conversations also avoid the resetting wjh while a settled comfortable key exists.
+  const fresh = pickPoolKey([wmw, wjh, flh], null)
+  assert.equal(fresh.provider, 'ustc-flh', 'fresh allocation skips resetting keys')
+})

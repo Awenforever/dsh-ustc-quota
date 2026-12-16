@@ -14,6 +14,7 @@ window.__ModuleLoader__.load({
     // with it when that plugin is installed and stays untouched when it is not.
     // The standalone pool plugin is retired; its state endpoint no longer exists.
     const POOL_ENDPOINT = '';
+    const DOCK_HINT_DISMISS_KEY = 'dsh-ustc-quota.dockHintDismissed';
     const KEY_LABEL_FONT = "Consolas, 'DejaVu Sans Mono', 'Liberation Mono', monospace";
 
     /** Pressure → colour for the key label only; null means "leave the theme alone". */
@@ -61,7 +62,7 @@ window.__ModuleLoader__.load({
     }
     /** The last snapshot any card instance painted; survives a remount. */
     let lastSnapshotBody = null
-    const CLIENT_VERSION = '3.25.7';
+    const CLIENT_VERSION = '3.26.0';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -316,7 +317,8 @@ window.__ModuleLoader__.load({
       sourceUser: '用户级',
       sourceCache: '上次查询',
       sourceDerived: '按 12h 反推',
-      dockHint: '配合 dsh-panel-dock 停靠到右侧 →',
+      dockHint: '配合 dsh-panel-dock 停靠到右侧，或点击卡片内左上角 logo 安装 →',
+      dockHintClose: '关闭提示',
       dockDialogTitle: '把卡片停靠到对话右侧',
       dockDialogLead: 'dsh-panel-dock 是可选配套插件：把额度卡片停靠到对话右侧的独立列，记住你选的左右位置，并与其他卡片共用外框。它本身没有需要配置的选项；不安装时卡片仍在这里，功能完全一样。',
       dockDialogPrimary: '安装 dsh-panel-dock',
@@ -407,7 +409,8 @@ window.__ModuleLoader__.load({
       sourceUser: 'user-level',
       sourceCache: 'cached',
       sourceDerived: 'derived from 12h',
-      dockHint: 'Better with dsh-panel-dock →',
+      dockHint: 'Better with dsh-panel-dock — or click the card\'s top-left logo to install →',
+      dockHintClose: 'Dismiss hint',
       dockDialogTitle: 'Dock this card beside the conversation',
       dockDialogLead: 'dsh-panel-dock is an optional companion: it docks this quota card in a column beside the conversation, remembers which side you chose, and gives every card one shared frame. It has nothing to configure; without it the card stays here and works the same.',
       dockDialogPrimary: 'Install dsh-panel-dock',
@@ -587,6 +590,7 @@ window.__ModuleLoader__.load({
         columnGap: 'var(--ustc-gap, 4px)',
         alignItems: 'center',
         minWidth: 0,
+        position: 'relative',
         paddingTop: 6,
         paddingBottom: 2,
       },
@@ -656,7 +660,7 @@ window.__ModuleLoader__.load({
         alignItems: 'center',
         justifyContent: 'center',
         // Absolute inside the key cell: identical x on every row, whatever the label is.
-        // Left 4px leaves x=0..3px for the key indicator bar at the card's far-left edge.
+        // Sits at the left of the key cell; the indicator bar is now a child of the row.
         position: 'absolute',
         left: 4,
         top: '50%',
@@ -937,10 +941,20 @@ window.__ModuleLoader__.load({
         padding: '5px 6px',
         borderRadius: 6,
       },
+      dockHintRow: {
+        display: 'flex',
+        alignItems: 'flex-start',
+        gap: 4,
+        margin: '2px 0 0',
+        width: '100%',
+        minWidth: 0,
+      },
       dockHint: {
+        flex: '1 1 auto',
+        minWidth: 0,
         border: 'none',
         background: 'transparent',
-        margin: '2px 0 0',
+        margin: 0,
         padding: 0,
         textAlign: 'left',
         font: 'inherit',
@@ -948,7 +962,20 @@ window.__ModuleLoader__.load({
         lineHeight: 1.4,
         color: 'var(--dsw-alias-label-secondary)',
         cursor: 'pointer',
-        whiteSpace: 'nowrap',
+        whiteSpace: 'normal',
+      },
+      dockHintClose: {
+        flex: '0 0 auto',
+        border: 'none',
+        background: 'transparent',
+        margin: 0,
+        padding: '0 2px',
+        font: 'inherit',
+        fontSize: 11,
+        lineHeight: 1.2,
+        color: 'var(--dsw-alias-label-secondary)',
+        cursor: 'pointer',
+        opacity: 0.8,
       },
       dockDialogLead: {
         fontSize: 10,
@@ -1067,20 +1094,46 @@ window.__ModuleLoader__.load({
     }
 
     /**
- * Countdown text owns its own timer. Keeping the tick here instead of in the card
- * means a minute passing repaints one span, not five keys by three windows.
+ * One shared 30s ticker for every Countdown on the card (5 keys x 3 windows + legend rows).
+ * Previously each Countdown owned a setInterval and a visibilitychange listener; now there is
+ * one interval and one listener while at least one countdown is mounted, and each tick
+ * notifies the subscribers (React batches their state updates).
  */
+const countdownListeners = new Set();
+let countdownTimer = null;
+let countdownVisibilityBound = false;
+function countdownTick() {
+  if (typeof document !== 'undefined' && document.hidden) return;
+  const now = Date.now();
+  for (const listener of Array.from(countdownListeners)) {
+    try { listener(now); } catch { /* one bad listener must not stop the others */ }
+  }
+}
+function subscribeCountdown(listener) {
+  countdownListeners.add(listener);
+  if (countdownTimer === null) {
+    countdownTimer = setInterval(countdownTick, 30000);
+    if (typeof document !== 'undefined' && !countdownVisibilityBound) {
+      document.addEventListener('visibilitychange', countdownTick);
+      countdownVisibilityBound = true;
+    }
+  }
+  return () => {
+    countdownListeners.delete(listener);
+    if (countdownListeners.size === 0) {
+      if (countdownTimer !== null) { clearInterval(countdownTimer); countdownTimer = null; }
+      if (typeof document !== 'undefined' && countdownVisibilityBound) {
+        document.removeEventListener('visibilitychange', countdownTick);
+        countdownVisibilityBound = false;
+      }
+    }
+  };
+}
 function Countdown(props) {
   const [now, setNow] = React.useState(() => Date.now());
   React.useEffect(() => {
-    const tick = () => { if (!document.hidden) setNow(Date.now()); };
-    const id = setInterval(tick, 30000);
-    const onVisible = () => { if (!document.hidden) tick(); };
-    document.addEventListener('visibilitychange', onVisible);
-    return () => {
-      clearInterval(id);
-      document.removeEventListener('visibilitychange', onVisible);
-    };
+    setNow(Date.now());
+    return subscribeCountdown(setNow);
   }, []);
   const text = formatCountdown(props.resetAt, now);
   return h('span', { style: props.style }, text);
@@ -1309,13 +1362,26 @@ function formatCountdown(iso, now) {
       const n = KEY_HUES.length;
       return KEY_HUES[(((index | 0) % n) + n) % n];
     }
-    /** Indicator bar: key's own hue as a glassy vertical gradient, darker as more streams are in flight. */
-    function keyBarGradient(index, inflight) {
-      const count = typeof inflight === 'number' && inflight > 0 ? Math.floor(inflight) : 0;
-      const top = Math.max(24, 60 - 8 * count);
-      const bottom = Math.max(15, 42 - 8 * count);
+    /** Indicator bar: the key's own hue as a glassy vertical gradient (static; pressure lives on the label). */
+    function keyBarGradient(index) {
       const hue = keyHue(index);
-      return 'linear-gradient(180deg, hsl(' + hue + ' 82% ' + top + '%) 0%, hsl(' + hue + ' 72% ' + bottom + '%) 100%)';
+      return 'linear-gradient(180deg, hsl(' + hue + ' 82% 60%) 0%, hsl(' + hue + ' 72% 42%) 100%)';
+    }
+    /** Concurrency pressure on the key label: 0 -> default text colour (black in the light theme),
+     *  half pressure -> amber, full pressure (PRESSURE_FULL_STREAMS in-flight) -> red. */
+    const PRESSURE_FULL_STREAMS = 4;
+    function keyPressureColor(inflight) {
+      const count = typeof inflight === 'number' && inflight > 0 ? inflight : 0;
+      if (count <= 0) return 'var(--dsw-alias-label-primary)';
+      const load = Math.min(1, count / PRESSURE_FULL_STREAMS);
+      if (load <= 0.5) {
+        const amber = Math.round(load * 200);
+        if (amber >= 100) return '#f59e0b';
+        return 'color-mix(in srgb, #f59e0b ' + amber + '%, var(--dsw-alias-label-primary))';
+      }
+      const red = Math.round((load - 0.5) * 200);
+      if (red >= 100) return '#dc2626';
+      return 'color-mix(in srgb, #dc2626 ' + red + '%, #f59e0b)';
     }
     function keyTintColor(index) {
       return 'hsl(' + keyHue(index) + ' 68% 43%)';
@@ -1409,7 +1475,17 @@ function formatCountdown(iso, now) {
       // The hint row belongs to the native fallback and only while the dock is ABSENT — not
       // during the moment a present dock has not registered us yet. DSH only: TokenWorks has
       // no panel-dock companion, so it must not advertise one.
-      const showDockHint = DSH_VERSION !== '' && !dockHoldsCard && !dockPresent;
+      // Available for the native fallback (and its dialog) while the dock is absent; the hint
+      // row itself may be dismissed per plugin version (localStorage), the logo still opens the dialog.
+      const dockHintAvailable = DSH_VERSION !== '' && !dockHoldsCard && !dockPresent;
+      const [dockHintDismissedVersion, setDockHintDismissedVersion] = React.useState(() => {
+        try { return typeof localStorage !== 'undefined' ? (localStorage.getItem(DOCK_HINT_DISMISS_KEY) || '') : '' } catch { return '' }
+      });
+      const showDockHint = dockHintAvailable && dockHintDismissedVersion !== CLIENT_VERSION;
+      const dismissDockHint = () => {
+        setDockHintDismissedVersion(CLIENT_VERSION);
+        try { if (typeof localStorage !== 'undefined') localStorage.setItem(DOCK_HINT_DISMISS_KEY, CLIENT_VERSION); } catch { /* storage unavailable */ }
+      };
       const [dockDialogOpen, setDockDialogOpen] = React.useState(false);
       const [dockInstalling, setDockInstalling] = React.useState(false);
       const [dockInstallError, setDockInstallError] = React.useState('');
@@ -2116,7 +2192,8 @@ function formatCountdown(iso, now) {
         // 3.21.0: the label always wears the key's own hue; more in-flight streams = darker.
         const live = inflightNow && typeof inflightNow === 'object' ? inflightNow[key.provider] : null;
         const inflightCount = live && typeof live.inflight === 'number' ? live.inflight : (typeof key.inflight === 'number' ? key.inflight : 0);
-        const keyBar = keyBarGradient(keyPaletteIndex(key.provider), inflightCount);
+        const keyBar = keyBarGradient(keyPaletteIndex(key.provider));
+        const keyColor = keyPressureColor(inflightCount);
         const keyHueNow = keyHue(keyPaletteIndex(key.provider));
         const inflightTitle = inflightCount > 0 ? t('inflightLabel') + ' ' + inflightCount : null;
         const isCurrent = typeof currentProvider === 'string'
@@ -2134,19 +2211,16 @@ function formatCountdown(iso, now) {
             ...(blocked ? { opacity: 0.45 } : {}),
           },
         },
-        h('div', {
-          style: STYLE.key,
-          title: [key.provider, label, keyError].filter(Boolean).join(' · '),
-        },
         h('span', {
           'data-ustc-key-indicator': isCurrent ? 'current' : 'idle',
           'aria-hidden': 'true',
           title: isCurrent ? (typeof currentProvider === 'string' ? `${t('currentKey')} · ${currentProvider}` : t('default')) : undefined,
           style: {
             position: 'absolute',
-            // The card surface has 1px border + 9px left padding; -4px leaves a small breathing gap
-            // inside the surface border.
-            left: '-4px',
+            // Percentage of the row (~ the card content width): -1.6% is about -4px on the
+            // 244px card, the same visual inset as before, and scales with the card width
+            // instead of hard-coding a pixel offset tied to the host surface padding.
+            left: '-1.6%',
             top: '50%',
             transform: 'translateY(-50%)',
             width: '4px',
@@ -2157,6 +2231,10 @@ function formatCountdown(iso, now) {
             ...(isCurrent ? { boxShadow: '0 0 5px hsla(' + keyHueNow + ' 80% 55% / 0.30)' } : {}),
           },
         }),
+        h('div', {
+          style: STYLE.key,
+          title: [key.provider, label, keyError].filter(Boolean).join(' · '),
+        },
         h('button', {
           type: 'button',
           className: 'ustc-key-toggle',
@@ -2168,7 +2246,8 @@ function formatCountdown(iso, now) {
           style: STYLE.keyToggle,
         }, blocked ? '⊘' : '○'),
         h('span', {
-          style: STYLE.keyLabel,
+          // Pressure moves from the bar to the label: black/theme text -> amber -> red.
+          style: { ...STYLE.keyLabel, color: keyColor, transition: 'color 150ms linear' },
           title: [...[key.provider, label, keyError].filter(Boolean), inflightTitle, pressureTitle].filter(Boolean).join(' · '),
         }, displayLabel),
 
@@ -2447,14 +2526,25 @@ function formatCountdown(iso, now) {
         : null;
 
       const dockHintRow = showDockHint
-        ? h('button', {
-          type: 'button',
-          'data-ustc-dock-hint': '',
-          onClick: () => setDockDialogOpen(true),
-          style: STYLE.dockHint,
-        }, t('dockHint'))
+        ? h('div', { style: STYLE.dockHintRow, 'data-ustc-dock-hint-row': '' },
+          h('button', {
+            type: 'button',
+            'data-ustc-dock-hint': '',
+            'aria-label': t('dockDialogTitle'),
+            onClick: () => setDockDialogOpen(true),
+            style: STYLE.dockHint,
+          }, t('dockHint')),
+          h('button', {
+            type: 'button',
+            'data-ustc-dock-hint-close': '',
+            'aria-label': t('dockHintClose'),
+            title: t('dockHintClose'),
+            onClick: dismissDockHint,
+            style: STYLE.dockHintClose,
+          }, '×')
+        )
         : null;
-      const dockDialog = dockDialogOpen && showDockHint
+      const dockDialog = dockDialogOpen && dockHintAvailable
         ? h('div', {
           style: STYLE.modalOverlay,
           onMouseDown: (event) => {
