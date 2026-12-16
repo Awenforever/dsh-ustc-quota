@@ -58,7 +58,7 @@ window.__ModuleLoader__.load({
     }
     /** The last snapshot any card instance painted; survives a remount. */
     let lastSnapshotBody = null
-    const CLIENT_VERSION = '3.21.1';
+    const CLIENT_VERSION = '3.22.0';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -1299,11 +1299,13 @@ function formatCountdown(iso, now) {
       const n = KEY_HUES.length;
       return KEY_HUES[(((index | 0) % n) + n) % n];
     }
-    /** Card key label: key's own hue, darker as more LLM streams are in flight (never below L=16%). */
-    function keyLabelColor(index, inflight) {
+    /** Indicator bar: key's own hue as a glassy vertical gradient, darker as more streams are in flight. */
+    function keyBarGradient(index, inflight) {
       const count = typeof inflight === 'number' && inflight > 0 ? Math.floor(inflight) : 0;
-      const lightness = Math.max(16, 50 - 8 * count);
-      return 'hsl(' + keyHue(index) + ' 68% ' + lightness + '%)';
+      const top = Math.max(24, 60 - 8 * count);
+      const bottom = Math.max(15, 42 - 8 * count);
+      const hue = keyHue(index);
+      return 'linear-gradient(180deg, hsl(' + hue + ' 82% ' + top + '%) 0%, hsl(' + hue + ' 72% ' + bottom + '%) 100%)';
     }
     function keyTintColor(index) {
       return 'hsl(' + keyHue(index) + ' 68% 43%)';
@@ -1354,32 +1356,37 @@ function formatCountdown(iso, now) {
         const off = subscribeSessionKeys(sync);
         return () => { stopped = true; off(); };
       }, [sessionId]);
+      // Put a vertical indicator bar at the far left of the row. Its colour is the key's hue;
+      // the focused conversation (aria-selected=true) gets a tall bar, background ones a short tick.
       React.useLayoutEffect(() => {
         const marker = markerRef.current;
         if (!marker || typeof provider !== 'string') return undefined;
         const index = keyPaletteIndex(provider);
         const row = typeof marker.closest === 'function' ? marker.closest('[data-row-key]') : null;
         if (!row) return undefined;
-        // DSH wraps slot items in display:contents spans, so do not rely on sibling order:
-        // pick the LEAF span inside the row whose text is a relative time label. A non-leaf
-        // candidate (e.g. the rowResting wrapper) would colour a container whose timestamp
-        // child has its own theme colour and would look unchanged.
-        // (2026-12-16 live DOM: wrapper text "18分钟", real span class "wnFoaW_time wnFoaW_timestamp")
-        let time = null;
-        const relTime = /^(刚刚|now|\d+\s*(秒|分钟|小时|天|个月|年|s|sec|min|m|h|d|mo|y)(\s*ago)?|\d+\s*(秒|分钟|小时|天)前)$/i;
-        for (const span of Array.from(row.querySelectorAll('span'))) {
-          if (span === marker || span.hasAttribute('data-ustc-row-tint') || span.childElementCount !== 0) continue;
-          const text = (span.textContent || '').trim();
-          if (text.length > 0 && text.length <= 14 && relTime.test(text)) { time = span; break; }
+        const previousPosition = row.style.getPropertyValue('position');
+        if (!previousPosition) row.style.setProperty('position', 'relative');
+        const bar = document.createElement('span');
+        bar.setAttribute('data-ustc-key-bar', provider.replace(/^ustc-/, ''));
+        bar.setAttribute('aria-hidden', 'true');
+        bar.style.cssText = 'position:absolute;left:3px;top:50%;transform:translateY(-50%);width:3px;border-radius:2px;pointer-events:none;transition:height 150ms ease,box-shadow 150ms ease;';
+        const paint = () => {
+          const focused = row.getAttribute('aria-selected') === 'true';
+          bar.style.height = focused ? '14px' : '4px';
+          bar.style.background = keyBarGradient(index, 0);
+          bar.style.boxShadow = focused ? '0 0 6px hsla(' + keyHue(index) + ' 80% 55% / 0.35)' : 'none';
+        };
+        paint();
+        row.insertBefore(bar, row.firstChild);
+        let observer = null;
+        if (typeof MutationObserver !== 'undefined') {
+          observer = new MutationObserver(paint);
+          observer.observe(row, { attributes: true, attributeFilter: ['aria-selected'] });
         }
-        if (!time) return undefined;
-        const previous = time.style.getPropertyValue('color');
-        const priority = time.style.getPropertyPriority('color');
-        time.style.setProperty('color', keyTintColor(index), 'important');
-        time.setAttribute('data-ustc-key-color', provider.replace(/^ustc-/, ''));
         return () => {
-          if (previous) time.style.setProperty('color', previous, priority); else time.style.removeProperty('color');
-          time.removeAttribute('data-ustc-key-color');
+          if (observer) observer.disconnect();
+          if (bar.parentNode !== null) bar.parentNode.removeChild(bar);
+          if (!previousPosition) row.style.removeProperty('position');
         };
       }, [provider, sessionId]);
       return h('span', { ref: markerRef, 'data-ustc-row-tint': provider || '', style: { display: 'none' } });
@@ -2101,7 +2108,8 @@ function formatCountdown(iso, now) {
         // 3.21.0: the label always wears the key's own hue; more in-flight streams = darker.
         const live = inflightNow && typeof inflightNow === 'object' ? inflightNow[key.provider] : null;
         const inflightCount = live && typeof live.inflight === 'number' ? live.inflight : (typeof key.inflight === 'number' ? key.inflight : 0);
-        const keyColor = keyLabelColor(keyPaletteIndex(key.provider), inflightCount);
+        const keyBar = keyBarGradient(keyPaletteIndex(key.provider), inflightCount);
+        const keyHueNow = keyHue(keyPaletteIndex(key.provider));
         const inflightTitle = inflightCount > 0 ? t('inflightLabel') + ' ' + inflightCount : null;
         const isCurrent = typeof currentProvider === 'string'
           ? key.provider === currentProvider
@@ -2122,6 +2130,22 @@ function formatCountdown(iso, now) {
           style: STYLE.key,
           title: [key.provider, label, keyError].filter(Boolean).join(' · '),
         },
+        h('span', {
+          'data-ustc-key-indicator': isCurrent ? 'current' : 'idle',
+          'aria-hidden': 'true',
+          title: isCurrent ? (typeof currentProvider === 'string' ? `${t('currentKey')} · ${currentProvider}` : t('default')) : undefined,
+          style: {
+            width: '3px',
+            height: isCurrent ? '14px' : '4px',
+            flex: '0 0 auto',
+            alignSelf: 'center',
+            marginRight: '2px',
+            borderRadius: '2px',
+            background: keyBar,
+            transition: 'height 150ms ease, background 150ms linear',
+            ...(isCurrent ? { boxShadow: '0 0 5px hsla(' + keyHueNow + ' 80% 55% / 0.30)' } : {}),
+          },
+        }),
         h('button', {
           type: 'button',
           className: 'ustc-key-toggle',
@@ -2133,18 +2157,10 @@ function formatCountdown(iso, now) {
           style: STYLE.keyToggle,
         }, blocked ? '⊘' : '○'),
         h('span', {
-          // A short transition keeps a 0→8→0 burst from flashing.
-          style: { ...STYLE.keyLabel, color: keyColor, transition: 'color 150ms linear' },
+          style: STYLE.keyLabel,
           title: [...[key.provider, label, keyError].filter(Boolean), inflightTitle, pressureTitle].filter(Boolean).join(' · '),
         }, displayLabel),
-        isCurrent
-          ? h('span', {
-            style: STYLE.star,
-            title: typeof currentProvider === 'string'
-              ? `${t('currentKey')} · ${currentProvider}`
-              : t('default'),
-          }, '*')
-          : null,
+
         issue ? h('span', { style: STYLE.issueDot, title: issue }, '!') : null
         ),
         WINDOW_IDS.map((id) => cell(byId.get(id) || {
