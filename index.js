@@ -531,6 +531,59 @@ export function budgetHoldUntil(entry, now, fallbackMs = 60_000) {
   return latest === null ? now + fallbackMs : Math.max(now + 1_000, latest + 2_000)
 }
 
+/**
+ * 3.19.0 measured on real samples: the gateway's window usage includes temporary pre-authorisations
+ * (reservations) placed while requests are in flight and released when they settle. So the raw
+ * number rises and falls inside a window although real consumption only rises (00:00-01:47:
+ * 301 upward jumps >= 0.8 units, 152 reversed within 60s, median 1.54, max 4.24). Treating a raw
+ * spike as "exhausted" made sessions hop between keys as holds came and went.
+ *
+ * deheldUsage keeps a short trailing minimum per provider+window (reset-aware): reservations are
+ * excluded while settled usage still grows once old samples age out of the window.
+ */
+export const USAGE_SETTLE_WINDOW_MS = 90_000
+const usageTrail = new Map()
+export function deheldUsage(providerId, window, now) {
+  if (!window || typeof window.used !== 'number') return window
+  const key = String(providerId) + '|' + String(window.id)
+  let trail = usageTrail.get(key)
+  if (!trail || trail.resetAt !== window.resetAt) { trail = { resetAt: window.resetAt, samples: [] }; usageTrail.set(key, trail) }
+  trail.samples.push({ t: now, used: window.used })
+  const cutoff = now - USAGE_SETTLE_WINDOW_MS
+  while (trail.samples.length > 1 && trail.samples[0].t < cutoff) trail.samples.shift()
+  let settled = trail.samples[0].used
+  for (const sample of trail.samples) if (sample.used < settled) settled = sample.used
+  if (settled === window.used) return window
+  const limit = window.limit
+  const ratio = typeof limit === 'number' && limit > 0 ? settled / limit : window.ratio
+  return { ...window, used: settled, rawUsed: window.used, ratio }
+}
+/** Test helper: forget the trailing usage samples (e.g. between simulated providers). */
+export function forgetUsageTrail() { usageTrail.clear() }
+
+/**
+ * A 422 names the window that refused ("Key over 3h budget", "Budget has been exceeded! ...
+ * Max budget: 100.0" = the 24h key budget) or a user-level budget. The snapshot the handler holds
+ * can be one poll old (ratio still < 1) -- budgetHoldUntil(entry) would then fall back to a
+ * meaningless 60s hold and the key looked usable again while it was really spent. Prefer the
+ * reset time of the window the message names; only then fall back to the old inference.
+ */
+export function budgetHoldUntilForMessage(entry, message, now, fallbackMs = 60_000) {
+  const text = String(message || '')
+  let id = null
+  const named = /(?:Key\s+)?over\s+(3h|12h|24h)\s+budget/i.exec(text) || /\b(3h|12h|24h)\b[^.]{0,24}budget/i.exec(text)
+  if (named) id = named[1]
+  else if (/Budget has been exceeded|Max budget/i.test(text)) id = '24h'
+  if (id && entry && Array.isArray(entry.windows)) {
+    const window = entry.windows.find((w) => w && w.id === id && typeof w.resetAt === 'string')
+    if (window) {
+      const at = Date.parse(window.resetAt)
+      if (Number.isFinite(at)) return Math.max(now + 1_000, at + 2_000)
+    }
+  }
+  return budgetHoldUntil(entry, now, fallbackMs)
+}
+
 /** Remember a rate limit for one provider (never shortens an existing window). */
 /** Durable record of observed 422/429 events, so a natural one is provable later. */
 const rateLimitEvents = []
@@ -874,7 +927,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.19.0';
+const PLUGIN_VERSION = '3.20.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1103,7 +1156,7 @@ export function apply(ctx, config) {
                   const entry = poolSnapshot === null ? null
                     : (poolSnapshot.keys || []).find((row) => row && row.provider === callProvider) || null
                   const status = upstreamStatusOf(lastTurnError.error)
-                  const hold = status === 422 ? budgetHoldUntil(entry, now) : null
+                  const hold = status === 422 ? budgetHoldUntilForMessage(entry, lastTurnError.error, now) : null
                   noteRateLimit(callProvider, lastTurnError.error, now, hold)
                 }
               }
@@ -1116,7 +1169,7 @@ export function apply(ctx, config) {
               const entry = poolSnapshot === null ? null
                 : (poolSnapshot.keys || []).find((row) => row && row.provider === callProvider) || null
               const status = upstreamStatusOf(lastTurnError.error)
-              const hold = status === 422 ? budgetHoldUntil(entry, now) : null
+              const hold = status === 422 ? budgetHoldUntilForMessage(entry, lastTurnError.error, now) : null
               noteRateLimit(callProvider, lastTurnError.error, now, hold)
             }
             if (typeof session === 'string') lastTurnErrorBySession.set(session, lastTurnError)
@@ -2890,6 +2943,12 @@ async function readProvider(ctx, settings, provider, cache, force, now, defaultP
   // the body carries no window we understand, the key still works — it is the quota that is
   // unknown. Reporting it as broken would move conversations off a healthy key, so it stays
   // usable and the row says so.
+  // Reservations (pre-authorisations for in-flight requests) inflate the raw usage reading and
+  // are released on settlement; use the trailing-minimum (settled) usage for wall/blocked logic so
+  // a transient hold neither marks a healthy key exhausted nor sends conversations hopping.
+  const settledWindows = merged.windows.map((window) => deheldUsage(provider.provider, window, now))
+  const settledBlocked = settledWindows.some((window) =>
+    (window.state === 'active' || window.state === 'stale') && window.ratio !== null && window.ratio >= 1)
   const quotaKnown = Number.isFinite(merged.parsedCount) && merged.parsedCount > 0
   const quotaWarnings = quotaKnown === true ? [] : ['quota-unparsed']
   if (merged.unknownWindows > 0) quotaWarnings.push('quota-unknown-window')
@@ -2907,15 +2966,15 @@ async function readProvider(ctx, settings, provider, cache, force, now, defaultP
     enabled: provider.enabled !== false,
     stale: merged.stale,
     fetchedAt: new Date(now).toISOString(),
-    blocked: merged.blocked,
+    blocked: settledBlocked,
     error: null,
     quotaKnown,
     warnings: quotaWarnings,
     budgetScope: typeof merged.scope === 'string' ? merged.scope : null,
-    windows: merged.windows,
+    windows: settledWindows,
   };
 
-  const fresh = merged.windows.filter((window) =>
+  const fresh = settledWindows.filter((window) =>
     (window.state === 'active' || window.state === 'stale')
     && window.limit !== null
     && window.used !== null);

@@ -422,3 +422,43 @@ test('S2: blocking the key the conversation is on records reason migrate (not ne
   assert.equal(third.provider, 'ustc-b')
   assert.equal(third.reason, 'migrate', 'a moved conversation must not be recorded as a fresh allocation: ' + JSON.stringify(third))
 })
+
+test('de-held usage: a reservation spike does not mark the key exhausted', async () => {
+  const mod = await import('../index.js')
+  mod.forgetUsageTrail()
+  const w = (used) => ({ id: '3h', state: 'active', source: 'key', used, limit: 30, ratio: used / 30, resetAt: '2026-12-16T03:00:00+08:00' })
+  const t0 = 1_000_000
+  const a = mod.deheldUsage('ustc-hold-a', w(25.0), t0)
+  assert.equal(a.used, 25.0, 'first reading is the settled estimate')
+  // A request starts elsewhere on this key: the gateway pre-authorises ~4.5 units. Raw 29.5 ->
+  // would be "above the wall"; settled usage has not moved.
+  const b = mod.deheldUsage('ustc-hold-a', w(29.5), t0 + 10_000)
+  assert.equal(b.used, 25.0, 'the hold is excluded: ' + JSON.stringify(b))
+  assert.equal(b.rawUsed, 29.5)
+  assert.equal(b.ratio, 25 / 30)
+  // The request settles a little higher: the minimum still includes the pre-hold sample.
+  const c = mod.deheldUsage('ustc-hold-a', w(25.3), t0 + 20_000)
+  assert.equal(c.used, 25.0)
+  // Once the old samples age out of the 90s window, settled usage reflects the new floor.
+  const d = mod.deheldUsage('ustc-hold-a', w(26.0), t0 + 100_000)
+  assert.equal(d.used, 25.3, 'settled usage grows as old lows age out: ' + JSON.stringify(d))
+  // A new window (resetAt changes) starts a new trail.
+  const e = mod.deheldUsage('ustc-hold-a', { ...w(1.2), resetAt: '2026-12-16T06:00:00+08:00' }, t0 + 110_000)
+  assert.equal(e.used, 1.2)
+})
+
+test('a 422 names the window whose reset decides the hold (even when the snapshot lags)', async () => {
+  const mod = await import('../index.js')
+  const now = Date.parse('2026-12-16T01:12:30+08:00')
+  const entry = { provider: 'ustc-a', windows: [
+    { id: '3h', ratio: 0.9, resetAt: '2026-12-16T03:00:00+08:00' },
+    { id: '12h', ratio: 0.5, resetAt: '2026-12-16T12:00:00+08:00' },
+    { id: '24h', ratio: 0.3, resetAt: '2026-12-17T00:00:00+08:00' },
+  ] }
+  const msg3 = '422: {"message":"ExceededBudget: Key over 3h budget. Spend=$30.0000, Limit=$30.00","type":"budget_exceeded"}'
+  assert.equal(mod.budgetHoldUntilForMessage(entry, msg3, now), Date.parse('2026-12-16T03:00:00+08:00') + 2000)
+  const msg24 = '422: {"message":"Budget has been exceeded! Key=BA25232011_27863056 (sk-...41SA) Current cost: 100.0159020000001, Max budget: 100.0"}'
+  assert.equal(mod.budgetHoldUntilForMessage(entry, msg24, now), Date.parse('2026-12-17T00:00:00+08:00') + 2000)
+  // No window named and no spent window known: unchanged fallback.
+  assert.equal(mod.budgetHoldUntilForMessage(entry, '422 something', now), now + 60_000)
+})
