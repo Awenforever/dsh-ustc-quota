@@ -12,6 +12,7 @@ window.__ModuleLoader__.load({
     // with it when that plugin is installed and stays untouched when it is not.
     // The standalone pool plugin is retired; its state endpoint no longer exists.
     const POOL_ENDPOINT = '';
+    const KEY_LABEL_FONT = 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace';
 
     /** Pressure → colour for the key label only; null means "leave the theme alone". */
     function poolPressureColor(state) {
@@ -58,7 +59,7 @@ window.__ModuleLoader__.load({
     }
     /** The last snapshot any card instance painted; survives a remount. */
     let lastSnapshotBody = null
-    const CLIENT_VERSION = '3.23.0';
+    const CLIENT_VERSION = '3.24.0';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -642,7 +643,7 @@ window.__ModuleLoader__.load({
         gap: 2,
         minWidth: 0,
         position: 'relative',
-        paddingLeft: 16,
+        paddingLeft: 0,
         color: 'var(--dsw-alias-label-primary)',
         fontWeight: 650,
         fontSize: 10.5,
@@ -657,7 +658,7 @@ window.__ModuleLoader__.load({
         left: 4,
         top: '50%',
         transform: 'translateY(-50%)',
-        width: 12,
+        width: 8,
         height: 14,
         padding: 0,
         border: 'none',
@@ -670,6 +671,8 @@ window.__ModuleLoader__.load({
         flex: '0 0 auto',
       },
       keyLabel: {
+        // Monospace keeps three-letter key names (wmw / lja / flh) visually equal-width.
+        fontFamily: KEY_LABEL_FONT,
         // The provider key names the row: they must never be clipped, even when the
         // card is squeezed to the sidebar width.
         minWidth: 'max-content',
@@ -2135,7 +2138,7 @@ function formatCountdown(iso, now) {
             left: 0,
             top: '50%',
             transform: 'translateY(-50%)',
-            width: '3px',
+            width: '4px',
             height: isCurrent ? '14px' : '4px',
             borderRadius: '2px',
             background: keyBar,
@@ -2215,12 +2218,12 @@ function formatCountdown(iso, now) {
       const measuredKeyWidth = React.useMemo(() => {
         let widest = 0;
         for (const key of keys) {
-          widest = Math.max(widest, measureTextPx(keyDisplayLabel(key), 10.5, 650, fontFamily));
+          widest = Math.max(widest, measureTextPx(keyDisplayLabel(key), 10.5, 650, KEY_LABEL_FONT));
         }
         return widest > 0 ? Math.ceil(widest + 1) : 0;
-      }, [keys, fontFamily]);
+      }, [keys]);
       // Stale windows render an '≈ ' prefix, so the value column needs those chars too.
-      const keyStarPad = keys.some((key) => keyIsCurrent(key, activeProvider, defaultProvider)) ? 7 : 0;
+      const keyStarPad = 0;
       const keyDotPad = keys.some((key) => keyNeedsAttention(key)) ? 14 : 0;
       const keyColumnWidth = measuredKeyWidth > 0
         ? Math.max(estimatedKeyWidth, Math.ceil(measuredKeyWidth) + keyStarPad + keyDotPad + 10)
