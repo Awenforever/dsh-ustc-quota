@@ -519,6 +519,12 @@ test('UI 3.26.0: key colours, percent bars, pressure label colours, hint dismiss
   assert.match(host, /type: 'rate-limit'/, 'rate-limit failures logged')
   assert.match(host, /api_key:\[redacted\]/, 'rate-limit log redacts api_key')
   assert.match(host, /\/plugins\/dsh-ustc-quota\/pool\/switches/, 'switch log route')
+  assert.match(quotaSrc, /spendCounter/, 'quota parser exposes the upstream spend counter')
+  assert.match(quotaSrc, /spendBaseline/, 'derivation state tracks the daily spend baseline')
+  assert.match(host, /noteUserBudgetHit\(callProvider, lastTurnError\.error, entry, now\)/, '422 user budget error is captured from llm/stream')
+  assert.match(host, /ExceededBudget:\\s\*User=/, 'user-budget 422 is recognised')
+  assert.match(host, /key\.spendCounter - baseline\.value/, 'derived 24h prefers spend-counter delta when a baseline exists')
+  assert.match(host, /type: 'user-budget-hit'/, 'user-budget hit is logged to the shared switch log')
   assert.match(host, /trigger: record\.reason === 'deleted' \? 'cleanup' : \(record\.step === 0 \? 'inbox-claim' : 'pre-step'\)/, 'switch log records trigger')
   assert.doesNotMatch(gradBody, /inflight/, 'indicator bar no longer depends on concurrency')
   // label typography kept

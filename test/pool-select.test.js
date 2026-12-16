@@ -549,3 +549,12 @@ test('RPM relief refuses hot-to-hot chasing and cannot bounce back within cooldo
   const returnBlocked = nextSelectionFor({ provider: 'ustc-b', model: 'm' }, swapped, 'sess-rpm-cool', { allowed, now: now + 90_000 })
   assert.equal(returnBlocked.changed, false, 'must not rpm-migrate straight back to the key just left: ' + JSON.stringify(returnBlocked))
 })
+
+test('a user-level ExceededBudget 422 holds the key until the 24h window resets, not a 60s guess', async () => {
+  const mod = await import('../index.js')
+  const now = 20_000_000
+  const reset = '2026-12-17T00:00:00+08:00'
+  const entry = { provider: 'ustc-lja', windows: [{ id: '24h', state: 'active', source: 'derived', used: 94.3, limit: 100, ratio: 0.943, resetAt: reset }] }
+  const msg = '422: {"message":"ExceededBudget: User=e3456984-a538-4470-ab85-fa6a85633496 over budget. Spend=100.0, Budget=100.0","type":"budget_exceeded","param":null,"code":"422"}'
+  assert.equal(mod.budgetHoldUntilForMessage(entry, msg, now), Date.parse(reset) + 2_000)
+})

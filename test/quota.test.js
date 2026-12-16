@@ -570,3 +570,30 @@ test('mergeQuota exposes platform request-rate limits rpm_limit and max_parallel
   assert.equal(absent.rpmLimit, null)
   assert.equal(absent.maxParallelRequests, null)
 })
+
+test('derived 24h: spend-counter baseline is captured at a real day rollover, kept at noon, never seeded mid-day', () => {
+  const w = (id, used, resetAt, state = 'active') => ({ id, state, source: 'key', used, limit: id === '12h' ? 70 : 100, ratio: used === null ? null : used / 100, resetAt })
+  const afternoon = nextDerivationState({ endIso: '2026-12-16T12:00:00+08:00', used: 34.11, morning: { day: '2026-12-16', value: 20 }, spendBaseline: null }, [w('12h', 40, '2026-12-17T00:00:00+08:00'), w('24h', null, null, 'not-configured')], 2177.5)
+  assert.ok(afternoon.spendBaseline === null || afternoon.spendBaseline === undefined || afternoon.spendBaseline.day === '2026-12-16')
+  // first active reading after midnight: new morning window, day rolls -> baseline captured
+  const afterMidnight = nextDerivationState(afternoon, [w('12h', 0.2, '2026-12-17T12:00:00+08:00')], 2200.0)
+  assert.deepEqual(afterMidnight.spendBaseline, { day: '2026-12-17', value: 2200.0 })
+  assert.equal(afterMidnight.morning, null)
+  // noon: morning total captured, baseline kept for the same day
+  const afterNoon = nextDerivationState(afterMidnight, [w('12h', 30, '2026-12-18T00:00:00+08:00')], 2280.0)
+  assert.equal(afterNoon.spendBaseline.value, 2200.0)
+  assert.equal(afterNoon.spendBaseline.day, '2026-12-17')
+  assert.equal(afterNoon.morning.day, '2026-12-17')
+  assert.equal(afterNoon.morning.value, 0.2)
+  // next midnight: new day -> new baseline
+  const nextMidnight = nextDerivationState(afterNoon, [w('12h', 0.1, '2026-12-18T12:00:00+08:00')], 2310.0)
+  assert.deepEqual(nextMidnight.spendBaseline, { day: '2026-12-18', value: 2310.0 })
+  // a first run that starts at 19:00 must NOT seed a baseline from mid-day spend
+  const midDayStart = nextDerivationState(null, [w('12h', 40, '2026-12-17T00:00:00+08:00')], 2177.5)
+  assert.ok(midDayStart.spendBaseline === null || midDayStart.spendBaseline === undefined)
+  const merged = mergeQuota({
+    keyInfo: { spend: 2178.2, rpm_limit: 20, max_parallel_requests: 20, metadata: { platform_budget_scope: 'user' }, budget_limits: [{ budget_duration: '3h', max_budget: 30, reset_at: '2026-12-16T21:00:00+08:00' }, { budget_duration: '12h', max_budget: 70, reset_at: '2026-12-17T00:00:00+08:00' }], budget_limits_usage: { '3h': { current_spend: 3 }, '12h': { current_spend: 40 } } },
+    userInfo: null, now: Date.parse('2026-12-16T19:55:00+08:00'),
+  })
+  assert.equal(merged.spendCounter, 2178.2)
+})

@@ -62,7 +62,7 @@ window.__ModuleLoader__.load({
     }
     /** The last snapshot any card instance painted; survives a remount. */
     let lastSnapshotBody = null
-    const CLIENT_VERSION = '3.27.1';
+    const CLIENT_VERSION = '3.28.0';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -2177,9 +2177,9 @@ function formatCountdown(iso, now) {
         const unavailable = blocked === true || key.rateLimited === true || keyError !== null || limited === true;
         const issue = blocked === true
           ? t('keyBlocked')
-          : (key.rateLimited === true
-            ? t('rateLimited')
-            : (keyError || (limited ? t('limited') : null)));
+          : (limited === true
+            ? t('limited')
+            : (key.rateLimited === true ? t('rateLimited') : keyError));
         const quotaNote = key.quotaKnown === false ? t('quotaUnknown') : null;
         const poolState = typeof pressureOf === 'function' ? pressureOf(key.provider) : null;
         const pressureColor = poolPressureColor(poolState);

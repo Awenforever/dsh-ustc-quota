@@ -621,6 +621,7 @@ export function budgetHoldUntilForMessage(entry, message, now, fallbackMs = 60_0
   let id = null
   const named = /(?:Key\s+)?over\s+(3h|12h|24h)\s+budget/i.exec(text) || /\b(3h|12h|24h)\b[^.]{0,24}budget/i.exec(text)
   if (named) id = named[1]
+  else if (/ExceededBudget:\s*User=|User=\S+\s+over budget/i.test(text)) id = '24h'
   else if (/Budget has been exceeded|Max budget/i.test(text)) id = '24h'
   if (id && entry && Array.isArray(entry.windows)) {
     const window = entry.windows.find((w) => w && w.id === id && typeof w.resetAt === 'string')
@@ -647,6 +648,39 @@ function noteRateLimit(providerId, message, now, explicitUntil = null) {
   const until = Number.isFinite(explicitUntil) ? explicitUntil : parseRateLimitReset(message, now)
   const current = rateLimitedUntil.get(providerId) ?? 0
   if (until > current) rateLimitedUntil.set(providerId, until)
+}
+
+/**
+ * Observed "ExceededBudget: User=<id> over budget. Spend=100.0, Budget=100.0": the user-scoped 24h
+ * budget is spent even though our derived 24h estimate may still be below the limit. Remember the
+ * platform's own numbers until the derived window resets (next local midnight) so the snapshot
+ * shows 100/100 blocked and selection avoids the key.
+ */
+const userBudgetHits = new Map()
+function noteUserBudgetHit(providerId, errorText, entry, now) {
+  if (typeof providerId !== 'string' || providerId === '') return
+  const text = String(errorText || '')
+  if (!/ExceededBudget:\s*User=/.test(text) || !/over budget/i.test(text)) return
+  const m = /Spend=([0-9]+(?:\.[0-9]+)?),\s*Budget=([0-9]+(?:\.[0-9]+)?)/.exec(text)
+  const spend = m ? Number(m[1]) : null
+  const budget = m ? Number(m[2]) : null
+  const w24 = entry && Array.isArray(entry.windows) ? entry.windows.find((w) => w && w.id === '24h') : null
+  let until = null
+  if (w24 && typeof w24.resetAt === 'string') {
+    const at = Date.parse(w24.resetAt)
+    if (Number.isFinite(at) && at > now) until = at + 2_000
+  }
+  if (until === null) {
+    try {
+      const d = new Date(now)
+      until = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1, 0, 0, 2).getTime()
+    } catch { until = now + 3_600_000 }
+  }
+  userBudgetHits.set(providerId, { until, spend, budget, at: now })
+  appendSwitchLog({
+    type: 'user-budget-hit', at: now, iso: new Date(now).toISOString(), provider: providerId,
+    spend, budget, until, message: safeLogText(text),
+  })
 }
 
 function logRateLimitFailure(providerId, sessionId, errorText, now) {
@@ -1054,7 +1088,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.27.1';
+const PLUGIN_VERSION = '3.28.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1317,6 +1351,7 @@ export function apply(ctx, config) {
                   const hold = status === 422 ? budgetHoldUntilForMessage(entry, lastTurnError.error, now) : null
                   noteRateLimit(callProvider, lastTurnError.error, now, hold)
                   logRateLimitFailure(callProvider, session, lastTurnError.error, now)
+                  noteUserBudgetHit(callProvider, lastTurnError.error, entry, now)
                 }
               }
               yield chunk
@@ -1331,6 +1366,7 @@ export function apply(ctx, config) {
               const hold = status === 422 ? budgetHoldUntilForMessage(entry, lastTurnError.error, now) : null
               noteRateLimit(callProvider, lastTurnError.error, now, hold)
               logRateLimitFailure(callProvider, session, lastTurnError.error, now)
+              noteUserBudgetHit(callProvider, lastTurnError.error, entry, now)
             }
             if (typeof session === 'string') lastTurnErrorBySession.set(session, lastTurnError)
             throw error
@@ -2874,15 +2910,17 @@ export function createReader(ctx, settings, poolKeySource = null) {
       keys = keys.map((key) => {
         if (key.budgetScope !== 'user') return key
         const prev = state[key.provider] || null
-        const next = nextDerivationState(prev, key.windows)
+        const next = nextDerivationState(prev, key.windows, typeof key.spendCounter === 'number' ? key.spendCounter : null)
         if (next !== null) {
           const prevMorning = prev && prev.morning ? prev.morning.day + ':' + prev.morning.value : null
           const nextMorning = next.morning ? next.morning.day + ':' + next.morning.value : null
-          if (prev === null || next.endIso !== prev.endIso || next.used !== prev.used || nextMorning !== prevMorning) {
+          const prevBaseline = prev && prev.spendBaseline ? prev.spendBaseline.day + ':' + prev.spendBaseline.value : null
+          const nextBaseline = next.spendBaseline ? next.spendBaseline.day + ':' + next.spendBaseline.value : null
+          if (prev === null || next.endIso !== prev.endIso || next.used !== prev.used || nextMorning !== prevMorning || nextBaseline !== prevBaseline) {
             state[key.provider] = next
             dirty = true
           }
-          if (prev === null || next.endIso !== prev.endIso || nextMorning !== prevMorning) boundaryChanged = true
+          if (prev === null || next.endIso !== prev.endIso || nextMorning !== prevMorning || nextBaseline !== prevBaseline) boundaryChanged = true
         }
         const current = state[key.provider] || prev
         const w24 = Array.isArray(key.windows) ? key.windows.find((w) => w && w.id === '24h') : null
@@ -2890,6 +2928,16 @@ export function createReader(ctx, settings, poolKeySource = null) {
         // always be replaced by the derived reading, even while a 3h/12h window is resetting.
         if (w24 && (w24.state === 'not-configured' || (w24.state === 'resetting' && w24.source == null))) {
           const derived = derived24Used(current, key.windows)
+          if (derived !== null) {
+            // Preferred reading once a midnight baseline exists: delta of the upstream spend counter
+            // (the same counter the platform budget enforces). The old M + 12h formula is kept only
+            // as a fallback for a day whose midnight baseline was never observed (first run/mid-day start).
+            const baseline = current && current.spendBaseline
+            if (baseline && typeof baseline.value === 'number' && typeof key.spendCounter === 'number' && Number.isFinite(key.spendCounter)) {
+              const delta = key.spendCounter - baseline.value
+              if (Number.isFinite(delta) && delta >= 0) derived.used = delta
+            }
+          }
           if (derived !== null && known24Limit > 0) {
             const ratio = derived.used / known24Limit
             return {
@@ -2906,6 +2954,25 @@ export function createReader(ctx, settings, poolKeySource = null) {
       })
       if (dirty) saveDeriveState(boundaryChanged)
     }
+    // A platform 422 "ExceededBudget: User=... Spend=100.0, Budget=100.0" proves the user-scoped
+    // 24h budget is spent even if our derived reading still shows 9x%. Override the 24h window
+    // with the platform's numbers and mark the key blocked until that window resets.
+    keys = keys.map((key) => {
+      if (!key || typeof key.provider !== 'string') return key
+      const hit = userBudgetHits.get(key.provider)
+      if (!hit) return key
+      if (now >= hit.until) { userBudgetHits.delete(key.provider); return key }
+      if (!Array.isArray(key.windows)) return key
+      let touched = false
+      const windows = key.windows.map((w) => {
+        if (!w || w.id !== '24h') return w
+        touched = true
+        const limit = typeof w.limit === 'number' && w.limit > 0 ? w.limit : hit.budget
+        const used = Math.max(typeof w.used === 'number' ? w.used : 0, typeof hit.spend === 'number' ? hit.spend : 0, typeof limit === 'number' ? limit : 0)
+        return { ...w, state: 'active', used, ...(typeof limit === 'number' && limit > 0 ? { limit, ratio: used / limit } : { ratio: 1 }) }
+      })
+      return touched ? { ...key, blocked: true, windows } : key
+    })
     appendQuotaSample(now, keys);
 
     const anyResetting = keys.some((key) =>
@@ -3176,6 +3243,8 @@ async function readProvider(ctx, settings, provider, cache, force, now, defaultP
     // Platform limits from key/info: rpm_limit and max_parallel_requests.
     rpmLimit: typeof merged.rpmLimit === 'number' ? merged.rpmLimit : null,
     maxParallelRequests: typeof merged.maxParallelRequests === 'number' ? merged.maxParallelRequests : null,
+    // Upstream spend counter (daily for key-scoped 24h budgets, cumulative for user-scoped keys).
+    spendCounter: typeof merged.spendCounter === 'number' ? merged.spendCounter : null,
     windows: settledWindows,
   };
 

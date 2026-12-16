@@ -163,10 +163,15 @@ export function parseKeyInfo(info, now = Date.now()) {
 
   const rpmLimit = numeric(source.rpm_limit);
   const maxParallelRequests = numeric(source.max_parallel_requests);
+  const spendCounter = numeric(source.spend);
   return {
     windows, blocked, scope,
     rpmLimit: rpmLimit !== null && rpmLimit > 0 ? rpmLimit : null,
     maxParallelRequests: maxParallelRequests !== null && maxParallelRequests > 0 ? maxParallelRequests : null,
+    // Upstream spend counter. For key-scoped 24h budgets it resets at the daily boundary (already
+    // exposed as the 24h window); for user-scoped keys it is cumulative and its delta since the
+    // daily boundary is the only trustworthy 24h usage (the 12h budget_limits counter drifts from it).
+    spendCounter,
   };
 }
 
@@ -425,6 +430,7 @@ export function mergeQuota({ keyInfo, userInfo, lastKnown, now = Date.now() } = 
     // against the platform's own definitions instead of a hard-coded number of streams.
     rpmLimit: parsed.rpmLimit === undefined ? null : parsed.rpmLimit,
     maxParallelRequests: parsed.maxParallelRequests === undefined ? null : parsed.maxParallelRequests,
+    spendCounter: parsed.spendCounter === undefined ? null : parsed.spendCounter,
   };
 }
 
@@ -466,17 +472,33 @@ export function twelveHalf(windows) {
  * observing the roll at midnight starts a new day (M unknown until the next noon).
  * @param {{ endIso?: string, used?: number|null, morning?: { day: string, value: number } | null } | null} prev
  */
-export function nextDerivationState(prev, windows) {
+export function nextDerivationState(prev, windows, spendCounter = null) {
   const w = (Array.isArray(windows) ? windows : []).find((x) => x && x.id === '12h')
   if (!w || w.used === null || typeof w.resetAt !== 'string') return prev || null
   const endIso = w.resetAt
+  const hour = wallHour(endIso)
+  // Local calendar day the 12h window belongs to: morning window resets at 12:00 same day,
+  // afternoon window resets at 00:00 the next day.
+  const day = hour === 0 ? wallDay(endIso, -1) : wallDay(endIso, 0)
   let morning = prev && prev.morning ? prev.morning : null
+  let spendBaseline = prev && prev.spendBaseline ? prev.spendBaseline : null
   if (prev && typeof prev.endIso === 'string' && prev.endIso !== endIso && prev.used !== null) {
     const prevHour = wallHour(prev.endIso)
     if (prevHour === 12) morning = { day: wallDay(prev.endIso, 0), value: prev.used }
     else if (prevHour === 0) morning = null
   }
-  return { endIso, used: w.used, morning }
+  // Daily reset of the upstream cumulative spend counter: capture its value when a real day
+  // rollover is observed (never seed a baseline mid-day: delta since mid-day would understate).
+  const prevDay = prev && typeof prev.endIso === 'string'
+    ? (wallHour(prev.endIso) === 0 ? wallDay(prev.endIso, -1) : wallDay(prev.endIso, 0))
+    : null
+  if (typeof spendCounter === 'number' && Number.isFinite(spendCounter)) {
+    if (prevDay !== null && prevDay !== day) spendBaseline = { day, value: spendCounter }
+    else if (spendBaseline === null || spendBaseline.day !== day) spendBaseline = null
+  } else if (spendBaseline !== null && spendBaseline.day !== day) {
+    spendBaseline = null
+  }
+  return { endIso, used: w.used, morning, spendBaseline }
 }
 
 /**
