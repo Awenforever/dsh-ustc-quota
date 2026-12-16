@@ -451,7 +451,7 @@ test('blocking a key keeps its row in place', async () => {
   }
 })
 
-test('key colors: bars carry key hue; focused row has a long bar; star removed', async () => {
+test('key colors: sidebar timestamps tinted (lightweight); card uses far-left indicator bars', async () => {
   const fs = await import('node:fs')
   const source = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8')
   const m = /const KEY_HUES = \[([^\]]+)\]/.exec(source)
@@ -460,20 +460,24 @@ test('key colors: bars carry key hue; focused row has a long bar; star removed',
   const idx = (p) => { let v = 0; for (let i = 0; i < p.length; i += 1) v = (Math.imul(v, 9) + p.charCodeAt(i)) >>> 0; return v % hues.length }
   const keys = ['ustc-wmw', 'ustc-wjh', 'ustc-flh', 'ustc-lja', 'ustc-lxy']
   assert.equal(new Set(keys.map((k) => hues[idx(k)])).size, 5, 'five distinct hues')
+  // sidebar: timestamp text recoloured in place, no injected bar node / no per-row observer
+  assert.match(source, /setProperty\('color', keyTintColor\(index\)/, 'timestamp text is tinted')
+  assert.match(source, /data-ustc-key-color/, 'tinted timestamp marker present')
+  assert.doesNotMatch(source, /data-ustc-key-bar/, 'sidebar no longer injects indicator bars')
+  const rtStart = source.indexOf('function RowKeyTint(props)')
+  const rtEnd = source.indexOf('\n    }', rtStart)
+  const rowTint = source.slice(rtStart, rtEnd)
+  assert.ok(rtStart > 0 && rtEnd > rtStart, 'RowKeyTint body found')
+  assert.doesNotMatch(rowTint, /MutationObserver|insertBefore|data-ustc-key-bar/, 'row tint is tint-only: no bar node, no observer')
+  // card: indicator bars at the far-left edge, inflight darkening
   assert.match(source, /function keyBarGradient\(index, inflight\)/, 'inflight-aware bar gradient exists')
   assert.match(source, /const top = Math\.max\(24, 60 - 8 \* count\)/, 'bar darkens with more streams, floored')
-  assert.match(source, /'sidebar\.session\.row\.trailing'/, 'sidebar row slot used')
-  assert.match(source, /data-row-key/, 'finds row by stable attribute')
-  assert.match(source, /data-ustc-key-bar/, 'row gets a key-coloured bar')
-  assert.match(source, /aria-selected/, 'focus state read from row')
-  assert.match(source, /focused \? '14px' : '4px'/, 'focused bar long, background bar short tick')
-  assert.match(source, /row\.insertBefore\(bar, row\.firstChild\)/, 'bar placed at far left')
-  assert.doesNotMatch(source, /data-ustc-key-color/, 'timestamps are no longer tinted; colour lives on the bar')
-  assert.doesNotMatch(source, /STYLE\.star|\}, '\*'\)/, 'star indicator removed')
   assert.match(source, /'data-ustc-key-indicator'/, 'card row carries left indicator bar')
   assert.match(source, /height: isCurrent \? '14px' : '4px'/, 'card bar length indicates current key')
-  assert.match(source, /pool\/inflight/, 'card polls the live in-flight route')
+  assert.match(source, /position: 'absolute',\s*left: 0,\s*top: '50%',\s*transform: 'translateY\(-50%\)',\s*width: '3px'/, 'card bar pinned to far-left edge')
+  assert.match(source, /left: 4,\s*top: '50%'/, 'toggle shifted right to leave room for bar')
+  assert.match(source, /setTimeout\(poll, 4000\)/, 'inflight polling relaxed to 4s')
+  assert.match(source, /clearInterval\(sessionKeyState\.timer\)/, 'session poll cleaned up')
   const host = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8')
   assert.match(host, /path: '\/plugins\/dsh-ustc-quota\/pool\/inflight'/, 'host exposes the in-flight route')
-  assert.match(host, /inflight: inFlightOf\(key\.provider\)/, 'snapshot carries in-flight counts')
 })

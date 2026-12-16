@@ -58,7 +58,7 @@ window.__ModuleLoader__.load({
     }
     /** The last snapshot any card instance painted; survives a remount. */
     let lastSnapshotBody = null
-    const CLIENT_VERSION = '3.22.0';
+    const CLIENT_VERSION = '3.23.0';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -652,11 +652,12 @@ window.__ModuleLoader__.load({
         alignItems: 'center',
         justifyContent: 'center',
         // Absolute inside the key cell: identical x on every row, whatever the label is.
+        // Left 4px leaves x=0..3px for the key indicator bar at the card's far-left edge.
         position: 'absolute',
-        left: 0,
+        left: 4,
         top: '50%',
         transform: 'translateY(-50%)',
-        width: 14,
+        width: 12,
         height: 14,
         padding: 0,
         border: 'none',
@@ -1334,7 +1335,7 @@ function formatCountdown(iso, now) {
       sessionKeyState.listeners.add(listener);
       if (sessionKeyState.timer === null) {
         void refreshSessionKeys();
-        sessionKeyState.timer = setInterval(() => { void refreshSessionKeys(); }, 5000);
+        sessionKeyState.timer = setInterval(() => { void refreshSessionKeys(); }, 15000);
       }
       return () => {
         sessionKeyState.listeners.delete(listener);
@@ -1356,37 +1357,29 @@ function formatCountdown(iso, now) {
         const off = subscribeSessionKeys(sync);
         return () => { stopped = true; off(); };
       }, [sessionId]);
-      // Put a vertical indicator bar at the far left of the row. Its colour is the key's hue;
-      // the focused conversation (aria-selected=true) gets a tall bar, background ones a short tick.
+      // Lightweight: only recolour the row's existing time span. No extra DOM node, no
+      // per-row observer/transition — the earlier left-bar version was heavier and is replaced.
       React.useLayoutEffect(() => {
         const marker = markerRef.current;
         if (!marker || typeof provider !== 'string') return undefined;
         const index = keyPaletteIndex(provider);
         const row = typeof marker.closest === 'function' ? marker.closest('[data-row-key]') : null;
         if (!row) return undefined;
-        const previousPosition = row.style.getPropertyValue('position');
-        if (!previousPosition) row.style.setProperty('position', 'relative');
-        const bar = document.createElement('span');
-        bar.setAttribute('data-ustc-key-bar', provider.replace(/^ustc-/, ''));
-        bar.setAttribute('aria-hidden', 'true');
-        bar.style.cssText = 'position:absolute;left:3px;top:50%;transform:translateY(-50%);width:3px;border-radius:2px;pointer-events:none;transition:height 150ms ease,box-shadow 150ms ease;';
-        const paint = () => {
-          const focused = row.getAttribute('aria-selected') === 'true';
-          bar.style.height = focused ? '14px' : '4px';
-          bar.style.background = keyBarGradient(index, 0);
-          bar.style.boxShadow = focused ? '0 0 6px hsla(' + keyHue(index) + ' 80% 55% / 0.35)' : 'none';
-        };
-        paint();
-        row.insertBefore(bar, row.firstChild);
-        let observer = null;
-        if (typeof MutationObserver !== 'undefined') {
-          observer = new MutationObserver(paint);
-          observer.observe(row, { attributes: true, attributeFilter: ['aria-selected'] });
+        let time = null;
+        const relTime = /^(刚刚|now|\d+\s*(秒|分钟|小时|天|个月|年|s|sec|min|m|h|d|mo|y)(\s*ago)?|\d+\s*(秒|分钟|小时|天)前)$/i;
+        for (const span of Array.from(row.querySelectorAll('span'))) {
+          if (span === marker || span.hasAttribute('data-ustc-row-tint') || span.childElementCount !== 0) continue;
+          const text = (span.textContent || '').trim();
+          if (text.length > 0 && text.length <= 14 && relTime.test(text)) { time = span; break; }
         }
+        if (!time) return undefined;
+        const previous = time.style.getPropertyValue('color');
+        const priority = time.style.getPropertyPriority('color');
+        time.style.setProperty('color', keyTintColor(index), 'important');
+        time.setAttribute('data-ustc-key-color', provider.replace(/^ustc-/, ''));
         return () => {
-          if (observer) observer.disconnect();
-          if (bar.parentNode !== null) bar.parentNode.removeChild(bar);
-          if (!previousPosition) row.style.removeProperty('position');
+          if (previous) time.style.setProperty('color', previous, priority); else time.style.removeProperty('color');
+          time.removeAttribute('data-ustc-key-color');
         };
       }, [provider, sessionId]);
       return h('span', { ref: markerRef, 'data-ustc-row-tint': provider || '', style: { display: 'none' } });
@@ -1477,10 +1470,13 @@ function formatCountdown(iso, now) {
             const response = await fetch(url.pathname, { cache: 'no-store' });
             if (response && response.ok) {
               const body = await response.json();
-              if (!stopped && body && body.keys && typeof body.keys === 'object') setInflightNow(body.keys);
+              if (!stopped && body && body.keys && typeof body.keys === 'object') {
+                const next = body.keys;
+                setInflightNow((prev) => JSON.stringify(prev) === JSON.stringify(next) ? prev : next);
+              }
             }
           } catch { /* keep the last reading */ }
-          if (!stopped) timer = setTimeout(poll, 2500);
+          if (!stopped) timer = setTimeout(poll, 4000);
         };
         void poll();
         return () => { stopped = true; if (timer) clearTimeout(timer); };
@@ -2135,11 +2131,12 @@ function formatCountdown(iso, now) {
           'aria-hidden': 'true',
           title: isCurrent ? (typeof currentProvider === 'string' ? `${t('currentKey')} · ${currentProvider}` : t('default')) : undefined,
           style: {
+            position: 'absolute',
+            left: 0,
+            top: '50%',
+            transform: 'translateY(-50%)',
             width: '3px',
             height: isCurrent ? '14px' : '4px',
-            flex: '0 0 auto',
-            alignSelf: 'center',
-            marginRight: '2px',
             borderRadius: '2px',
             background: keyBar,
             transition: 'height 150ms ease, background 150ms linear',
