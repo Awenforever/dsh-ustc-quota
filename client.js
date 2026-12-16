@@ -61,7 +61,7 @@ window.__ModuleLoader__.load({
     }
     /** The last snapshot any card instance painted; survives a remount. */
     let lastSnapshotBody = null
-    const CLIENT_VERSION = '3.25.2';
+    const CLIENT_VERSION = '3.25.3';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -2141,7 +2141,9 @@ function formatCountdown(iso, now) {
           title: isCurrent ? (typeof currentProvider === 'string' ? `${t('currentKey')} · ${currentProvider}` : t('default')) : undefined,
           style: {
             position: 'absolute',
-            left: 0,
+            // The card surface has 1px border + 9px left padding; -8px puts the bar flush
+            // inside the surface border instead of leaving that gutter empty.
+            left: '-8px',
             top: '50%',
             transform: 'translateY(-50%)',
             width: '4px',
