@@ -62,7 +62,7 @@ window.__ModuleLoader__.load({
     }
     /** The last snapshot any card instance painted; survives a remount. */
     let lastSnapshotBody = null
-    const CLIENT_VERSION = '3.28.0';
+    const CLIENT_VERSION = '3.28.1';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -595,8 +595,10 @@ window.__ModuleLoader__.load({
         alignItems: 'center',
         minWidth: 0,
         position: 'relative',
-        paddingTop: 6,
-        paddingBottom: 2,
+        // Symmetric padding keeps the row content's vertical centre on the row's border-box centre,
+        // which is where the absolutely positioned indicator bar (top:50%) is centred.
+        paddingTop: 4,
+        paddingBottom: 4,
       },
       legendCell: {
         minWidth: 0,

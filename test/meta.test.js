@@ -471,7 +471,7 @@ test('UI 3.26.0: key colours, percent bars, pressure label colours, hint dismiss
   // card: bar is static key-hue gradient, positioned as a percentage, placed at row level
   assert.match(source, /function keyBarGradient\(index\) \{/, 'bar gradient is static in key hue')
   assert.match(source, /left: '-1\.6%',/, 'bar inset is a percentage of the row/card width')
-  assert.match(source, /minWidth: 0,\n        position: 'relative',\n        paddingTop: 6,/, 'key row is the positioning context')
+  assert.match(source, /minWidth: 0,\n        position: 'relative',[\s\S]{0,260}paddingTop: 4,/, 'key row is the positioning context')
   const krStart = source.indexOf('function keyRow(key, index, currentProvider, pressureOf)')
   const barAt = source.indexOf("'data-ustc-key-indicator'", krStart)
   const cellAt = source.indexOf("style: STYLE.key,", krStart)
