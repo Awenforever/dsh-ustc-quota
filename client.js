@@ -61,7 +61,7 @@ window.__ModuleLoader__.load({
     }
     /** The last snapshot any card instance painted; survives a remount. */
     let lastSnapshotBody = null
-    const CLIENT_VERSION = '3.25.5';
+    const CLIENT_VERSION = '3.25.6';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -2126,7 +2126,7 @@ function formatCountdown(iso, now) {
           key: key.provider,
           className: blocked ? 'ustc-key-row ustc-key-blocked' : 'ustc-key-row',
           style: {
-            ...(index > 0 ? { ...STYLE.keyRow, borderTop: '1px solid var(--dsw-alias-border-l1)' } : STYLE.keyRow),
+            ...STYLE.keyRow,
             // A blocked key stays readable but visibly out of service.
             ...(blocked ? { opacity: 0.45 } : {}),
           },
@@ -2141,9 +2141,9 @@ function formatCountdown(iso, now) {
           title: isCurrent ? (typeof currentProvider === 'string' ? `${t('currentKey')} · ${currentProvider}` : t('default')) : undefined,
           style: {
             position: 'absolute',
-            // The card surface has 1px border + 9px left padding; -5px leaves a small breathing gap
+            // The card surface has 1px border + 9px left padding; -4px leaves a small breathing gap
             // inside the surface border.
-            left: '-5px',
+            left: '-4px',
             top: '50%',
             transform: 'translateY(-50%)',
             width: '4px',
