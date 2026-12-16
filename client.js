@@ -3,6 +3,8 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react');
     const h = React.createElement;
+    let ReactDOM = null;
+    try { ReactDOM = require('react-dom'); } catch { ReactDOM = null; }
     const NS = 'dsh-ustc-quota';
     const SLOT = 'sidebar.footer.action';
     const SESSION_SLOT = 'conversation.composer.dock';
@@ -59,7 +61,7 @@ window.__ModuleLoader__.load({
     }
     /** The last snapshot any card instance painted; survives a remount. */
     let lastSnapshotBody = null
-    const CLIENT_VERSION = '3.24.0';
+    const CLIENT_VERSION = '3.25.0';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -2139,7 +2141,7 @@ function formatCountdown(iso, now) {
             top: '50%',
             transform: 'translateY(-50%)',
             width: '4px',
-            height: isCurrent ? '14px' : '4px',
+            height: isCurrent ? '16px' : '8px',
             borderRadius: '2px',
             background: keyBar,
             transition: 'height 150ms ease, background 150ms linear',
@@ -2624,19 +2626,63 @@ function formatCountdown(iso, now) {
     // loads after a DSH restart), the card must still be reachable. This legacy
     // seat renders nothing once the dock is present, so the card never appears
     // twice.
+    // 3.25.0 fallback contract shared with dsh-loci / dsh-codex-advisor:
+    // when no [data-dsh-panel-dock] exists, cards live in one vertical stack at the bottom of
+    // the left sidebar, above the user footer: [data-dsh-card-stack] (whoever is first creates it).
+    function ensureCardStack() {
+      if (typeof document === 'undefined') return null;
+      const existing = document.querySelector('[data-dsh-card-stack]');
+      if (existing) return existing;
+      const slot = document.querySelector('[data-slot="sidebar.footer.action"]');
+      let area = null;
+      if (slot && slot.parentElement) {
+        const actions = slot.parentElement;
+        const parent = actions.parentElement;
+        area = parent && parent.children && parent.children.length >= 2 ? parent : actions;
+      }
+      if (!area) return null;
+      const stack = document.createElement('div');
+      stack.setAttribute('data-dsh-card-stack', 'sidebar-footer-stack');
+      stack.style.cssText = 'display:flex;flex-direction:column;gap:8px;width:100%;min-width:0;box-sizing:border-box;';
+      if (area.children && area.children.length >= 2) area.insertBefore(stack, area.lastElementChild);
+      else area.appendChild(stack);
+      return stack;
+    }
+
     function QuotaFallback(props) {
       // One predicate: draw the native fallback unless the dock HOLDS this card. A dock that is
       // reloading exists without any registration for a moment; testing only the global left
       // neither surface drawing the card (panel-dock README, "Fallback and discovery contract").
       const docked = usePanelDockHolds();
+      const [stackEl, setStackEl] = React.useState(null);
+      React.useEffect(() => {
+        if (docked) { setStackEl(null); return undefined; }
+        let stopped = false;
+        const sync = () => {
+          if (stopped) return;
+          try {
+            // A present dock (even if it does not hold us yet) keeps the legacy inline fallback.
+            if (document.querySelector('[data-dsh-panel-dock]')) { setStackEl(null); return; }
+            const el = ensureCardStack();
+            setStackEl((prev) => (el && el.isConnected ? el : null));
+          } catch { setStackEl(null); }
+        };
+        sync();
+        const timer = setInterval(sync, 1500);
+        return () => { stopped = true; clearInterval(timer); };
+      }, [docked]);
       if (docked) return null;
       const t = typeof props.t === 'function' ? props.t : fallbackT;
-      return h(QuotaStrip, Object.assign({}, props, {
+      const inStack = Boolean(stackEl && ReactDOM && typeof ReactDOM.createPortal === 'function');
+      const strip = h(QuotaStrip, Object.assign({}, props, {
         t,
         placement: 'left',
         visible: true,
-        style: { flex: '0 0 100%', width: '100%', minWidth: 0, margin: '0 0 6px' },
+        style: inStack
+          ? { width: '100%', minWidth: 0, margin: 0, order: 30 }
+          : { flex: '0 0 100%', width: '100%', minWidth: 0, margin: '0 0 6px' },
       }));
+      return inStack ? ReactDOM.createPortal(strip, stackEl) : strip;
     }
 
     // The card is a panel-dock panel: the dock owns geometry and remembers which
