@@ -58,7 +58,7 @@ window.__ModuleLoader__.load({
     }
     /** The last snapshot any card instance painted; survives a remount. */
     let lastSnapshotBody = null
-    const CLIENT_VERSION = '3.20.0';
+    const CLIENT_VERSION = '3.21.0';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -323,6 +323,7 @@ window.__ModuleLoader__.load({
       dockDialogManual: '手动安装：设置 → 插件 → 安装 bundle → dsh-panel-dock',
       dockDialogReadme: '查看 README',
       dockDialogClose: '关闭',
+      inflightLabel: '并发中',
       'error.no-key': '未配置密钥',
       'error.unauthorized': '额度查询被上游拒绝（401/403）',
       'error.rate-limited': '请求过于频繁',
@@ -413,6 +414,7 @@ window.__ModuleLoader__.load({
       dockDialogManual: 'Manual install: Settings → Plugins → install bundle → dsh-panel-dock',
       dockDialogReadme: 'README',
       dockDialogClose: 'Close',
+      inflightLabel: 'in flight',
       'error.no-key': 'No API key configured',
       'error.unauthorized': 'Quota query rejected by upstream (401/403)',
       'error.rate-limited': 'Rate limited',
@@ -1282,6 +1284,103 @@ function formatCountdown(iso, now) {
       return holds;
     }
 
+    // ---- key colors (3.21.0): one hue per key; sidebar timestamps wear the hue of their key ----
+    const ROW_TINT_SLOT = 'sidebar.session.row.trailing';
+    // Indices 1,3,5,6,7 (the five default keys) map to green/purple/orange/teal/blue.
+    const KEY_HUES = [340, 145, 45, 275, 95, 25, 190, 222];
+    /** Same key -> same hue index on every surface and across restarts (no ordering dependency). */
+    function keyPaletteIndex(provider) {
+      let v = 0;
+      const text = String(provider || '');
+      for (let i = 0; i < text.length; i += 1) v = (Math.imul(v, 9) + text.charCodeAt(i)) >>> 0;
+      return v % KEY_HUES.length;
+    }
+    function keyHue(index) {
+      const n = KEY_HUES.length;
+      return KEY_HUES[(((index | 0) % n) + n) % n];
+    }
+    /** Card key label: key's own hue, darker as more LLM streams are in flight (never below L=16%). */
+    function keyLabelColor(index, inflight) {
+      const count = typeof inflight === 'number' && inflight > 0 ? Math.floor(inflight) : 0;
+      const lightness = Math.max(16, 50 - 8 * count);
+      return 'hsl(' + keyHue(index) + ' 68% ' + lightness + '%)';
+    }
+    function keyTintColor(index) {
+      return 'hsl(' + keyHue(index) + ' 68% 43%)';
+    }
+    const sessionKeyState = { map: {}, palette: {}, listeners: new Set(), timer: null };
+    async function refreshSessionKeys() {
+      try {
+        const url = new URL('plugins/dsh-ustc-quota/pool/sessions', document.baseURI);
+        const response = await fetch(url.pathname, { cache: 'no-store' });
+        if (!response || !response.ok) return;
+        const body = await response.json();
+        if (!body || !Array.isArray(body.sessions)) return;
+        const next = {};
+        for (const item of body.sessions) {
+          if (!item || typeof item.id !== 'string') continue;
+          const sel = item.selection;
+          const provider = sel && typeof sel.provider === 'string' ? sel.provider : (typeof sel === 'string' ? sel : null);
+          if (provider && provider.startsWith('ustc-')) next[item.id] = provider;
+        }
+        sessionKeyState.map = next;
+        sessionKeyState.palette = body.palette && typeof body.palette === 'object' ? body.palette : sessionKeyState.palette;
+        for (const listener of [...sessionKeyState.listeners]) { try { listener(); } catch { /* one row must not stop others */ } }
+      } catch { /* keep the last map */ }
+    }
+    function subscribeSessionKeys(listener) {
+      sessionKeyState.listeners.add(listener);
+      if (sessionKeyState.timer === null) {
+        void refreshSessionKeys();
+        sessionKeyState.timer = setInterval(() => { void refreshSessionKeys(); }, 5000);
+      }
+      return () => {
+        sessionKeyState.listeners.delete(listener);
+        if (sessionKeyState.listeners.size === 0 && sessionKeyState.timer !== null) { clearInterval(sessionKeyState.timer); sessionKeyState.timer = null; }
+      };
+    }
+    // Rendered by DSH in sidebar.session.row.trailing for every session row, right after the
+    // relative-time span. It stays invisible; its only job is to tint that timestamp with the
+    // colour of the key the conversation is currently on, and restore it on migration/unmount.
+    function RowKeyTint(props) {
+      const sessionId = typeof props.sessionId === 'string' ? props.sessionId : null;
+      const markerRef = React.useRef(null);
+      const [provider, setProvider] = React.useState(null);
+      React.useEffect(() => {
+        if (sessionId === null) return undefined;
+        let stopped = false;
+        const sync = () => { if (!stopped) setProvider(sessionKeyState.map[sessionId] || null); };
+        sync();
+        const off = subscribeSessionKeys(sync);
+        return () => { stopped = true; off(); };
+      }, [sessionId]);
+      React.useLayoutEffect(() => {
+        const marker = markerRef.current;
+        if (!marker || typeof provider !== 'string') return undefined;
+        const index = keyPaletteIndex(provider);
+        const row = typeof marker.closest === 'function' ? marker.closest('[data-row-key]') : null;
+        if (!row) return undefined;
+        let time = marker.previousElementSibling;
+        if (!time || !time.tagName || time.tagName.toLowerCase() !== 'span') {
+          time = null;
+          for (const span of Array.from(row.querySelectorAll('span'))) {
+            const text = (span.textContent || '').trim();
+            if (span !== marker && text.length > 0 && text.length <= 14 && /(前|ago|now|刚刚|分钟|小时|天)$/.test(text) && !span.hasAttribute('data-ustc-row-tint')) { time = span; break; }
+          }
+        }
+        if (!time) return undefined;
+        const previous = time.style.getPropertyValue('color');
+        const priority = time.style.getPropertyPriority('color');
+        time.style.setProperty('color', keyTintColor(index), 'important');
+        time.setAttribute('data-ustc-key-color', provider.replace(/^ustc-/, ''));
+        return () => {
+          if (previous) time.style.setProperty('color', previous, priority); else time.style.removeProperty('color');
+          time.removeAttribute('data-ustc-key-color');
+        };
+      }, [provider, sessionId]);
+      return h('span', { ref: markerRef, 'data-ustc-row-tint': provider || '', style: { display: 'none' } });
+    }
+
     function QuotaStrip(props) {
       // Everything the card does not consume is forwarded to its root element, so
       // the dock can tag the panel (data-panel-dock-*) without a wrapper element.
@@ -1355,6 +1454,26 @@ function formatCountdown(iso, now) {
       const rowOrder = React.useRef(new Map());
 
       const [poolKeys, setPoolKeys] = React.useState(null);
+      // Live in-flight count per provider; polled every 2.5s so the key label darkens while
+      // streams run without waiting for the quota poll.
+      const [inflightNow, setInflightNow] = React.useState({});
+      React.useEffect(() => {
+        let stopped = false;
+        let timer = 0;
+        const poll = async () => {
+          try {
+            const url = new URL('plugins/dsh-ustc-quota/pool/inflight', document.baseURI);
+            const response = await fetch(url.pathname, { cache: 'no-store' });
+            if (response && response.ok) {
+              const body = await response.json();
+              if (!stopped && body && body.keys && typeof body.keys === 'object') setInflightNow(body.keys);
+            }
+          } catch { /* keep the last reading */ }
+          if (!stopped) timer = setTimeout(poll, 2500);
+        };
+        void poll();
+        return () => { stopped = true; if (timer) clearTimeout(timer); };
+      }, []);
       const [error, setError] = React.useState(null);
       const [loading, setLoading] = React.useState(() => lastSnapshotBody === null);
       const [refreshing, setRefreshing] = React.useState(false);
@@ -1975,6 +2094,11 @@ function formatCountdown(iso, now) {
         const poolState = typeof pressureOf === 'function' ? pressureOf(key.provider) : null;
         const pressureColor = poolPressureColor(poolState);
         const pressureTitle = poolPressureTitle(poolState, t);
+        // 3.21.0: the label always wears the key's own hue; more in-flight streams = darker.
+        const live = inflightNow && typeof inflightNow === 'object' ? inflightNow[key.provider] : null;
+        const inflightCount = live && typeof live.inflight === 'number' ? live.inflight : (typeof key.inflight === 'number' ? key.inflight : 0);
+        const keyColor = keyLabelColor(keyPaletteIndex(key.provider), inflightCount);
+        const inflightTitle = inflightCount > 0 ? t('inflightLabel') + ' ' + inflightCount : null;
         const isCurrent = typeof currentProvider === 'string'
           ? key.provider === currentProvider
           : key.default || key.provider === defaultProvider;
@@ -2005,11 +2129,9 @@ function formatCountdown(iso, now) {
           style: STYLE.keyToggle,
         }, blocked ? '⊘' : '○'),
         h('span', {
-          style: pressureColor === null
-            ? STYLE.keyLabel
-            // A short transition keeps a 0→8→0 burst from flashing.
-            : { ...STYLE.keyLabel, color: pressureColor, transition: 'color 150ms linear' },
-          title: [...[key.provider, label, keyError].filter(Boolean), pressureTitle].filter(Boolean).join(' · '),
+          // A short transition keeps a 0→8→0 burst from flashing.
+          style: { ...STYLE.keyLabel, color: keyColor, transition: 'color 150ms linear' },
+          title: [...[key.provider, label, keyError].filter(Boolean), inflightTitle, pressureTitle].filter(Boolean).join(' · '),
         }, displayLabel),
         isCurrent
           ? h('span', {
@@ -2519,6 +2641,11 @@ function formatCountdown(iso, now) {
           id: SESSION_PROBE_ID,
           order: -1000,
         }, SessionProbe));
+        ctx.slots.inject(ROW_TINT_SLOT, () => ctx.slots.register({
+          name: ROW_TINT_SLOT,
+          id: 'ustc-key-tint',
+          order: 0,
+        }, RowKeyTint));
         ctx.slots.inject(SLOT, () => ctx.slots.register({
           name: SLOT,
           id: 'ustc-quota',

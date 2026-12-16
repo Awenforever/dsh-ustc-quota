@@ -450,3 +450,25 @@ test('blocking a key keeps its row in place', async () => {
     globalThis.fetch = realFetch
   }
 })
+
+test('key colors: deterministic palette + in-flight darkening + sidebar tint slot', async () => {
+  const source = (await import('node:fs')).readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+  // same five keys must map to five distinct hues regardless of provider ordering
+  const m = /const KEY_HUES = \[([^\]]+)\]/.exec(source)
+  assert.ok(m, 'palette exists')
+  const hues = m[1].split(',').map((x) => Number(x.trim()))
+  const idx = (p) => { let v = 0; for (let i = 0; i < p.length; i += 1) v = (Math.imul(v, 9) + p.charCodeAt(i)) >>> 0; return v % hues.length }
+  const keys = ['ustc-wmw', 'ustc-wjh', 'ustc-flh', 'ustc-lja', 'ustc-lxy']
+  const used = keys.map((k) => hues[idx(k)])
+  assert.equal(new Set(used).size, 5, 'five distinct hues: ' + JSON.stringify(used))
+  assert.match(source, /function keyLabelColor\(index, inflight\)/, 'inflight-aware label colour exists')
+  assert.match(source, /const lightness = Math\.max\(16, 50 - 8 \* count\)/, 'darker with more streams, floored so it never becomes pure black')
+  assert.match(source, /'sidebar\.session\.row\.trailing'/, 'sidebar row slot used')
+  assert.match(source, /data-row-key/, 'finds the session row by its stable attribute')
+  assert.match(source, /data-ustc-key-color/, 'tinted timestamp carries a marker attribute')
+  assert.match(source, /pool\/inflight/, 'card polls the live in-flight route')
+  assert.match(source, /setProperty\('color', keyTintColor/, 'timestamp text is tinted')
+  const host = (await import('node:fs')).readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+  assert.match(host, /path: '\/plugins\/dsh-ustc-quota\/pool\/inflight'/, 'host exposes the in-flight route')
+  assert.match(host, /inflight: inFlightOf\(key\.provider\)/, 'snapshot carries in-flight counts')
+})

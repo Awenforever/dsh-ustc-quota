@@ -927,7 +927,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.20.0';
+const PLUGIN_VERSION = '3.21.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1863,17 +1863,30 @@ export function apply(ctx, config) {
         const body = JSON.stringify({
           ok: true,
           count: items.length,
-          sessions: items.slice(0, 50).map((item) => ({
+          sessions: items.slice(0, 300).map((item) => ({
             id: item && item.sessionId ? item.sessionId : null,
             blank: item && item.blank === true,
             selection: agentSelection(item && item.sessionId ? item.sessionId : null) || readSelection(item && item.projections),
           })),
+          palette: Object.fromEntries([...poolProviders()].map((provider, index) => [provider, index])),
         })
         response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
         response.end(body)
       })
     }, ['GET']),
   }), 'dsh-ustc-quota: pool sessions')
+  // Live concurrency for the card: tiny, read-only, local. The card polls it every few seconds
+  // so key-label darkness follows in-flight streams without waiting for the 30s quota poll.
+  ctx.effect(() => ctx.webServer.register({
+    kind: 'exact',
+    path: '/plugins/dsh-ustc-quota/pool/inflight',
+    handler: guarded((request, response) => {
+      const keys = {}
+      for (const provider of poolProviders()) keys[provider] = { inflight: inFlightOf(provider), allocating: recentAllocationsOf(provider) }
+      response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+      response.end(JSON.stringify({ ok: true, at: Date.now(), keys }))
+    }, ['GET']),
+  }), 'dsh-ustc-quota: pool inflight')
   ctx.effect(() => ctx.webServer.register({
     kind: 'exact',
     path: '/plugins/dsh-ustc-quota/pool/migrate',
@@ -2653,6 +2666,10 @@ export function createReader(ctx, settings, poolKeySource = null) {
       const remaining = rateLimitedFor(key.provider, limitNow);
       return remaining > 0 ? { ...key, rateLimited: true, rateLimitedMs: remaining } : key;
     });
+    // Live concurrency per key for the card's pressure colour:
+    keys = keys.map((key) => key && typeof key.provider === 'string'
+      ? { ...key, inflight: inFlightOf(key.provider), allocating: recentAllocationsOf(key.provider) }
+      : key);
 
     // User-scoped 24h budgets are unreadable through the key API (/user/info is 403 for a virtual
     // key), but the gateway's 24h window starts at 00:00 and the 12h window at 00:00 and 12:00.
