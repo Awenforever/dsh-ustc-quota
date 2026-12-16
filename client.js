@@ -62,7 +62,7 @@ window.__ModuleLoader__.load({
     }
     /** The last snapshot any card instance painted; survives a remount. */
     let lastSnapshotBody = null
-    const CLIENT_VERSION = '3.26.0';
+    const CLIENT_VERSION = '3.26.1';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -300,6 +300,7 @@ window.__ModuleLoader__.load({
       staleData: '数据可能已过期',
       limited: '已达限额',
       quotaUnknown: '额度未知',
+      keyBlocked: '已屏蔽',
       rateLimited: '被限流（请求数），暂时不可用',
       blockKey: '屏蔽这个 key',
       unblockKey: '恢复这个 key',
@@ -392,6 +393,7 @@ window.__ModuleLoader__.load({
       stale: 'last check',
       limited: 'limit reached',
       quotaUnknown: 'Quota unknown',
+      keyBlocked: 'Blocked',
       rateLimited: 'Rate limited (requests) — temporarily unusable',
       blockKey: 'Block this key',
       unblockKey: 'Unblock this key',
@@ -695,20 +697,6 @@ window.__ModuleLoader__.load({
         fontSize: 9,
         lineHeight: 1,
         color: 'var(--dsw-alias-brand-primary)',
-        cursor: 'help',
-      },
-      issueDot: {
-        flex: '0 0 auto',
-        display: 'inline-flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        width: 10,
-        height: 10,
-        borderRadius: '50%',
-        background: 'var(--dsw-alias-state-error-primary)',
-        color: 'var(--dsw-alias-bg-base)',
-        fontSize: 8,
-        fontWeight: 700,
         cursor: 'help',
       },
       cell: {
@@ -1999,15 +1987,6 @@ function formatCountdown(iso, now) {
         return key.provider === 'ustc-llm' && label === 'TokenWorks' ? t('tokenworksRow') : label;
       }
 
-      function keyNeedsAttention(key) {
-        const windows = Array.isArray(key.windows) ? key.windows : [];
-        const limited = key.blocked === true || windows.some((window) =>
-          (window.state === 'active' || window.state === 'stale')
-          && typeof window.ratio === 'number'
-          && window.ratio >= 1);
-        return key.ok === false || limited;
-      }
-
       function keyIsCurrent(key, currentProvider, fallbackProvider) {
         return typeof currentProvider === 'string'
           ? key.provider === currentProvider
@@ -2017,14 +1996,12 @@ function formatCountdown(iso, now) {
       function keyColumnWidthFor(rows, currentProvider, fallbackProvider) {
         let width = 36;
         for (const key of Array.isArray(rows) ? rows : []) {
-          const issue = keyNeedsAttention(key);
           const displayLabel = keyDisplayLabel(key);
           const isCurrent = keyIsCurrent(key, currentProvider, fallbackProvider);
           width = Math.max(
             width,
             estimatedTextWidth(displayLabel)
               + (isCurrent ? 7 : 0)
-              + (issue ? 14 : 0)
               + 8,
           );
         }
@@ -2181,11 +2158,17 @@ function formatCountdown(iso, now) {
         const label = typeof key.label === 'string' && key.label ? key.label : key.provider;
         const displayLabel = key.provider === 'ustc-llm' && label === 'TokenWorks' ? t('tokenworksRow') : label;
         const keyError = key.ok === false ? errorText(key.error, key.errorDetail) : null;
+        // "Unavailable" = cannot serve right now: switched off, rate-limited/422-held, failing its
+        // quota probe, or over a budget. Such a key's label turns red and the hover title says why.
+        // Unknown quota (no parsable window) is NOT unavailable: the key still serves; it is only a
+        // hover note. The per-key "!" badge was retired in 3.26.1.
+        const unavailable = blocked === true || key.rateLimited === true || keyError !== null || limited === true;
         const issue = blocked === true
-          ? null
+          ? t('keyBlocked')
           : (key.rateLimited === true
             ? t('rateLimited')
-            : (keyError || (limited ? t('limited') : (key.quotaKnown === false ? t('quotaUnknown') : null))));
+            : (keyError || (limited ? t('limited') : null)));
+        const quotaNote = key.quotaKnown === false ? t('quotaUnknown') : null;
         const poolState = typeof pressureOf === 'function' ? pressureOf(key.provider) : null;
         const pressureColor = poolPressureColor(poolState);
         const pressureTitle = poolPressureTitle(poolState, t);
@@ -2193,7 +2176,8 @@ function formatCountdown(iso, now) {
         const live = inflightNow && typeof inflightNow === 'object' ? inflightNow[key.provider] : null;
         const inflightCount = live && typeof live.inflight === 'number' ? live.inflight : (typeof key.inflight === 'number' ? key.inflight : 0);
         const keyBar = keyBarGradient(keyPaletteIndex(key.provider));
-        const keyColor = keyPressureColor(inflightCount);
+        // Unavailable -> red label (reason in hover title); healthy -> pressure colour.
+        const keyColor = unavailable ? '#dc2626' : keyPressureColor(inflightCount);
         const keyHueNow = keyHue(keyPaletteIndex(key.provider));
         const inflightTitle = inflightCount > 0 ? t('inflightLabel') + ' ' + inflightCount : null;
         const isCurrent = typeof currentProvider === 'string'
@@ -2233,7 +2217,7 @@ function formatCountdown(iso, now) {
         }),
         h('div', {
           style: STYLE.key,
-          title: [key.provider, label, keyError].filter(Boolean).join(' · '),
+          title: [...[key.provider, label, keyError, issue].filter(Boolean), inflightTitle, unavailable ? null : pressureTitle].filter(Boolean).join(' · '),
         },
         h('button', {
           type: 'button',
@@ -2248,10 +2232,9 @@ function formatCountdown(iso, now) {
         h('span', {
           // Pressure moves from the bar to the label: black/theme text -> amber -> red.
           style: { ...STYLE.keyLabel, color: keyColor, transition: 'color 150ms linear' },
-          title: [...[key.provider, label, keyError].filter(Boolean), inflightTitle, pressureTitle].filter(Boolean).join(' · '),
+          title: [...[key.provider, label, keyError, issue].filter(Boolean), quotaNote, inflightTitle, unavailable ? null : pressureTitle].filter(Boolean).join(' · '),
         }, displayLabel),
 
-        issue ? h('span', { style: STYLE.issueDot, title: issue }, '!') : null
         ),
         WINDOW_IDS.map((id) => cell(byId.get(id) || {
           id,
