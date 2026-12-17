@@ -62,7 +62,7 @@ window.__ModuleLoader__.load({
     }
     /** The last snapshot any card instance painted; survives a remount. */
     let lastSnapshotBody = null
-    const CLIENT_VERSION = '3.29.0';
+    const CLIENT_VERSION = '3.30.0';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -746,7 +746,11 @@ window.__ModuleLoader__.load({
         textOverflow: 'ellipsis',
       },
       valueWide: {
-        flex: '0 0 auto',
+        // The measured width is the preferred size; at the narrow end of the wide layout a
+        // very long value (e.g. a stale "≈ 100.43/100") shrinks with an ellipsis instead of
+        // pushing the inline bar below its 8px floor or overflowing into the next window.
+        flex: '0 1 auto',
+        minWidth: 0,
         width: 'var(--ustc-value-w, 44px)',
         textAlign: 'right',
         padding: '0 2px 0 0',
@@ -1342,6 +1346,11 @@ function formatCountdown(iso, now) {
     // ---- key colors (3.21.0): one hue per key; sidebar timestamps wear the hue of their key ----
     const ROW_TINT_SLOT = 'sidebar.session.row.trailing';
     // Indices 1,3,5,6,7 (the five default keys) map to green/purple/orange/teal/blue.
+    // One-line layout threshold on the root's border-box width. The panel-dock B row on
+    // invictus (aside 360px, frame padding 7px 6px) leaves the card 332px: a 340px threshold
+    // kept that card compact while the A band (342px) was wide. 330px lets 332px go wide;
+    // narrower hosts (320px and below) still get the compact two-line cells.
+    const WIDE_MIN_WIDTH = 330;
     const KEY_HUES = [340, 145, 45, 275, 95, 25, 190, 222];
     /** Same key -> same hue index on every surface and across restarts (no ordering dependency). */
     function keyPaletteIndex(provider) {
@@ -1520,7 +1529,7 @@ function formatCountdown(iso, now) {
       const [fontFamily, setFontFamily] = React.useState('');
       const snapshotSignatureRef = React.useRef('');
       const [narrow, setNarrow] = React.useState(false);
-      // The one-line layout needs ~340px of card width; below that keep the compact card.
+      // The one-line layout is used from WIDE_MIN_WIDTH (330px) up; below it keep the compact card.
       const wideLayout = placement === 'right' && !narrow;
       const [markHovered, setMarkHovered] = React.useState(false);
       const activeRef = React.useRef(active);
@@ -1794,7 +1803,7 @@ function formatCountdown(iso, now) {
           // Border-box width: the padding-free content box is always smaller and would
           // misfire the threshold by the card's own insets.
           const width = root.getBoundingClientRect().width;
-          setNarrow(width < 340);
+          setNarrow(width < WIDE_MIN_WIDTH);
         });
         observer.observe(root);
         return () => { observer.disconnect(); };

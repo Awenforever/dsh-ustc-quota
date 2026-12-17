@@ -554,3 +554,17 @@ test('UI 3.26.0: key colours, percent bars, pressure label colours, hint dismiss
   assert.match(source, /if \(DSH_VERSION !== ''\) setDockDialogOpen\(true\);/, 'logo click opens the same dialog when the dock is absent')
   assert.match(source, /onClick: dismissDockHint/, '× dismisses only the hint')
 })
+
+test('3.30.0: the one-line layout threshold admits the 332px panel-dock B row and wide cells can shrink long values safely', () => {
+  const source = readFileSync(new URL('client.js', here), 'utf8')
+  assert.match(source, /const WIDE_MIN_WIDTH = 330;/, 'threshold constant is 330px')
+  assert.match(source, /setNarrow\(width < WIDE_MIN_WIDTH\)/, 'ResizeObserver uses the constant on the root border-box width')
+  assert.doesNotMatch(source, /setNarrow\(width < 340\)/, 'old 340px threshold is gone')
+  const vw = /valueWide: \{[\s\S]*?\n      \},/.exec(source)
+  assert.ok(vw, 'valueWide style exists')
+  assert.match(vw[0], /flex: '0 1 auto',/, 'long stale values may shrink')
+  assert.match(vw[0], /minWidth: 0,/, 'shrinkable down to the ellipsis')
+  assert.match(vw[0], /textOverflow: 'ellipsis'/, 'shrunk values show an ellipsis')
+  assert.match(source, /percentWide: \{[\s\S]*?\n        width: 24,/, 'percent column keeps its fixed 24px')
+  assert.match(source, /minWidth: 8,/, 'inline bar keeps its 8px floor')
+})
