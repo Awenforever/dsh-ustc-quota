@@ -30,9 +30,9 @@
 | 环境 | 版本 | 数据来源 |
 | --- | --- | --- |
 | DeepSeek Harness Web / Desktop | `0.2.1-rc.3` 及以上（见 `package.json` 的 `engines.dsh`） | `llm-pi-ai` provider 配置 + `credentials` + `/key/info`、`/user/info` |
-| 中国科大词元工坊 TokenWorks | `0.2.x` | 内置 `tokenworksUsage` 服务（`@ustc/tokenworks-usage`） |
+| 中国科大词元工坊 TokenWorks | `0.2.x`、`0.3.3`（内置 DSH `0.3.0-rc.3`） | 内置 `tokenworksUsage` 服务（`@ustc/tokenworks-usage`） |
 
-兼容性：已在 DSH Desktop **0.2.1-rc.5** 和 **0.2.2-rc.1** 上验证卡片、`snapshot`/`update` 路由和 `dsh-plugin-manager` provider；0.2.2+ 使用热更新提示，旧版保留完整重启提示。
+兼容性：已在 DSH Desktop **0.2.1-rc.5** 和 **0.2.2-rc.1** 上验证卡片、`snapshot`/`update` 路由和 `dsh-plugin-manager` provider；0.2.2+ 使用热更新提示，旧版保留完整重启提示。2026-12-17 在 Windows 11 的 **TokenWorks 0.3.3（DSH 0.3.0-rc.3，Electron 44.11.5）** 上复测 `dsh-ustc-quota@3.30.0`：登录后的真实额度卡片、`snapshot`/`pool/last` 路由与全量单测（201 项）通过。
 
 插件没有运行时依赖，Host 使用 Node 24 自带的 `fetch`，Client 只用 React 和主题 token。
 
@@ -93,7 +93,7 @@ TokenWorks 的额度来自它内置的 `tokenworksUsage` 服务，因此：
 
 > 官方自带的「剩余用量」入口仍在账户弹窗里；本插件只是把同一份额度以常驻卡片的形式放到侧边栏。
 
-> 词元工坊 0.2.x 的产品组合包含 `@deepseek-ai/dsh-plugin-manager` 与 `@deepseek-ai/dsh-client-ui-plugin-manager`（即「插件」页）。如果你的版本没有这个入口，请先升级词元工坊；不要手工修改 publisher 管理的 profile。
+> 词元工坊 0.2.x / 0.3.x 的产品组合包含 `@deepseek-ai/dsh-plugin-manager` 与 `@deepseek-ai/dsh-client-ui-plugin-manager`（即「插件」页）。如果你的版本没有这个入口，请先升级词元工坊；不要手工修改 publisher 管理的 profile。
 
 ## 显示效果
 
