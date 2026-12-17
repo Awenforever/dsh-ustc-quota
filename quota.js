@@ -472,9 +472,52 @@ export function twelveHalf(windows) {
  * observing the roll at midnight starts a new day (M unknown until the next noon).
  * @param {{ endIso?: string, used?: number|null, morning?: { day: string, value: number } | null } | null} prev
  */
-export function nextDerivationState(prev, windows, spendCounter = null) {
+/** Calendar day (YYYY-MM-DD) of a local timestamp, matching the wall clock of resetAt strings. */
+function localDayOf(ms) {
+  const d = new Date(ms)
+  if (Number.isNaN(d.getTime())) return null
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return d.getFullYear() + '-' + m + '-' + day
+}
+
+/** The local day a stored derivation state belongs to (explicit for new states, from endIso for old ones). */
+function stateDayOf(state) {
+  if (!state) return null
+  if (typeof state.day === 'string') return state.day
+  if (typeof state.endIso !== 'string') return null
+  const h = wallHour(state.endIso)
+  if (h === null) return null
+  return h === 0 ? wallDay(state.endIso, -1) : wallDay(state.endIso, 0)
+}
+
+export function nextDerivationState(prev, windows, spendCounter = null, nowMs = null) {
   const w = (Array.isArray(windows) ? windows : []).find((x) => x && x.id === '12h')
-  if (!w || w.used === null || typeof w.resetAt !== 'string') return prev || null
+  if (!w || typeof w.resetAt !== 'string') return prev || null
+  const hasCounter = typeof spendCounter === 'number' && Number.isFinite(spendCounter)
+  const prevDay = stateDayOf(prev)
+  if (w.used === null) {
+    // Midnight rollover while the gateway has not finished resetting the 12h window yet
+    // (observed for up to ~10 minutes). Capture the spend baseline from the FIRST poll after
+    // midnight; waiting for the first active 12h reading would put any usage during that gap
+    // into the baseline and silently drop it from derived 24h (2026-12-16 reset-gap issue, R41).
+    // The noon reset is the same day and must keep prev.used so morning M is captured by the
+    // following active afternoon window, so only a real day change at the midnight boundary acts.
+    if (typeof nowMs === 'number' && Number.isFinite(nowMs) && prevDay !== null && wallHour(w.resetAt) === 0) {
+      const today = localDayOf(nowMs)
+      const boundary = Date.parse(w.resetAt)
+      if (today !== null && today !== prevDay && Number.isFinite(boundary) && nowMs >= boundary) {
+        return {
+          day: today,
+          endIso: w.resetAt,
+          used: null,
+          morning: null,
+          spendBaseline: hasCounter ? { day: today, value: spendCounter } : null,
+        }
+      }
+    }
+    return prev || null
+  }
   const endIso = w.resetAt
   const hour = wallHour(endIso)
   // Local calendar day the 12h window belongs to: morning window resets at 12:00 same day,
@@ -489,16 +532,13 @@ export function nextDerivationState(prev, windows, spendCounter = null) {
   }
   // Daily reset of the upstream cumulative spend counter: capture its value when a real day
   // rollover is observed (never seed a baseline mid-day: delta since mid-day would understate).
-  const prevDay = prev && typeof prev.endIso === 'string'
-    ? (wallHour(prev.endIso) === 0 ? wallDay(prev.endIso, -1) : wallDay(prev.endIso, 0))
-    : null
-  if (typeof spendCounter === 'number' && Number.isFinite(spendCounter)) {
+  if (hasCounter) {
     if (prevDay !== null && prevDay !== day) spendBaseline = { day, value: spendCounter }
     else if (spendBaseline === null || spendBaseline.day !== day) spendBaseline = null
   } else if (spendBaseline !== null && spendBaseline.day !== day) {
     spendBaseline = null
   }
-  return { endIso, used: w.used, morning, spendBaseline }
+  return { day, endIso, used: w.used, morning, spendBaseline }
 }
 
 /**

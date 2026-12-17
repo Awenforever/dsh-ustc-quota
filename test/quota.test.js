@@ -597,3 +597,34 @@ test('derived 24h: spend-counter baseline is captured at a real day rollover, ke
   })
   assert.equal(merged.spendCounter, 2178.2)
 })
+
+test('R41: spend baseline is captured on the first poll after midnight even while the 12h window is still resetting', () => {
+  const w = (id, used, resetAt, state = 'active') => ({ id, state, source: 'key', used, limit: id === '12h' ? 70 : 100, ratio: used === null ? null : used / 100, resetAt })
+  const afternoon = { day: '2026-12-16', endIso: '2026-12-17T00:00:00+08:00', used: 41.8, morning: { day: '2026-12-16', value: 53.8 }, spendBaseline: { day: '2026-12-16', value: 2100 } }
+  const resetting = [w('12h', null, '2026-12-17T00:00:00+08:00', 'resetting'), w('24h', null, null, 'not-configured')]
+  // First poll after midnight, 12h used is still null (gateway resetting): baseline captured NOW.
+  const atMidnight = nextDerivationState(afternoon, resetting, 2177.7242, Date.parse('2026-12-17T00:00:20+08:00'))
+  assert.deepEqual(atMidnight.spendBaseline, { day: '2026-12-17', value: 2177.7242 })
+  assert.equal(atMidnight.day, '2026-12-17')
+  assert.equal(atMidnight.used, null)
+  assert.equal(atMidnight.morning, null)
+  // A later active morning reading must NOT move the baseline forward to the later spend value.
+  const activeMorning = nextDerivationState(atMidnight, [w('12h', 0.05, '2026-12-17T12:00:00+08:00'), w('24h', null, null, 'not-configured')], 2180.0)
+  assert.deepEqual(activeMorning.spendBaseline, { day: '2026-12-17', value: 2177.7242 })
+  assert.equal(activeMorning.used, 0.05)
+  assert.equal(activeMorning.day, '2026-12-17')
+  // The noon reset (same day) returns prev untouched so the morning total is still captured when
+  // the afternoon window turns active.
+  const noonResetting = nextDerivationState(activeMorning, [w('12h', null, '2026-12-17T12:00:00+08:00', 'resetting')], 2181.0, Date.parse('2026-12-17T12:00:20+08:00'))
+  assert.equal(noonResetting, activeMorning)
+  const afternoonActive = nextDerivationState(noonResetting, [w('12h', 0.02, '2026-12-18T00:00:00+08:00')], 2182.0)
+  assert.deepEqual(afternoonActive.morning, { day: '2026-12-17', value: 0.05 })
+  assert.deepEqual(afternoonActive.spendBaseline, { day: '2026-12-17', value: 2177.7242 })
+  // Legacy persisted state without an explicit day still works (day derived from endIso).
+  const legacy = { endIso: '2026-12-17T00:00:00+08:00', used: 41.8, morning: { day: '2026-12-16', value: 53.8 }, spendBaseline: { day: '2026-12-16', value: 2100 } }
+  const legacyMidnight = nextDerivationState(legacy, resetting, 2177.7242, Date.parse('2026-12-17T00:00:20+08:00'))
+  assert.deepEqual(legacyMidnight.spendBaseline, { day: '2026-12-17', value: 2177.7242 })
+  // A first run at 00:01 (no previous-state observation) must still not invent a baseline.
+  const coldStart = nextDerivationState(null, resetting, 2177.7242, Date.parse('2026-12-17T00:00:20+08:00'))
+  assert.equal(coldStart, null)
+})

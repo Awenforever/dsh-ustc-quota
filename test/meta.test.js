@@ -521,6 +521,8 @@ test('UI 3.26.0: key colours, percent bars, pressure label colours, hint dismiss
   assert.match(host, /\/plugins\/dsh-ustc-quota\/pool\/switches/, 'switch log route')
   assert.match(quotaSrc, /spendCounter/, 'quota parser exposes the upstream spend counter')
   assert.match(quotaSrc, /spendBaseline/, 'derivation state tracks the daily spend baseline')
+  assert.match(host, /nextDerivationState\(prev, key\.windows,[^\n]*now\)/, 'baseline capture receives the poll time')
+  assert.match(quotaSrc, /function localDayOf/, 'local day of the poll is used for the midnight baseline')
   assert.match(host, /noteUserBudgetHit\(callProvider, lastTurnError\.error, entry, now\)/, '422 user budget error is captured from llm/stream')
   assert.match(host, /ExceededBudget:\\s\*User=/, 'user-budget 422 is recognised')
   assert.match(host, /key\.spendCounter - baseline\.value/, 'derived 24h prefers spend-counter delta when a baseline exists')

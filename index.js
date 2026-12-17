@@ -1088,7 +1088,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.28.1';
+const PLUGIN_VERSION = '3.29.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -2910,17 +2910,18 @@ export function createReader(ctx, settings, poolKeySource = null) {
       keys = keys.map((key) => {
         if (key.budgetScope !== 'user') return key
         const prev = state[key.provider] || null
-        const next = nextDerivationState(prev, key.windows, typeof key.spendCounter === 'number' ? key.spendCounter : null)
+        const next = nextDerivationState(prev, key.windows, typeof key.spendCounter === 'number' ? key.spendCounter : null, now)
         if (next !== null) {
           const prevMorning = prev && prev.morning ? prev.morning.day + ':' + prev.morning.value : null
           const nextMorning = next.morning ? next.morning.day + ':' + next.morning.value : null
           const prevBaseline = prev && prev.spendBaseline ? prev.spendBaseline.day + ':' + prev.spendBaseline.value : null
           const nextBaseline = next.spendBaseline ? next.spendBaseline.day + ':' + next.spendBaseline.value : null
-          if (prev === null || next.endIso !== prev.endIso || next.used !== prev.used || nextMorning !== prevMorning || nextBaseline !== prevBaseline) {
+          const prevStateDay = prev && typeof prev.day === 'string' ? prev.day : null
+          if (prev === null || next.day !== prev.day || next.day !== prevStateDay || next.endIso !== prev.endIso || next.used !== prev.used || nextMorning !== prevMorning || nextBaseline !== prevBaseline) {
             state[key.provider] = next
             dirty = true
           }
-          if (prev === null || next.endIso !== prev.endIso || nextMorning !== prevMorning || nextBaseline !== prevBaseline) boundaryChanged = true
+          if (prev === null || next.day !== prev.day || next.endIso !== prev.endIso || nextMorning !== prevMorning || nextBaseline !== prevBaseline) boundaryChanged = true
         }
         const current = state[key.provider] || prev
         const w24 = Array.isArray(key.windows) ? key.windows.find((w) => w && w.id === '24h') : null
