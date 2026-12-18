@@ -321,6 +321,8 @@ const deriveFilePath = () => join(process.env.DSH_HOME || join(homedir(), '.dsh'
 const sampleFilePath = () => join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'dsh-ustc-quota.samples.jsonl')
 /** Shared, persistent host-wide log of every key switch (and rate-limit failure), for debugging across sessions. */
 const switchLogFilePath = () => join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'dsh-ustc-quota.switches.jsonl')
+/** Persisted 422 user-budget holds, so a plugin reload or restart keeps the key blocked until reset. */
+const userBudgetFilePath = () => join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'dsh-ustc-quota.user-budget.json')
 function safeLogText(text) {
   return String(text || '')
     .replace(/api_key:\s*[A-Za-z0-9_-]+/gi, 'api_key:[redacted]')
@@ -657,10 +659,57 @@ function noteRateLimit(providerId, message, now, explicitUntil = null) {
  * shows 100/100 blocked and selection avoids the key.
  */
 const userBudgetHits = new Map()
-function noteUserBudgetHit(providerId, errorText, entry, now) {
+let userBudgetHitsLoadedFrom = null
+function ensureUserBudgetHitsLoaded(now = Date.now()) {
+  const file = userBudgetFilePath()
+  if (userBudgetHitsLoadedFrom === file) return
+  userBudgetHitsLoadedFrom = file
+  userBudgetHits.clear()
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    const hits = parsed && typeof parsed === 'object' && parsed.hits && typeof parsed.hits === 'object' ? parsed.hits : null
+    if (hits !== null) {
+      for (const [providerId, hit] of Object.entries(hits)) {
+        if (typeof providerId !== 'string' || providerId === '' || !hit || typeof hit !== 'object') continue
+        if (typeof hit.until !== 'number' || !Number.isFinite(hit.until) || hit.until <= now) continue
+        const spend = typeof hit.spend === 'number' && Number.isFinite(hit.spend) ? hit.spend : null
+        const budget = typeof hit.budget === 'number' && Number.isFinite(hit.budget) ? hit.budget : null
+        const at = typeof hit.at === 'number' && Number.isFinite(hit.at) ? hit.at : null
+        userBudgetHits.set(providerId, { until: hit.until, spend, budget, at })
+      }
+    }
+  } catch { /* absent or corrupt: start empty */ }
+}
+function persistUserBudgetHits() {
+  try {
+    const file = userBudgetFilePath()
+    const payload = JSON.stringify({ version: 1, hits: Object.fromEntries(userBudgetHits) }, null, 2)
+    writeFileSync(file + '.tmp', payload, 'utf8')
+    renameSync(file + '.tmp', file)
+  } catch { /* the 422 response still blocks this process; persistence is best effort */ }
+}
+/** Test helper: simulate a plugin reload or restart by dropping the in-memory holds. */
+export function forgetUserBudgetMemory() {
+  userBudgetHits.clear()
+  userBudgetHitsLoadedFrom = null
+}
+/** Active platform-proven user-budget hold for a provider; loads persisted holds on first use. */
+export function userBudgetHitFor(providerId, now = Date.now()) {
+  ensureUserBudgetHitsLoaded(now)
+  const hit = userBudgetHits.get(providerId)
+  if (!hit) return null
+  if (now >= hit.until) {
+    userBudgetHits.delete(providerId)
+    persistUserBudgetHits()
+    return null
+  }
+  return hit
+}
+export function noteUserBudgetHit(providerId, errorText, entry, now) {
   if (typeof providerId !== 'string' || providerId === '') return
   const text = String(errorText || '')
   if (!/ExceededBudget:\s*User=/.test(text) || !/over budget/i.test(text)) return
+  ensureUserBudgetHitsLoaded(now)
   const m = /Spend=([0-9]+(?:\.[0-9]+)?),\s*Budget=([0-9]+(?:\.[0-9]+)?)/.exec(text)
   const spend = m ? Number(m[1]) : null
   const budget = m ? Number(m[2]) : null
@@ -677,6 +726,7 @@ function noteUserBudgetHit(providerId, errorText, entry, now) {
     } catch { until = now + 3_600_000 }
   }
   userBudgetHits.set(providerId, { until, spend, budget, at: now })
+  persistUserBudgetHits()
   appendSwitchLog({
     type: 'user-budget-hit', at: now, iso: new Date(now).toISOString(), provider: providerId,
     spend, budget, until, message: safeLogText(text),
@@ -1088,7 +1138,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.30.0';
+const PLUGIN_VERSION = '3.30.1';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -2960,9 +3010,8 @@ export function createReader(ctx, settings, poolKeySource = null) {
     // with the platform's numbers and mark the key blocked until that window resets.
     keys = keys.map((key) => {
       if (!key || typeof key.provider !== 'string') return key
-      const hit = userBudgetHits.get(key.provider)
+      const hit = userBudgetHitFor(key.provider, now)
       if (!hit) return key
-      if (now >= hit.until) { userBudgetHits.delete(key.provider); return key }
       if (!Array.isArray(key.windows)) return key
       let touched = false
       const windows = key.windows.map((w) => {

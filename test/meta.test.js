@@ -568,3 +568,11 @@ test('3.30.0: the one-line layout threshold admits the 332px panel-dock B row an
   assert.match(source, /percentWide: \{[\s\S]*?\n        width: 24,/, 'percent column keeps its fixed 24px')
   assert.match(source, /minWidth: 8,/, 'inline bar keeps its 8px floor')
 })
+
+test('3.30.1: user-budget 422 holds persist across reload', () => {
+  const host = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+  assert.match(host, /dsh-ustc-quota\.user-budget\.json/, 'user-budget holds have a dedicated state file')
+  assert.match(host, /function ensureUserBudgetHitsLoaded/, 'persisted holds load lazily')
+  assert.match(host, /function persistUserBudgetHits/, 'holds are written atomically')
+  assert.match(host, /userBudgetHitFor\(key\.provider, now\)/, 'snapshot applies persisted holds')
+})
