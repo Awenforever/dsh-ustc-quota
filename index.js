@@ -367,28 +367,48 @@ function saveDeriveState(force = false) {
 
 /**
  * One JSON line per snapshot so the derivation can be checked against keys that do expose 24h.
- * Identical readings are skipped (a snapshot is built far more often than the 30s poll), and the
- * file is rotated at 8 MB so a multi-day run cannot fill the disk.
+ * Identical readings are skipped (a snapshot is built far more often than the 30s poll). Rows also
+ * carry the live pressure snapshot (rpmUsed/rpmLimit, inflight/maxParallel, worst, blocked, rl) so
+ * R36 threshold reviews can be done offline even when no switch happened. Kept across 4 rotated
+ * files of up to 64 MB each, which is several weeks at the normal poll rate.
  */
+export const SAMPLE_ROTATE_BYTES = 64 * 1024 * 1024
+export const SAMPLE_ROTATE_KEEP = 3
 let lastSampleSig = null
 let lastSampleAt = 0
 function appendQuotaSample(now, keys) {
   // Unit tests must not write fixture keys into the real quota sample log.
   if (process.env.NODE_TEST_CONTEXT) return
   try {
-    const rows = keys.map((key) => ({
-      p: key.provider,
-      ok: key.ok !== false,
-      scope: key.budgetScope || null,
-      w: (Array.isArray(key.windows) ? key.windows : []).map((w) => [w.id, w.used, w.limit, w.state, w.source, w.resetAt]),
-    }))
+    const rows = keys.map((key) => {
+      const worst = Math.max(0, ...(Array.isArray(key.windows) ? key.windows : []).map((w) => (w && typeof w.ratio === 'number' ? w.ratio : 0)))
+      return {
+        p: key.provider,
+        ok: key.ok !== false,
+        scope: key.budgetScope || null,
+        blocked: key.blocked === true,
+        rl: key.rateLimited === true,
+        worst: Math.round(worst * 1000) / 1000,
+        rpmUsed: typeof key.rpmUsed === 'number' ? key.rpmUsed : null,
+        rpmLimit: key.rpmLimit === undefined ? null : key.rpmLimit,
+        inflight: typeof key.inflight === 'number' ? key.inflight : null,
+        maxParallel: key.maxParallelRequests === undefined ? null : key.maxParallelRequests,
+        w: (Array.isArray(key.windows) ? key.windows : []).map((w) => [w.id, w.used, w.limit, w.state, w.source, w.resetAt]),
+      }
+    })
     const sig = JSON.stringify(rows)
     if (sig === lastSampleSig && now - lastSampleAt < 1000) return
     lastSampleSig = sig
     lastSampleAt = now
     const file = sampleFilePath()
     try {
-      if (existsSync(file) && statSync(file).size > 8 * 1024 * 1024) renameSync(file, file + '.1')
+      if (existsSync(file) && statSync(file).size >= SAMPLE_ROTATE_BYTES) {
+        for (let i = SAMPLE_ROTATE_KEEP - 1; i >= 1; i -= 1) {
+          const from = file + '.' + i
+          if (existsSync(from)) renameSync(from, file + '.' + (i + 1))
+        }
+        renameSync(file, file + '.1')
+      }
     } catch { /* rotation is best effort */ }
     appendFileSync(file, JSON.stringify({ t: now, keys: rows }) + '\n', 'utf8')
   } catch { /* never break a snapshot for a telemetry line */ }
@@ -1138,7 +1158,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.30.1';
+const PLUGIN_VERSION = '3.30.2';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;

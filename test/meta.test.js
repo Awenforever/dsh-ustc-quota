@@ -576,3 +576,16 @@ test('3.30.1: user-budget 422 holds persist across reload', () => {
   assert.match(host, /function persistUserBudgetHits/, 'holds are written atomically')
   assert.match(host, /userBudgetHitFor\(key\.provider, now\)/, 'snapshot applies persisted holds')
 })
+
+test('3.30.2: samples carry R36 pressure telemetry and a larger multi-file collection window', () => {
+  const host = readFileSync(new URL('../index.js', import.meta.url), 'utf8')
+  assert.match(host, /export const SAMPLE_ROTATE_BYTES = 64 \* 1024 \* 1024/, 'sample file rotates at 64 MB (was 8 MB)')
+  assert.match(host, /export const SAMPLE_ROTATE_KEEP = 3/, 'keeps three rotated generations (.1-.3)')
+  assert.match(host, /blocked: key\.blocked === true,/, 'sample rows carry blocked flag')
+  assert.match(host, /rl: key\.rateLimited === true,/, 'sample rows carry rate-limited flag')
+  assert.match(host, /worst: Math\.round\(worst \* 1000\) \/ 1000,/, 'sample rows carry worst quota ratio')
+  assert.match(host, /rpmUsed: typeof key\.rpmUsed === 'number' \? key\.rpmUsed : null,/, 'sample rows carry rpmUsed')
+  assert.match(host, /rpmLimit: key\.rpmLimit === undefined \? null : key\.rpmLimit,/, 'sample rows carry rpmLimit')
+  assert.match(host, /inflight: typeof key\.inflight === 'number' \? key\.inflight : null,/, 'sample rows carry inflight')
+  assert.match(host, /maxParallel: key\.maxParallelRequests === undefined \? null : key\.maxParallelRequests,/, 'sample rows carry maxParallel')
+})
