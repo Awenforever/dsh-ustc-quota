@@ -65,19 +65,64 @@ test('3.32.0 second incident: flh keeps the conversation — it has the most abs
   assert.equal(fresh.provider, 'ustc-flh', 'the key with the most absolute headroom wins a fresh allocation: ' + JSON.stringify(fresh))
 })
 
-test('3.32.0 rawUsed guard: in-flight pre-authorisations count toward the safety decision', async () => {
+test('3.32.1 rawUsed: pre-authorisations count toward the wall because the gateway pre-locks them', async () => {
   const mod = await import('../index.js')
-  const w = win('3h', 30, 28.6, { rawUsed: 29.6 })
+  const w = win('3h', 30, 25.0, { rawUsed: 28.5 })
   const h = mod.budgetHealth({ provider: 'ustc-a', enabled: true, ok: true, windows: [w] })
-  assert.equal(h.atWall, true, 'settled $28.60 would leave $1.40, raw $29.60 leaves $0.40 -> inside reserve')
-  assert.ok(Math.abs(h.surplus - (30 - 29.6 - 3)) < 1e-9, 'surplus uses max(used, rawUsed): ' + h.surplus)
+  assert.equal(h.atWall, true, 'raw holds $28.5 leave $1.50 < $3: the next request can be pre-locked')
+  assert.ok(Math.abs(h.surplus - (30 - 28.5 - 3)) < 1e-9, 'surplus uses max(settled, rawUsed): ' + h.surplus)
+  assert.equal(h.near, true)
   const keys = [
-    { provider: 'ustc-a', enabled: true, ok: true, windows: [win('3h', 30, 28.6, { rawUsed: 29.6 })] },
+    { provider: 'ustc-a', enabled: true, ok: true, windows: [win('3h', 30, 25.0, { rawUsed: 28.5 })] },
     { provider: 'ustc-b', enabled: true, ok: true, windows: [win('3h', 30, 10)] },
   ]
   const d = mod.nextSelectionFor({ provider: 'ustc-a', model: 'm' }, keys, 's-raw', { allowed: new Set(['ustc-a', 'ustc-b']), now: 1 })
-  assert.equal(d.changed, true, JSON.stringify(d))
+  assert.equal(d.changed, true, 'a pre-authorisation inside the reserve is a wall: ' + JSON.stringify(d))
   assert.equal(d.provider, 'ustc-b')
+  // Once the hold has consumed the whole window the next request is pre-locked: this IS a wall.
+  const locked = { provider: 'ustc-c', enabled: true, ok: true, windows: [win('3h', 30, 25.0, { rawUsed: 30.1 })] }
+  assert.equal(mod.budgetHealth(locked, 1).atWall, true, 'rawUsed >= limit means the window is pre-locked')
+})
+
+test('3.32.1 expired cached windows are ignored instead of triggering a reset-boundary migration', async () => {
+  const mod = await import('../index.js')
+  const now = Date.parse('2026-12-21T03:00:02+08:00')
+  const future = new Date(now + 6 * 3600e3).toISOString()
+  const stalePreReset = { provider: 'ustc-a', enabled: true, ok: true, windows: [
+    win('3h', 30, 29.2, { resetAt: new Date(now - 2000).toISOString(), state: 'active' }),
+    win('12h', 70, 10, { resetAt: future }),
+    win('24h', 100, 20, { resetAt: future }),
+  ] }
+  const other = { provider: 'ustc-b', enabled: true, ok: true, windows: [win('3h', 30, 5, { resetAt: future }), win('12h', 70, 5, { resetAt: future }), win('24h', 100, 5, { resetAt: future })] }
+  assert.equal(mod.budgetHealth(stalePreReset, now).atWall, false, 'the expired 3h figure must not count')
+  assert.equal(mod.budgetHealth(stalePreReset, now).resetting, true)
+  const d = mod.nextSelectionFor({ provider: 'ustc-a', model: 'm' }, [stalePreReset, other], 's-reset', { allowed: new Set(['ustc-a', 'ustc-b']), now })
+  assert.equal(d.changed, false, 'do not leave a key just because its old window reset: ' + JSON.stringify(d))
+  const freshRolling = { id: '3h', limit: 30, used: null, ratio: null, state: 'resetting', resetAt: future }
+  assert.equal(mod.windowBudget(freshRolling, now), null)
+  // A resetting/pre-locked window is critical as a migration target, but healthy keys still win.
+  const rollingTarget = { provider: 'ustc-c', enabled: true, ok: true, windows: [{ ...freshRolling }] }
+  const view = mod.idleView(rollingTarget, now)
+  assert.equal(view.resetting, true)
+  assert.equal(view.critical, true)
+})
+
+test('3.32.1 transient quota-probe failures do not make a key unusable; auth failures do', async () => {
+  const mod = await import('../index.js')
+  for (const error of ['timeout', 'network', 'server-error', 'rate-limited', 'invalid-response', 'key-resolve-timeout', 'http-error']) {
+    const row = { provider: 'ustc-a', enabled: true, ok: false, error, failingMs: mod.FAILURE_GRACE_MS + 1, windows: [win('3h', 30, 5)] }
+    assert.equal(mod.usable(row), true, error + ' is a probe failure, not a dead key')
+  }
+  assert.equal(mod.usable({ provider: 'ustc-a', enabled: true, ok: false, error: 'unauthorized', failingMs: 1, windows: [] }), false)
+  assert.equal(mod.usable({ provider: 'ustc-a', enabled: true, ok: false, error: 'no-key:unresolved', failingMs: 1, windows: [] }), false)
+  // Existing conversation sticks to its key through a probe timeout; a fresh allocation prefers probes that work.
+  const keys = [
+    { provider: 'ustc-a', enabled: true, ok: false, error: 'timeout', failingMs: mod.FAILURE_GRACE_MS + 1, windows: [win('3h', 30, 5)] },
+    { provider: 'ustc-b', enabled: true, ok: true, windows: [win('3h', 30, 10)] },
+  ]
+  const stay = mod.nextSelectionFor({ provider: 'ustc-a', model: 'm' }, keys, 's-probe', { allowed: new Set(['ustc-a', 'ustc-b']), now: 1 })
+  assert.equal(stay.changed, false, JSON.stringify(stay))
+  assert.equal(mod.pickPoolKey(keys, 's-fresh').provider, 'ustc-b', 'fresh allocation prefers a key with a working quota probe')
 })
 
 test('3.32.0 legacy rows without numeric units keep the ratio fallback', async () => {
@@ -90,6 +135,29 @@ test('3.32.0 legacy rows without numeric units keep the ratio fallback', async (
   const d = mod.nextSelectionFor({ provider: 'ustc-a', model: 'm' }, [a, b], 's-legacy', { allowed: new Set(['ustc-a', 'ustc-b']), now: 1 })
   assert.equal(d.changed, true, JSON.stringify(d))
   assert.equal(d.provider, 'ustc-b')
+})
+
+test('3.32.1 a budget 422 is released early when a fresh row proves pre-authorisation fell back', async () => {
+  const mod = await import('../index.js')
+  const now = 50_000_000
+  const resetAt = new Date(now + 3600e3).toISOString()
+  mod.noteRateLimit('ustc-recover-a', '422: {"message":"ExceededBudget: Key over 3h budget. Spend=$30.2, Limit=$30.00","code":"422"}', now, now + 3600e3)
+  assert.ok(mod.rateLimitedFor('ustc-recover-a', now) > 0)
+  const fetchedAt = new Date(now + 1000).toISOString()
+  const stillHeld = { provider: 'ustc-recover-a', ok: true, rateLimited: true, fetchedAt, windows: [win('3h', 30, 28.8, { resetAt, rawUsed: 29.2 })] }
+  assert.equal(mod.clearRecoveredBudgetHold(stillHeld, now), false, 'still inside reserve: keep the hold')
+  assert.ok(mod.rateLimitedFor('ustc-recover-a', now) > 0)
+  const staleRow = { provider: 'ustc-recover-a', ok: true, rateLimited: true, fetchedAt: new Date(now - 1000).toISOString(), windows: [win('3h', 30, 22.0, { resetAt })] }
+  assert.equal(mod.clearRecoveredBudgetHold(staleRow, now), false, 'a row fetched before the 422 cannot prove recovery')
+  const recovered = { provider: 'ustc-recover-a', ok: true, rateLimited: true, fetchedAt, windows: [win('3h', 30, 22.0, { resetAt })] }
+  assert.equal(mod.clearRecoveredBudgetHold(recovered, now), true, 'fresh row has $8 headroom: hold releases')
+  assert.equal(mod.rateLimitedFor('ustc-recover-a', now), 0)
+  assert.equal(mod.clearRecoveredBudgetHold(recovered, now), false, 'nothing left to clear')
+  // A real 429 request-rate limit is not released by quota headroom.
+  mod.noteRateLimit('ustc-recover-b', '429: Limit type: requests. Current limit: 20', now, now + 3600e3)
+  const rpmRow = { provider: 'ustc-recover-b', ok: true, rateLimited: true, fetchedAt, windows: [win('3h', 30, 2, { resetAt })] }
+  assert.equal(mod.clearRecoveredBudgetHold(rpmRow, now), false)
+  assert.ok(mod.rateLimitedFor('ustc-recover-b', now) > 0)
 })
 
 test('3.32.0 each window is judged in its own dollars with the same $3 buffer', async () => {

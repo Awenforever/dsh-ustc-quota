@@ -5,7 +5,7 @@
 在 **DeepSeek Harness（DSH）** 和 **中国科大「词元工坊」TokenWorks** 的左侧栏里，显示 USTC 模型额度的 **3h / 12h / 24h** 进度、已用额度、上限、百分比和重置时间；从 **2.0.0** 起，它同时是 USTC 多账号的**号池**：
 
 - 每把 Key 是一个**原生 provider 行**（`ustc-<id>`），流量照常走 DSH 自己的模型调用，**没有代理、没有转发、没有请求重编码**。
-- 新会话自动落到当前**最闲的 Key**（默认模型轮转），已有会话在当前 Key 任一窗口的剩余**绝对金额**进入 $3 安全余量时，自动迁移到仍有余量的下一把（3.32.0 起不再用 90% 百分比判定）。
+- 新会话自动落到当前**最闲的 Key**（默认模型轮转），已有会话在当前 Key 任一窗口的剩余**绝对金额**进入 $3 安全余量时，自动迁移到仍有余量的下一把（3.32.0 起不再用 90% 百分比判定；3.32.1 修正近墙刷新/重置边界/探针失败与 failover 竞态）。
 - 卡片里当前会话用的那把 Key 带 `*`，与模型选择器里选中的 provider 一致。
 - 2.0.0 之前由独立的 `dsh-ustc-provider-manager` 插件承担号池；该插件已归档，功能并入本插件。
 
@@ -22,6 +22,21 @@
 - **发现已撞墙的兜底（3.32.0）：** 当任一请求收到 422/429 或本地禁用某 Key，插件在 `llm/stream` 观察器 / 路由里立刻对所有仍指向该 Key 的 live agent 调 `agent.model.select()`（`moveLiveAgentsOff`，switch 日志 trigger=`failover`/`blocked`）。下一次宿主冻结 selection 时已是新 Key，兄弟会话/下一步不会再补撞一次 422。已经发出并失败的那一次调用无法由插件重试（宿主会结束该 turn），但后续 step/turn 会直接用新 Key。
 - **单 Key 刷新不再丢 24h 窗口：** `refreshProvider()` 现在与完整快照共用 `decorateKeys()`，保留 user-scoped Key 的派生 24h、限流冻结、user-budget 封顶和压力字段。修复前 pre-step 刷新后把 raw 行写回快照，lja 的 24h（实际 99.9%）从快照消失、只剩 3h/12h（最差 59.6%），才出现 18:32 把会话从最有余量的 flh 迁到即将 24h 封顶的 lja、随后 lja 返回 `ExceededBudget: User=... Spend=100.1206188 Budget=100.0` 的怪象。
 - 回归测试：`test/absolute-budget.test.js`（两次 17:2x/18:3x 快照、$3 绝对余量、rawUsed、旧比率回退）、`test/refresh-provider.test.js`（派生 24h 经过 refreshProvider 仍在）、`test/pre-step.test.js` 的 fail-safe 用例；全量 `node --test test/*.test.js` 213 pass / 0 fail（2026-12-20）。
+
+## 3.32.1 负载均衡修复与真实平台语义
+
+**3.32.0 在 valentines 25 虚拟天加速负载（5 假 Key / 8 假会话 / 3600×）中暴露的问题，3.32.1 处理如下：**
+
+- **近墙刷新节流首次失效（根因）**：`Date.now() - lastNearWallRefreshAt.get(id) >= 10_000` 在首次刷新时是 `NaN >= 10000`（false），pre-step 的 10s 近墙刷新从未执行，快照可能跨 00:00 / 03:00 / 12:00 仍带旧值。现在首次立即刷新，之后每 10s 至多一次。
+- **窗口重置/预锁边界**：`windowBudget(window, now)` / `budgetHealth(entry, now)` 识别 `state=resetting` 或 `resetAt <= now` 的已过期缓存窗口，旧 `used` 不再参与 atWall/surplus，避免窗口刚重置时因旧快照把会话迁走；`idleView` 把 resetting 窗口视为临界目标。
+- **预扣/pre-lock**：网关真实 `current_spend = settled + active pre-authorisations`，准入检查 `settled + holds + 新请求 hold <= limit`。因此 3.32.0 的 `rawUsed = max(settled, rawUsed)` 判墙保留，并用于 near 热刷新；只有在窗口有效（未过期）时才计入。
+- **配额轮询失败 ≠ Key 坏了**：`usable()` 对 `timeout / network / server-error / rate-limited / invalid-response / key-resolve-timeout / http-error` 的 `ok:false` 行继续视为可用（保留粘性缓存；新分配/迁移目标优先探针正常的 Key），只有 `unauthorized / no-key:*` 或未知错误超过 `FAILURE_GRACE_MS` 才不可用。25 天测试里约一半迁移源于把 `ok:false` 当坏 Key；`samples` 现额外记录 `error` 与 `failingMs` 以便区分。
+- **预锁 422 可随回落恢复**：预算 422 仍会让该 Key 立即退出选择；但若它是网关预扣（当前花费含在途 hold）造成的临时预锁，在 422 之后完成的一次新配额轮询若显示 Key 未 blocked、且最紧窗口仍有正 headroom（$3 之外），`clearRecoveredBudgetHold` 会提前释放 in-memory 持有，不必等到窗口 reset 才重新使用这把 Key。429 速率限流不受此逻辑影响；422 之前抓到的旧行不能证明恢复。
+- **failover 与 pre-step 竞态**：pre-step 在 `await` 近墙/恢复刷新之后重新读取 `agent.model.current()`，不再用 await 前捕获的旧 current 覆盖同会话已生效的 failover 选择，switch 日志 from 与实际 select from 一致。
+- **饱和期 failover 目标**：`moveLiveAgentsOff` 跳过最紧窗口已无正余量（headroom ≤ 0）的目标，避免把会话迁到一个必然立刻 422 的已耗尽 Key；全池饱和时不再产生无意义迁移。
+- **测试补强**：`absolute-budget.test.js` 增补窗口过期/resetting、pre-lock rawUsed、探针失败分类；`pre-step.test.js` 增补 failover 在 pre-step await 期间到达的竞态回归测试。全量 `node --test test/*.test.js` **217 pass / 0 fail**（2026-12-20）。
+
+测试框架同步升级（valentines `C:\Users\king_\quota-loadtest-e1`）：假 Key 每次请求先按独立估计预扣（hold 可能高于或低于实际成本），`current_spend` 先升后结算回落/补差；准入把在途 hold 算进 limit，因此会出现真实 pre-lock 422；3h/12h/24h 窗口各自重置，并在边界后按 Key/窗口确定性延迟（0–180 虚拟秒）继续上报旧 `reset_at`（插件看到 resetting/预锁态）后才切换到新窗口读数。
 
 ## Hover cards (3.31.0)
 

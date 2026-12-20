@@ -157,6 +157,7 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
     .map((entry) => Math.max(0, ...(Array.isArray(entry.windows) ? entry.windows : []).map((window) => (window && typeof window.ratio === 'number' ? window.ratio : 0)), 0))
     .reduce((a, b) => Math.max(a, b), 0)
   const held = (Array.isArray(keys) ? keys : []).find((entry) => entry && entry.provider === current.provider)
+  const now = typeof options.now === 'number' ? options.now : Date.now()
   // A key that is blocked, failing its quota probe or disabled must never be kept: sticky is a
   // cache-affinity preference, not a promise to keep using a broken key.
   // `usable` tolerates a fresh failure: one slow poll must not move a conversation.
@@ -172,13 +173,12 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
     // healthy key must not be abandoned just because another one is quieter.
     if (typeof sessionId === 'string') setSticky(sessionId, current.provider)
     // 3.32.0: absolute-unit wall when the row has numeric limits/used; ratio only for legacy rows.
-    const atWall = budgetHealth(held).atWall
+    const atWall = budgetHealth(held, now).atWall
     // A key the user picked by hand stays until it reaches the wall (R-S1, user 2026-12-14).
     if (!atWall && isSessionPinned(sessionId)) {
       migrateWatch.delete(sessionId)
       return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'pinned' }
     }
-    const now = typeof options.now === 'number' ? options.now : Date.now()
     const others = (Array.isArray(keys) ? keys : []).filter((entry) => entry && typeof entry.provider === 'string'
       && entry.provider.startsWith('ustc-') && entry.provider !== PROVIDER
       && (allowed === null || allowed === undefined || allowed.has(entry.provider))
@@ -189,7 +189,7 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
     // settled number and is skipped here; idleView marks it critical so it is not a target.
     const surplusOf = (id) => {
       const entry = (Array.isArray(keys) ? keys : []).find((k) => k && k.provider === id)
-      return budgetHealth(entry).surplus
+      return budgetHealth(entry, now).surplus
     }
     // Most idle candidate by the layered view: live requests first, then absolute headroom, then
     // quota ratio, then time pressure. Only ever called for FRESH allocations or for choosing
@@ -255,8 +255,12 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
         migrateWatch.delete(sessionId)
         return stay()
       }
-      const comfortable = withRoom.filter((entry) => idleView(entry, now).critical === false)
-      const target = mostIdle(comfortable.length > 0 ? comfortable : withRoom)
+      // Prefer keys whose quota probe is healthy; a transient probe failure must not make a
+      // perfectly good roomy key lose to another key that is also failing its probe.
+      const probed = withRoom.filter((entry) => entry.ok !== false)
+      const roomPool = probed.length > 0 ? probed : withRoom
+      const comfortable = roomPool.filter((entry) => idleView(entry, now).critical === false)
+      const target = mostIdle(comfortable.length > 0 ? comfortable : roomPool)
       migrateWatch.delete(sessionId)
       if (typeof sessionId === 'string') setSticky(sessionId, target.provider)
       return { provider: target.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'reserve' }
@@ -378,6 +382,8 @@ function appendQuotaSample(now, keys) {
       return {
         p: key.provider,
         ok: key.ok !== false,
+        error: key.error || null,
+        failingMs: typeof key.failingMs === 'number' ? key.failingMs : null,
         scope: key.budgetScope || null,
         blocked: key.blocked === true,
         rl: key.rateLimited === true,
@@ -492,19 +498,36 @@ export const NEAR_RESERVE_UNITS = 1.0
  * Returns null for a window with no usable ratio/used. `measured` is true when limit and used
  * are numeric in units; only then is the absolute reserve applied.
  */
-export function windowBudget(window) {
+export function windowBudget(window, now = null) {
   if (!window || typeof window !== 'object') return null
+  // A window whose resetAt is already in the past, or which upstream marks resetting, is
+  // pre-locked/rolling over: its old used figure must not trigger a wall decision. Otherwise
+  // a cached pre-reset snapshot made conversations leave just after 00:00/03:00/12:00 even
+  // though upstream had already reset the window to zero.
+  if (window.state === 'resetting') return null
+  if (now !== null && typeof window.resetAt === 'string') {
+    const resetMs = Date.parse(window.resetAt)
+    if (Number.isFinite(resetMs) && resetMs <= now) return null
+  }
   const hasLimit = typeof window.limit === 'number' && Number.isFinite(window.limit) && window.limit > 0
   const reportedRatio = typeof window.ratio === 'number' && Number.isFinite(window.ratio) ? window.ratio : null
   const settledUsed = typeof window.used === 'number' && Number.isFinite(window.used) ? window.used : null
   const rawUsed = typeof window.rawUsed === 'number' && Number.isFinite(window.rawUsed) ? window.rawUsed : null
   if (hasLimit && (settledUsed !== null || reportedRatio !== null)) {
     const used = settledUsed !== null ? settledUsed : reportedRatio * window.limit
+    // Pre-authorisations (rawUsed) lock real capacity on the gateway: admission checks
+    // settled + active holds + the new request's hold against the limit. Guarding with the
+    // larger of settled and reported usage is therefore protective, especially under
+    // concurrency. Expired/resetting windows are handled above so a cached pre-reset spike
+    // does not masquerade as a live hold.
+    const lockedOut = rawUsed !== null && rawUsed >= window.limit - 1e-9
     const guardUsed = rawUsed !== null ? Math.max(used, rawUsed) : used
     const remaining = window.limit - guardUsed
     const reserve = Math.min(reserveUnitsFor(window.id), window.limit / 2)
     const ratio = reportedRatio !== null ? reportedRatio : used / window.limit
-    return { measured: true, ratio, headroom: remaining, remaining, reserve, surplus: remaining - reserve }
+    const reportedRemaining = rawUsed !== null ? window.limit - rawUsed : remaining
+    const holdNear = rawUsed !== null && (reportedRemaining - reserve) <= NEAR_RESERVE_UNITS
+    return { measured: true, ratio, headroom: remaining, remaining, reserve, surplus: remaining - reserve, lockedOut, reportedRemaining, holdNear }
   }
   const ratio = reportedRatio !== null ? reportedRatio : (hasLimit && settledUsed !== null ? settledUsed / window.limit : null)
   if (ratio === null) return null
@@ -519,13 +542,21 @@ export function windowBudget(window) {
  * `near`: any window is at wall or within NEAR_RESERVE_UNITS above its reserve.
  * `surplus`: smallest remaining-above-reserve across windows, in units (Infinity when unknown).
  */
-export function budgetHealth(entry) {
+export function budgetHealth(entry, now = null) {
   const views = []
   for (const window of Array.isArray(entry && entry.windows) ? entry.windows : []) {
-    const b = windowBudget(window)
+    const b = windowBudget(window, now)
     if (b !== null) views.push({ ...b, id: window.id })
   }
-  let atWall = false, near = false, surplus = null, headroom = null, worstRatio = 0, measured = false
+  let atWall = false, near = false, surplus = null, headroom = null, worstRatio = 0, measured = false, resetting = false
+  for (const window of Array.isArray(entry && entry.windows) ? entry.windows : []) {
+    if (!window) continue
+    if (window.state === 'resetting') { resetting = true; continue }
+    if (now !== null && typeof window.resetAt === 'string') {
+      const resetMs = Date.parse(window.resetAt)
+      if (Number.isFinite(resetMs) && resetMs <= now) resetting = true
+    }
+  }
   for (const v of views) {
     if (v.measured) {
       measured = true
@@ -534,6 +565,7 @@ export function budgetHealth(entry) {
         if (v.surplus <= 0) atWall = true
         if (v.surplus <= NEAR_RESERVE_UNITS) near = true
       }
+      if (v.holdNear === true) near = true
     } else if (v.ratio >= WALL_RATIO) {
       atWall = true; near = true
     } else if (v.ratio >= WALL_RATIO - 0.05) {
@@ -542,7 +574,7 @@ export function budgetHealth(entry) {
     if (v.headroom !== null && (headroom === null || v.headroom < headroom)) headroom = v.headroom
     if (v.ratio > worstRatio) worstRatio = v.ratio
   }
-  return { atWall, near, surplus: surplus === null ? Number.POSITIVE_INFINITY : surplus, headroom, worstRatio, measured }
+  return { atWall, near, surplus: surplus === null ? Number.POSITIVE_INFINITY : surplus, headroom, worstRatio, measured, resetting }
 }
 
 /**
@@ -563,6 +595,10 @@ export const FAILURE_GRACE_MS = 120_000
  * unusable, so the pool has to learn this from a failed turn and steer away from that key.
  */
 const rateLimitedUntil = new Map()
+// Providers currently held because of a budget 422 (as opposed to a request-rate 429). A budget
+// 422 can be caused by a pre-authorisation hold that later falls back after settlement; such a
+// hold may be released early once a fresh quota row proves the key is again above its reserve.
+const budgetRateLimited = new Map() // provider -> failure wall-clock ms; only a newer successful poll may release it
 
 /**
  * How long without a step counts as "this conversation was not running".
@@ -736,7 +772,7 @@ export function budgetHoldUntilForMessage(entry, message, now, fallbackMs = 60_0
 /** Durable record of observed 422/429 events, so a natural one is provable later. */
 const rateLimitEvents = []
 
-function noteRateLimit(providerId, message, now, explicitUntil = null) {
+export function noteRateLimit(providerId, message, now, explicitUntil = null) {
   if (typeof providerId !== 'string' || providerId === '') return
   if (!isRateLimitMessage(message)) return
   // S3 evidence: keep a small ring of every observed rate-limit rejection (provider, status, when,
@@ -747,6 +783,32 @@ function noteRateLimit(providerId, message, now, explicitUntil = null) {
   const until = Number.isFinite(explicitUntil) ? explicitUntil : parseRateLimitReset(message, now)
   const current = rateLimitedUntil.get(providerId) ?? 0
   if (until > current) rateLimitedUntil.set(providerId, until)
+  const text = String(message || '')
+  const status = upstreamStatusOf(message)
+  if (status === 422 || /ExceededBudget|budget_exceeded|Budget has been exceeded|over budget/i.test(text)) {
+    budgetRateLimited.set(providerId, Math.max(budgetRateLimited.get(providerId) || 0, now))
+  }
+}
+
+/**
+ * A budget 422 from the gateway may be a temporary pre-lock: current_spend includes in-flight
+ * pre-authorisations and falls back when they settle. If the latest quota row shows the key is
+ * not blocked and still has positive headroom outside its reserve, drop the in-memory hold so the
+ * next step can use that recovered capacity instead of waiting hours for a window reset.
+ */
+export function clearRecoveredBudgetHold(entry, now = Date.now()) {
+  if (!entry || typeof entry.provider !== 'string' || !budgetRateLimited.has(entry.provider)) return false
+  if (entry.ok === false || entry.blocked === true) return false
+  const heldAt = budgetRateLimited.get(entry.provider)
+  const fetchedAt = typeof entry.fetchedAt === 'string' ? Date.parse(entry.fetchedAt) : NaN
+  // The row that existed BEFORE the 422 cannot prove recovery: require a poll completed after it.
+  if (!Number.isFinite(fetchedAt) || fetchedAt <= heldAt) return false
+  const candidate = entry.rateLimited === true ? { ...entry, rateLimited: false } : entry
+  const health = budgetHealth(candidate, now)
+  if (!health.measured || health.atWall || health.headroom === null || health.headroom <= 0) return false
+  rateLimitedUntil.delete(entry.provider)
+  budgetRateLimited.delete(entry.provider)
+  return true
 }
 
 /**
@@ -844,7 +906,7 @@ function logRateLimitFailure(providerId, sessionId, errorText, now) {
 export function rateLimitedFor(providerId, now) {
   const until = rateLimitedUntil.get(providerId)
   if (until === undefined) return 0
-  if (now >= until) { rateLimitedUntil.delete(providerId); return 0 }
+  if (now >= until) { rateLimitedUntil.delete(providerId); budgetRateLimited.delete(providerId); return 0 }
   return until - now
 }
 
@@ -869,7 +931,7 @@ export function mustRotateDefault(currentEntry, vanished) {
   // No default at all (first run): the pool has to seed one, or new conversations have none.
   if (currentEntry === undefined || currentEntry === null) return true
   // 3.32.0: absolute reserve when the row has units; ratio is only the legacy fallback.
-  if (budgetHealth(currentEntry).atWall) return true
+  if (budgetHealth(currentEntry, Date.now()).atWall) return true
   return !usable(currentEntry)
 }
 
@@ -880,6 +942,15 @@ export function usable(entry) {
   // A key the gateway is rejecting for request rate cannot serve, however empty its budget.
   if (entry.rateLimited === true) return false
   if (entry.ok !== false) return true
+  // A failed quota PROBE is not a failed key. Network blips, gateway 5xx/timeouts and even a
+  // short 429 on /key/info only mean the quota number is stale; kicking every conversation off
+  // the key because of that destroys prompt caches (25-day stress: 861 healthy-source moves).
+  // Only credential/auth failures are treated as fatal immediately; unknown error codes keep
+  // the old grace-period behaviour for compatibility.
+  const code = typeof entry.error === 'string' ? entry.error : ''
+  if (code === 'unauthorized' || code.startsWith('no-key') || code.startsWith('no-credentials')) return false
+  if (code === 'timeout' || code === 'network' || code === 'server-error' || code === 'rate-limited'
+    || code === 'invalid-response' || code === 'key-resolve-timeout' || code === 'http-error') return true
   return (entry.failingMs || 0) < FAILURE_GRACE_MS
 }
 
@@ -978,7 +1049,7 @@ function windowsForIdle(entry, now) {
   const views = []
   for (const window of Array.isArray(entry && entry.windows) ? entry.windows : []) {
     if (!window) continue
-    const budget = windowBudget(window)
+    const budget = windowBudget(window, now)
     if (budget === null) continue
     const length = WINDOW_LENGTH_MS[window.id]
     let projected = null
@@ -1032,16 +1103,19 @@ export function idleView(entry, now = Date.now()) {
   // A key with a window mid-rollover has unknown quota for a few seconds. It is not a
   // comfortable target for a fresh allocation or a migration until fresh numbers arrive.
   const resetting = (Array.isArray(entry && entry.windows) ? entry.windows : [])
-    .some((window) => window && window.state === 'resetting')
+    .some((window) => window && (window.state === 'resetting'
+      || (typeof window.resetAt === 'string' && Number.isFinite(Date.parse(window.resetAt)) && Date.parse(window.resetAt) <= now)))
+  const probeDown = !!(entry && entry.ok === false)
   const inFlight = inFlightOf(entry && entry.provider)
   const recent = recentAllocationsOf(entry && entry.provider)
   const pressure = requestPressureOf(entry, now)
   return {
     provider: entry && entry.provider,
     resetting,
+    probeDown,
     pressure,
     inFlight,
-    critical: !!(entry && entry.blocked === true) || resetting || atWall
+    critical: !!(entry && entry.blocked === true) || resetting || probeDown || atWall
       || (pressure !== null && pressure >= RPM_CRITICAL_PRESSURE),
     load: inFlight + recent,
     inFlight,
@@ -1107,13 +1181,14 @@ export function pickPoolKey(keys, sessionId, allowed = null) {
   }
   const measured = all.filter((entry) => worstOf(entry) !== null)
   const entries = measured.length > 0 ? measured : all
+  const now = Date.now()
   const stickyProvider = typeof sessionId === 'string' ? poolSticky.get(sessionId) : undefined
   if (typeof stickyProvider === 'string') {
     const held = entries.find((entry) => entry.provider === stickyProvider)
     // Keep the conversation on its key until it reaches the wall. For measured rows the wall is
     // the absolute reserve ($RESERVE_UNITS left in any window), not a 90% ratio; a key with
     // $8.28 or more absolute headroom is not abandoned for a neighbour with less (3.32.0).
-    if (held && worstOf(held) !== null && !budgetHealth(held).atWall) return { provider: held.provider, reason: 'sticky' }
+    if (held && worstOf(held) !== null && !budgetHealth(held, now).atWall) return { provider: held.provider, reason: 'sticky' }
   }
   // Fresh allocations (a new conversation, a subagent's first step, or a conversation that must
   // leave a broken key) use the full layered idleness view: not critical (quota wall / reserve),
@@ -1121,10 +1196,10 @@ export function pickPoolKey(keys, sessionId, allowed = null) {
   // quota ratio, then time pressure. Picking by headroom alone sent every new conversation and
   // every sibling subagent to the same single key until the next poll or a 429; picking by
   // one dimension alone was the bug either way.
-  const now = Date.now()
   const views = entries.map((entry) => idleView(entry, now))
   const comfortable = views.filter((view) => !view.critical)
-  const pool = comfortable.length > 0 ? comfortable : views
+  const probed = views.filter((view) => !view.probeDown)
+  const pool = comfortable.length > 0 ? comfortable : (probed.length > 0 ? probed : views)
   let best = pool[0]
   for (const view of pool) if (isMoreIdle(view, best)) best = view
   if (typeof sessionId === 'string') setSticky(sessionId, best.provider)
@@ -1238,7 +1313,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.32.0';
+const PLUGIN_VERSION = '3.32.1';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1465,10 +1540,11 @@ export function apply(ctx, config) {
         .filter((entry) => entry === null || entry === undefined || !wasRemoved(entry.provider))
         .map((entry) => {
           if (!entry) return entry
-          let row = entry
+          const recoveredHold = clearRecoveredBudgetHold(entry, now)
+          let row = recoveredHold && entry.rateLimited === true ? { ...entry, rateLimited: false } : entry
           if (enabledOverride.has(entry.provider) && row.enabled !== enabledOverride.get(entry.provider)) row = { ...row, enabled: enabledOverride.get(entry.provider) }
           row = { ...row, rpmUsed: requestsLastMinute(entry.provider, now), inflight: inFlightOf(entry.provider) }
-          if (rateLimitedFor(entry.provider, now) <= 0) return row
+          if (rateLimitedFor(entry.provider, now) <= 0) return row.rateLimited === true ? { ...row, rateLimited: false } : row
           return row.rateLimited === true ? row : { ...row, rateLimited: true }
         })
       const rawAllowed = poolProviders()
@@ -1482,6 +1558,13 @@ export function apply(ctx, config) {
           const sessionId = agent.session && typeof agent.session.id === 'string' ? agent.session.id : null
           const pick = pickPoolKey(snapshotKeys, sessionId, allowed)
           if (pick === null || pick.provider === failedProvider) continue
+          // Never rotate a live conversation onto a key whose tightest window is already <= 0:
+          // under saturation that merely chains another guaranteed 422 and adds a pointless
+          // migration. A target still inside its reserve but with positive headroom may succeed
+          // and remains eligible.
+          const targetRow = (snapshotKeys || []).find((row) => row && row.provider === pick.provider)
+          const targetHealth = budgetHealth(targetRow, now)
+          if (targetHealth.measured && targetHealth.headroom !== null && targetHealth.headroom <= 0) continue
           agent.model.select({
             provider: pick.provider,
             model: current.model,
@@ -1877,12 +1960,13 @@ export function apply(ctx, config) {
         .filter((entry) => entry === null || typeof entry === 'undefined' || !wasRemoved(entry.provider))
         .map((entry) => {
           if (!entry) return entry
-          let row = entry
+          const recoveredHold = clearRecoveredBudgetHold(entry, Date.now())
+          let row = recoveredHold && entry.rateLimited === true ? { ...entry, rateLimited: false } : entry
           if (enabledOverride.has(entry.provider) && row.enabled !== enabledOverride.get(entry.provider)) {
             row = { ...row, enabled: enabledOverride.get(entry.provider) }
           }
           row = { ...row, rpmUsed: requestsLastMinute(entry.provider, now), inflight: inFlightOf(entry.provider) }
-          if (rateLimitedFor(entry.provider, now) <= 0) return row
+          if (rateLimitedFor(entry.provider, now) <= 0) return row.rateLimited === true ? { ...row, rateLimited: false } : row
           return row.rateLimited === true ? row : { ...row, rateLimited: true }
         })
       const allowed = (() => {
@@ -1942,7 +2026,7 @@ export function apply(ctx, config) {
       // Load persisted conversation affinity before anything reads poolSticky (the pin check below
       // reads it too). Without this a plugin reload made every live conversation look new.
       ensureStickyLoaded()
-      const current = agent && agent.model && typeof agent.model.current === 'function' ? agent.model.current() : null
+      let current = agent && agent.model && typeof agent.model.current === 'function' ? agent.model.current() : null
       // Declared before first use: referencing a const above its declaration throws a TDZ
       // ReferenceError, which the catch-all below would swallow -- and then the pool silently
       // makes no decision at all (2026-12-14: this is why valentines recorded zero moves).
@@ -1957,12 +2041,13 @@ export function apply(ctx, config) {
         .filter((entry) => entry === null || typeof entry === 'undefined' || !wasRemoved(entry.provider))
         .map((entry) => {
           if (!entry) return entry
-          let row = entry
+          const recoveredHold = clearRecoveredBudgetHold(entry, Date.now())
+          let row = recoveredHold && entry.rateLimited === true ? { ...entry, rateLimited: false } : entry
           if (enabledOverride.has(entry.provider) && row.enabled !== enabledOverride.get(entry.provider)) {
             row = { ...row, enabled: enabledOverride.get(entry.provider) }
           }
           row = { ...row, rpmUsed: requestsLastMinute(entry.provider, Date.now()), inflight: inFlightOf(entry.provider) }
-          if (rateLimitedFor(entry.provider, Date.now()) <= 0) return row
+          if (rateLimitedFor(entry.provider, Date.now()) <= 0) return row.rateLimited === true ? { ...row, rateLimited: false } : row
           return row.rateLimited === true ? row : { ...row, rateLimited: true }
         })
       const sessionId = agent && agent.session && typeof agent.session.id === 'string' ? agent.session.id : null
@@ -1999,15 +2084,25 @@ export function apply(ctx, config) {
       // the $3 reserve), not the old 85%-of-any-window trigger.
       const nearWallNow = (() => {
         const row = poolSnapshot === null ? null : (poolSnapshot.keys || []).find((entry) => entry && entry.provider === currentId)
-        return row !== null && row !== undefined && budgetHealth(row).near
+        return row !== null && row !== undefined && budgetHealth(row, Date.now()).near
       })()
+      const lastNearRefresh = currentId === null ? undefined : lastNearWallRefreshAt.get(currentId)
+      const nearRefreshNow = Date.now()
       if (currentId !== null && nearWallNow
-        && Date.now() - lastNearWallRefreshAt.get(currentId) >= 10_000) {
-        lastNearWallRefreshAt.set(currentId, Date.now())
+        && (lastNearRefresh === undefined || nearRefreshNow - lastNearRefresh >= 10_000)) {
+        lastNearWallRefreshAt.set(currentId, nearRefreshNow)
         try {
           const fresh = await reader.refreshProvider(currentId)
           replaceSnapshotRow(fresh)
         } catch { /* keep the cached view */ }
+      }
+      // A sibling's 422 can run the fail-safe microtask while this pre-step awaits the resume /
+      // near-wall refresh above. Re-read the model cursor before deciding: using the captured
+      // pre-await current made pre-step overwrite the failover choice and logged a stale 'from'
+      // (3.32.0 25-day stress: 19 races).
+      if (agent && agent.model && typeof agent.model.current === 'function') {
+        const latest = agent.model.current()
+        if (latest && typeof latest.provider === 'string') current = latest
       }
       // Rebuild the decision view from the (possibly just refreshed) snapshot: the first mapping
       // above was taken before the resume/near-wall polls and must not decide on stale numbers.
@@ -2015,12 +2110,13 @@ export function apply(ctx, config) {
         .filter((entry) => entry === null || typeof entry === 'undefined' || !wasRemoved(entry.provider))
         .map((entry) => {
           if (!entry) return entry
-          let row = entry
+          const recoveredHold = clearRecoveredBudgetHold(entry, Date.now())
+          let row = recoveredHold && entry.rateLimited === true ? { ...entry, rateLimited: false } : entry
           if (enabledOverride.has(entry.provider) && row.enabled !== enabledOverride.get(entry.provider)) {
             row = { ...row, enabled: enabledOverride.get(entry.provider) }
           }
           row = { ...row, rpmUsed: requestsLastMinute(entry.provider, Date.now()), inflight: inFlightOf(entry.provider) }
-          if (rateLimitedFor(entry.provider, Date.now()) <= 0) return row
+          if (rateLimitedFor(entry.provider, Date.now()) <= 0) return row.rateLimited === true ? { ...row, rateLimited: false } : row
           return row.rateLimited === true ? row : { ...row, rateLimited: true }
         })
       const allowed = (() => {
@@ -3220,7 +3316,7 @@ export function createReader(ctx, settings, poolKeySource = null) {
 
     // Any key near its absolute reserve (or, legacy, its ratio wall) speeds the poll up: the
     // cached reading is then most likely to be stale at the moment a step picks its key.
-    const anyHot = keys.some((key) => key && budgetHealth(key).near);
+    const anyHot = keys.some((key) => key && budgetHealth(key, Date.now()).near);
     const pollAfterMs = keys.length === 0
       ? 30000
       : anyResetting

@@ -594,3 +594,39 @@ test('3.32.0 fail-safe: a 422 pushes live agents still on that key onto a health
   for (const hook of preStep(hooks)) await hook({ agent: after.agent, step: 8 }, () => {})
   assert.equal(after.selects.length, 0, 'the pushed-to key is healthy and stays: ' + JSON.stringify(after.selects))
 })
+
+test('3.32.1 race: a failover selection arriving while pre-step awaits the quota refresh is respected', async (t) => {
+  // 25-day stress found 19 cases where pre-step captured current=a, awaited refreshProvider, and
+  // meanwhile the 422 failover microtask selected b. Pre-step then decided using stale a and
+  // overwrote b (or logged the wrong from). After the await it must re-read model.current().
+  const keys = [{ id: 'q1', credential: 'USTC_POOL_Q1_API_KEY' }, { id: 'q2', credential: 'USTC_POOL_Q2_API_KEY' }]
+  const { hooks } = await mount(t, { keys, ratios: { USTC_POOL_Q1_API_KEY: 0.98, USTC_POOL_Q2_API_KEY: 0.1 } })
+  const originalFetch = globalThis.fetch
+  let releaseFetch = null
+  let fetchStartedResolve = null
+  const fetchStarted = new Promise((resolve) => { fetchStartedResolve = resolve })
+  const gate = new Promise((resolve) => { releaseFetch = resolve })
+  globalThis.fetch = async (url, init) => {
+    const auth = String((init && init.headers && init.headers.authorization) || '')
+    if (auth.includes('USTC_POOL_Q1_API_KEY')) { fetchStartedResolve(); await gate }
+    return originalFetch(url, init)
+  }
+  t.after(() => { globalThis.fetch = originalFetch })
+  let provider = 'ustc-q1'
+  const selects = []
+  const agent = {
+    session: { id: 'session-race' }, options: { subagentDepth: 0 },
+    model: {
+      current: () => ({ provider, model: 'deepseek-flash' }),
+      select: (choice) => { selects.push({ from: provider, ...choice }); provider = choice.provider },
+    },
+  }
+  const hook = preStep(hooks)[0]
+  const pending = hook({ agent, step: 6 }, () => {})
+  await fetchStarted
+  provider = 'ustc-q2' // sibling 422 failover microtask changed the model cursor during the await
+  releaseFetch()
+  await pending
+  assert.equal(selects.length, 0, 'pre-step must keep the failover choice q2 instead of deciding from stale q1: ' + JSON.stringify(selects))
+  assert.equal(provider, 'ustc-q2')
+})

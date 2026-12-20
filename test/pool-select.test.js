@@ -92,7 +92,7 @@ test('a fresh failure does not move a conversation', () => {
   const move = nextSelectionFor({ provider: 'ustc-a', model: 'm' }, keys, 'session-1', { allowed: new Set(['ustc-a', 'ustc-b']) })
   assert.equal(move.changed, false, 'a blip must not move the conversation: ' + JSON.stringify(move))
   assert.equal(move.provider, 'ustc-a')
-  assert.equal(pickPoolKey(keys, 'session-new').provider, 'ustc-a', 'a freshly failing key is still usable')
+  assert.equal(pickPoolKey(keys, 'session-new').provider, 'ustc-b', 'a fresh conversation prefers a key whose quota probe is working')
 })
 
 test('a persisted failure does move it', () => {
