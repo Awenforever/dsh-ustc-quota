@@ -23,6 +23,27 @@
 - **单 Key 刷新不再丢 24h 窗口：** `refreshProvider()` 现在与完整快照共用 `decorateKeys()`，保留 user-scoped Key 的派生 24h、限流冻结、user-budget 封顶和压力字段。修复前 pre-step 刷新后把 raw 行写回快照，lja 的 24h（实际 99.9%）从快照消失、只剩 3h/12h（最差 59.6%），才出现 18:32 把会话从最有余量的 flh 迁到即将 24h 封顶的 lja、随后 lja 返回 `ExceededBudget: User=... Spend=100.1206188 Budget=100.0` 的怪象。
 - 回归测试：`test/absolute-budget.test.js`（两次 17:2x/18:3x 快照、$3 绝对余量、rawUsed、旧比率回退）、`test/refresh-provider.test.js`（派生 24h 经过 refreshProvider 仍在）、`test/pre-step.test.js` 的 fail-safe 用例；全量 `node --test test/*.test.js` 213 pass / 0 fail（2026-12-20）。
 
+## 3.33.0 同步重路由（消除一步滞后）
+
+- 宿主在 pre-step **之前**冻结本 step 的 modelSelection，所以 pre-step/failover 的 `model.select()` 只影响下一步。3.33.0 在 `llm/stream` hook 里补上最后一道：
+  - 若该会话的 `agent.model.current()` 已指向另一把健康的新 Key（pre-step/reserve 或 failover 已选），当前请求直接通过 `ctx.get('llm').stream({...options, provider: pending.provider, model: pending.model})` **同一步重路由**到新 Key；
+  - 若冻结的旧 Key 在派发时已墙/不可用且 cursor 还在旧 Key，则现场 `nextSelectionFor` 选新 Key、`model.select` 并重路由；
+  - 内层调用会再次经过 `llm/stream` hook，用 `WeakSet reroutedStreamOptions` 保证只观察/计数一次、不递归重路由；若无 `llm` 服务则回落原行为。switch 日志新增 trigger=`reroute`。
+- **派发前异步刷新 + 检查（3.33.0）**：`llm/stream` 的 observed generator 在真正消费上游前，对冻结 Key 若探针失败/未 measured/剩余在 $4 内先 `await reader.refreshProvider()`；若新读数显示到墙且 cursor 不在健康 Key，则用 `ctx.llm.stream` 同一步重路由。
+- **无内容 422/429 的透明同一步重试（3.33.0）**：上游在还没输出任何 `text-delta`/`block-end` 前返回 422（预算/预扣）或 429 时，先用当前快照选一把健康 Key（mark old rateLimited，排除其他不可用 Key），立即在 `llm/stream` 内重试同一请求；宿主只看到最终成功或最终失败。已有输出后的 422/429 不会重试，避免重复内容。
+- **复位后陈旧 blocked 自动复活**：`reviveBlockedRow` 在各选择快照映射中按当前时间重算 cached row 的 blocked（无 active user-budget hit 且没有任何未过期窗口 ratio>=1 时清除），避免午夜/窗口重置后叠加探针故障导致所有 Key 一直 blocked。
+- **探针故障保留最近可用窗口**：failure 行始终保留 cache.lastSuccess 的窗口并标 stale（不再按短 TTL 丢掉），直到有新成功轮询或窗口按 resetAt 过期（由 `windowBudget(now)`/`reviveBlockedRow` 处理），避免网络故障期间全池变 unmeasured 后盲目 failover/prelock。
+- **探针失败不触发 reroute**：pre-dispatch 刷新若返回 `ok:false`（timeout/network 等），保留原行并继续走冻结 Key；只有成功的新读数显示到墙才 reroute。
+- **user-level 预算 422 也可随回落恢复**：`decorateKeys` 应用 `userBudgetHits` 前检查 `fetchedAt > hit.at` 的新轮询；若派生 24h active 且剩余 >$3，则清除该 user budget hit 并持久化，24h 预算不再因一次临时预扣 422 锁到午夜。
+- **饱和重试最后兜底**：透明重试在主选择无安全目标时，会尝试可用且最紧窗口仍有正 headroom 的 Key（按 raw headroom 最大），而不是立刻把本次 422 暴露给宿主；全池确实无正 headroom 时才最终失败。
+- 新增 `pre-step.test.js` 同一步重路由、422 透明重试、dispatch 探针失败不 reroute 用例；全量 **223 pass / 0 fail**。
+
+## 3.32.2 去抖与饱和保护
+
+- **自愿迁移回跳冷却**：reserve / rpm 主动迁出后，2 虚拟小时内不再把同一会话迁回刚离开的 Key（除非它是唯一有余量的候选）；fifo 会话最多512。`MIGRATE_RETURN_COOLDOWN_MS = 2h`，修正 `pickPoolKey(..., now)` 使用决策时刻 now 以便冷却与测试一致。
+- **failover 不迁入 wall 目标**：`moveLiveAgentsOff` 只有在目标实测 `budgetHealth.atWall === false`（所有窗口在 $3 保留之外）才迁移；以前允许 headroom>0 但在 reserve 内的目标，饱和时会立刻再次撞上限。
+- 单测 **219 pass / 0 fail**；3.32.2 待 valentines 复测。
+
 ## 3.32.1 负载均衡修复与真实平台语义
 
 **3.32.0 在 valentines 25 虚拟天加速负载（5 假 Key / 8 假会话 / 3600×）中暴露的问题，3.32.1 处理如下：**

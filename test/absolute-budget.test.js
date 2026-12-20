@@ -125,6 +125,51 @@ test('3.32.1 transient quota-probe failures do not make a key unusable; auth fai
   assert.equal(mod.pickPoolKey(keys, 's-fresh').provider, 'ustc-b', 'fresh allocation prefers a key with a working quota probe')
 })
 
+test('3.32.2 voluntary reserve migrations avoid returning to recently left keys for 2h', async () => {
+  const mod = await import('../index.js')
+  const now = 100_000_000
+  const reserve = mod.MIGRATE_RETURN_COOLDOWN_MS
+  assert.equal(reserve, 2 * 3600_000)
+  const mk = (id, used) => ({ provider: 'ustc-' + id, enabled: true, ok: true, windows: [win('3h', 30, used)] })
+  const allowed = new Set(['ustc-a', 'ustc-b', 'ustc-c', 'ustc-d'])
+  const first = mod.nextSelectionFor({ provider: 'ustc-a', model: 'm' }, [mk('a', 28.4), mk('b', 10), mk('c', 15)], 'session-cooldown', { allowed, now })
+  assert.equal(first.changed, true)
+  assert.equal(first.reason, 'reserve')
+  assert.equal(first.provider, 'ustc-b', 'b has the most headroom: ' + JSON.stringify(first))
+  const second = mod.nextSelectionFor({ provider: 'ustc-b', model: 'm' }, [mk('a', 5), mk('b', 28.4), mk('c', 15)], 'session-cooldown', { allowed, now: now + 60_000 })
+  assert.equal(second.changed, true)
+  assert.equal(second.provider, 'ustc-c', 'a was just left voluntarily and is cooling; choose c: ' + JSON.stringify(second))
+  // After 2h the cooling key may be used again (and b/c still within their own cooldowns).
+  const third = mod.nextSelectionFor({ provider: 'ustc-c', model: 'm' }, [mk('a', 4), mk('b', 10), mk('c', 28.4)], 'session-cooldown', { allowed, now: now + reserve + 1 })
+  assert.equal(third.changed, true)
+  assert.equal(third.provider, 'ustc-a', 'a is off cooldown and idlest: ' + JSON.stringify(third))
+})
+
+test('3.33.0 dispatch safety: a transient probe failure with known healthy windows does not force a reroute', async () => {
+  const mod = await import('../index.js')
+  const now = 100_000_000
+  const probeTimeout = { provider: 'ustc-probe-a', enabled: true, ok: false, error: 'timeout', failingMs: mod.FAILURE_GRACE_MS + 1, windows: [win('3h', 30, 4)] }
+  assert.equal(mod.usable(probeTimeout), true)
+  assert.equal(mod.dispatchUnsafe(probeTimeout, now), false, 'known $26 headroom and transient probe failure: dispatch stays')
+  const probeNoData = { provider: 'ustc-probe-b', enabled: true, ok: false, error: 'timeout', windows: [] }
+  assert.equal(mod.dispatchUnsafe(probeNoData, now), true, 'no quota data: refresh/reroute before dispatch')
+  const wall = { provider: 'ustc-probe-c', enabled: true, ok: true, windows: [win('3h', 30, 28)] }
+  assert.equal(mod.dispatchUnsafe(wall, now), true)
+  const healthy = { provider: 'ustc-probe-d', enabled: true, ok: true, windows: [win('3h', 30, 5)] }
+  assert.equal(mod.dispatchUnsafe(healthy, now), false)
+})
+
+test('3.33.0 reviveBlockedRow clears a cached blocked flag once its window reset passed', async () => {
+  const mod = await import('../index.js')
+  const now = 120_000_000
+  const expired = { provider: 'ustc-revive-a', enabled: true, ok: false, error: 'timeout', blocked: true, windows: [win('3h', 30, 30, { resetAt: new Date(now - 1000).toISOString(), state: 'active' })] }
+  const revived = mod.reviveBlockedRow(expired, now)
+  assert.equal(revived.blocked, false, 'expired window no longer justifies blocked')
+  assert.equal(mod.usable(revived), true)
+  const active = { provider: 'ustc-revive-b', enabled: true, ok: true, blocked: true, windows: [win('3h', 30, 30, { resetAt: new Date(now + 3600e3).toISOString(), state: 'active' })] }
+  assert.equal(mod.reviveBlockedRow(active, now).blocked, true, 'still-active exhausted window keeps blocked')
+})
+
 test('3.32.0 legacy rows without numeric units keep the ratio fallback', async () => {
   const mod = await import('../index.js')
   const a = { provider: 'ustc-a', enabled: true, ok: true, windows: [{ id: '12h', ratio: 0.95 }] }

@@ -70,6 +70,7 @@ async function mount(t, options = {}) {
       if (name === 'connection') return { requestRejection: () => null }
       if (name === 'agents') return options.agents || { get: () => null, list: () => [] }
       if (name === 'sessionController') return { list: async () => ({ items: [] }), create: async () => ({ sessionId: 's' }), prompt: async () => true }
+      if (name === 'llm') return options.llm
       if (name === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'ustc-' + (keys[0] && keys[0].id), model: 'deepseek-flash' }), saveSelection: async () => {} }
       return undefined
     },
@@ -593,6 +594,54 @@ test('3.32.0 fail-safe: a 422 pushes live agents still on that key onto a health
   const after = makeAgent('ustc-r2', 'session-422-live')
   for (const hook of preStep(hooks)) await hook({ agent: after.agent, step: 8 }, () => {})
   assert.equal(after.selects.length, 0, 'the pushed-to key is healthy and stays: ' + JSON.stringify(after.selects))
+})
+
+test('3.32.2 fail-safe does not push live agents onto a key already inside its reserve', async (t) => {
+  const keys = [{ id: 'w1', credential: 'USTC_POOL_W1_API_KEY' }, { id: 'w2', credential: 'USTC_POOL_W2_API_KEY' }]
+  const { agent, selects } = makeAgent('ustc-w1', 'session-422-walltarget')
+  const { hooks } = await mount(t, { keys, ratios: { USTC_POOL_W1_API_KEY: 0.2, USTC_POOL_W2_API_KEY: 0.99 }, agents: { get: () => null, list: () => [agent] } })
+  const failure = { message: '422: {"message":"ExceededBudget: Key over 3h budget. Spend=$30.0, Limit=$30.00","type":"budget_exceeded","code":"422"}', status: 422 }
+  for (const hook of hooks.get('llm/stream') || []) {
+    async function* upstream() { yield { type: 'finish', reason: { kind: 'error', failure } } }
+    const stream = hook({ sessionId: 'session-422-walltarget', provider: 'ustc-w1', model: 'deepseek-flash' }, () => upstream())
+    for await (const chunk of stream) { void chunk }
+  }
+  assert.equal(selects.length, 0, 'w2 has only $1 headroom inside the $3 reserve: do not migrate there: ' + JSON.stringify(selects))
+})
+
+test('3.32.2 same-step reroute: llm/stream dispatches through the pending healthy selection instead of the frozen old key', async (t) => {
+  const keys = [{ id: 's1', credential: 'USTC_POOL_S1_API_KEY' }, { id: 's2', credential: 'USTC_POOL_S2_API_KEY' }]
+  const agent = { session: { id: 'session-reroute' }, options: { subagentDepth: 0 }, model: { current: () => ({ provider: 'ustc-s2', model: 'deepseek-flash' }), select: () => { throw new Error('should not need another select') } } }
+  const calls = []
+  const llm = { stream: (opts) => { calls.push({ provider: opts.provider, model: opts.model, sessionId: opts.sessionId }); return (async function* () { yield { type: 'text-delta', text: 'ok' }; yield { type: 'finish', reason: { kind: 'stop' } } })() } }
+  const { hooks } = await mount(t, { keys, ratios: { USTC_POOL_S1_API_KEY: 0.98, USTC_POOL_S2_API_KEY: 0.1 }, agents: { get: () => null, list: () => [agent] }, llm })
+  const hook = (hooks.get('llm/stream') || [])[0]
+  assert.ok(hook, 'llm/stream hook exists')
+  const stream = hook({ sessionId: 'session-reroute', provider: 'ustc-s1', model: 'deepseek-flash' }, () => { throw new Error('frozen s1 upstream must be bypassed') })
+  const chunks = []
+  for await (const chunk of stream) chunks.push(chunk.type)
+  assert.equal(calls.length, 1, 'one rerouted inner call')
+  assert.equal(calls[0].provider, 'ustc-s2', 'dispatched through pending healthy key s2: ' + JSON.stringify(calls))
+  assert.deepEqual(chunks, ['text-delta', 'finish'])
+})
+
+test('3.33.0 same-step retry: a pre-content 422 is retried on another healthy key and the host sees only success', async (t) => {
+  const keys = [{ id: 'x1', credential: 'USTC_POOL_X1_API_KEY' }, { id: 'x2', credential: 'USTC_POOL_X2_API_KEY' }]
+  let current = { provider: 'ustc-x1', model: 'deepseek-flash' }
+  const selects = []
+  const agent = { session: { id: 'session-retry-422' }, options: { subagentDepth: 0 }, model: { current: () => current, select: (choice) => { selects.push(choice); current = { provider: choice.provider, model: choice.model } } } }
+  const calls = []
+  const llm = { stream: (opts) => { calls.push(opts.provider); return (async function* () { yield { type: 'text-delta', text: 'ok' }; yield { type: 'finish', reason: { kind: 'stop' } } })() } }
+  const { hooks } = await mount(t, { keys, ratios: { USTC_POOL_X1_API_KEY: 0.2, USTC_POOL_X2_API_KEY: 0.1 }, agents: { get: () => null, list: () => [agent] }, llm })
+  const hook = (hooks.get('llm/stream') || [])[0]
+  const failure = { message: '422: {"message":"ExceededBudget: Key over 3h budget. Spend=$30.01, Limit=$30.00","type":"budget_exceeded","code":"422"}', status: 422 }
+  const stream = hook({ sessionId: 'session-retry-422', provider: 'ustc-x1', model: 'deepseek-flash' }, () => (async function* () { yield { type: 'finish', reason: { kind: 'error', failure } } })())
+  const events = []
+  for await (const chunk of stream) events.push(chunk.type === 'finish' ? 'finish:' + chunk.reason.kind : chunk.type)
+  assert.deepEqual(events, ['text-delta', 'finish:stop'], 'host never sees the transient 422: ' + JSON.stringify(events))
+  assert.deepEqual(calls, ['ustc-x2'], 'retried on x2')
+  assert.equal(selects[0].provider, 'ustc-x2')
+  assert.equal(current.provider, 'ustc-x2')
 })
 
 test('3.32.1 race: a failover selection arriving while pre-step awaits the quota refresh is respected', async (t) => {

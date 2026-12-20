@@ -148,7 +148,8 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
     && current.provider !== PROVIDER
     && ((allowed === null || allowed === undefined || allowed.has(current.provider)) || previouslyPooled)
   if (!owned) return null
-  const pick = pickPoolKey(keys, sessionId, allowed)
+  const now = typeof options.now === 'number' ? options.now : Date.now()
+  const pick = pickPoolKey(keys, sessionId, allowed, now)
   if (pick === null) return null
   // A conversation the user pointed at a healthy key stays there; only a delegated child is
   // allocated immediately, and any agent moves once its key reaches the wall.
@@ -157,7 +158,6 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
     .map((entry) => Math.max(0, ...(Array.isArray(entry.windows) ? entry.windows : []).map((window) => (window && typeof window.ratio === 'number' ? window.ratio : 0)), 0))
     .reduce((a, b) => Math.max(a, b), 0)
   const held = (Array.isArray(keys) ? keys : []).find((entry) => entry && entry.provider === current.provider)
-  const now = typeof options.now === 'number' ? options.now : Date.now()
   // A key that is blocked, failing its quota probe or disabled must never be kept: sticky is a
   // cache-affinity preference, not a promise to keep using a broken key.
   // `usable` tolerates a fresh failure: one slow poll must not move a conversation.
@@ -237,6 +237,7 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
             while (rpmReliefAt.size > 512) rpmReliefAt.delete(rpmReliefAt.keys().next().value)
             while (rpmLeftFrom.size > 512) rpmLeftFrom.delete(rpmLeftFrom.keys().next().value)
           }
+          noteVoluntaryLeave(sessionId, current.provider, reliefNow)
           return { provider: target.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'rpm' }
         }
       }
@@ -249,20 +250,25 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
     // destination; a comfortable one is preferred by idleView.
     const surplus = surplusOf(current.provider)
     if (surplus !== Number.POSITIVE_INFINITY && surplus <= 0) {
-      const withRoom = others.filter((entry) => surplusOf(entry.provider) > 0)
+      const withRoom = others.filter((entry) => surplusOf(entry.provider) > MIGRATE_TARGET_MARGIN_UNITS)
       if (withRoom.length === 0) {
         // Every key is inside its reserve: a pointless move is worse than staying.
         migrateWatch.delete(sessionId)
         return stay()
       }
+      // Avoid bouncing back to the key we voluntarily left less than 2h ago when another
+      // key with room exists; if it is the only option, it is still a legitimate recovery.
+      const cooled = withRoom.filter((entry) => !returnCooling(sessionId, entry.provider, now))
+      const roomBase = cooled.length > 0 ? cooled : withRoom
       // Prefer keys whose quota probe is healthy; a transient probe failure must not make a
       // perfectly good roomy key lose to another key that is also failing its probe.
-      const probed = withRoom.filter((entry) => entry.ok !== false)
-      const roomPool = probed.length > 0 ? probed : withRoom
+      const probed = roomBase.filter((entry) => entry.ok !== false)
+      const roomPool = probed.length > 0 ? probed : roomBase
       const comfortable = roomPool.filter((entry) => idleView(entry, now).critical === false)
       const target = mostIdle(comfortable.length > 0 ? comfortable : roomPool)
       migrateWatch.delete(sessionId)
       if (typeof sessionId === 'string') setSticky(sessionId, target.provider)
+      noteVoluntaryLeave(sessionId, current.provider, now)
       return { provider: target.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'reserve' }
     }
 
@@ -462,6 +468,20 @@ export const RESERVE_UNITS = 3.0
  */
 export const RESERVE_UNITS_BY_WINDOW = { '3h': RESERVE_UNITS, '12h': RESERVE_UNITS, '24h': RESERVE_UNITS }
 
+/** Extra $2 headroom a proactive reserve migration target must have beyond its $3 reserve.
+ * Picking a key with only cents above reserve led to immediate 422s and wasted migrations
+ * when concurrent requests settled; if no target clears this bar, stay and let transparent
+ * 422 retry use last-resort positive headroom. */
+export const MIGRATE_TARGET_MARGIN_UNITS = 2.0
+
+/**
+ * 3.33.0: extra safety margin used only at actual dispatch time (llm/stream reroute): one
+ * gateway pre-authorisation hold can be up to ~$4.50 in stress tests, so a key with <= $5 left
+ * can still reject the request it is about to send. Pre-step keeps the documented $3 reserve;
+ * dispatch will reroute away from a key inside this dispatch margin to a target strictly above it.
+ */
+export const DISPATCH_SAFETY_UNITS = RESERVE_UNITS
+
 /** Absolute safety reserve for one window id, in that window's units. */
 export function reserveUnitsFor(windowId) {
   return Object.prototype.hasOwnProperty.call(RESERVE_UNITS_BY_WINDOW, windowId)
@@ -585,6 +605,37 @@ export function budgetHealth(entry, now = null) {
  * prompt cache) and rotated the default. Two minutes rides out a hiccup and still fails over
  * from a key that is really down.
  */
+/** True when a key lacks enough headroom to safely dispatch one more request/hold right now. */
+export function dispatchUnsafe(entry, now = Date.now()) {
+  if (!entry || typeof entry !== 'object') return true
+  if (!usable(entry)) return true
+  const h = budgetHealth(entry, now)
+  if (h.resetting) return true
+  if (!h.measured) return true
+  return h.headroom === null || h.headroom <= DISPATCH_SAFETY_UNITS
+}
+
+/**
+ * A cached row's blocked flag can outlive the window that caused it (reset/midnight passed while
+ * quota probes were failing). Re-evaluate it against the row's own windows and the active user
+ * budget hit before selection, so an outage after reset does not leave every key blocked.
+ */
+export function reviveBlockedRow(entry, now = Date.now()) {
+  if (!entry || entry.blocked !== true) return entry
+  const provider = typeof entry.provider === 'string' ? entry.provider : null
+  const hit = provider !== null ? userBudgetHitFor(provider, now) : null
+  if (hit !== null) return entry
+  const stillBlocked = (Array.isArray(entry.windows) ? entry.windows : []).some((w) => {
+    if (!w || w.state === 'resetting' || typeof w.ratio !== 'number' || w.ratio < 1) return false
+    if (typeof w.resetAt === 'string') {
+      const at = Date.parse(w.resetAt)
+      if (Number.isFinite(at) && at <= now) return false
+    }
+    return true
+  })
+  return stillBlocked ? entry : { ...entry, blocked: false }
+}
+
 export const FAILURE_GRACE_MS = 120_000
 
 /**
@@ -1158,9 +1209,32 @@ export const RPM_RELIEF_COOLDOWN_MS = 60_000
 export const RPM_RELIEF_RETURN_MS = 5 * 60_000
 const rpmReliefAt = new Map()
 const rpmLeftFrom = new Map()
+// 3.32.2: after a voluntary reserve/RPM migration, do not bounce this conversation back to
+// the key it just left for two virtual hours unless no other candidate exists. Returns after a
+// key reset/failover are still allowed when there is genuinely no alternative.
+export const MIGRATE_RETURN_COOLDOWN_MS = 2 * 3600_000
+const voluntaryLeftAt = new Map() // session -> Map(provider -> leftAt)
+function noteVoluntaryLeave(sessionId, provider, now) {
+  if (typeof sessionId !== 'string' || typeof provider !== 'string') return
+  let left = voluntaryLeftAt.get(sessionId)
+  if (!left) { left = new Map(); voluntaryLeftAt.set(sessionId, left) }
+  left.set(provider, now)
+  for (const [p, at] of left) if (now - at >= MIGRATE_RETURN_COOLDOWN_MS) left.delete(p)
+  if (left.size === 0) voluntaryLeftAt.delete(sessionId)
+  while (voluntaryLeftAt.size > 512) voluntaryLeftAt.delete(voluntaryLeftAt.keys().next().value)
+}
+function returnCooling(sessionId, provider, now) {
+  if (typeof sessionId !== 'string') return false
+  const left = voluntaryLeftAt.get(sessionId)
+  if (!left) return false
+  const at = left.get(provider)
+  if (at === undefined) return false
+  if (now - at >= MIGRATE_RETURN_COOLDOWN_MS) { left.delete(provider); return false }
+  return true
+}
 
 /** Pick the key for one model call: sticky first, then the least-loaded healthy one. */
-export function pickPoolKey(keys, sessionId, allowed = null) {
+export function pickPoolKey(keys, sessionId, allowed = null, now = Date.now()) {
   // Only providers the pool owns take part: a user-declared ustc-<name> row is theirs, and
   // the retired 'ustc-lb' must never be chosen again.
   const owned = (provider) => typeof provider === 'string'
@@ -1181,7 +1255,6 @@ export function pickPoolKey(keys, sessionId, allowed = null) {
   }
   const measured = all.filter((entry) => worstOf(entry) !== null)
   const entries = measured.length > 0 ? measured : all
-  const now = Date.now()
   const stickyProvider = typeof sessionId === 'string' ? poolSticky.get(sessionId) : undefined
   if (typeof stickyProvider === 'string') {
     const held = entries.find((entry) => entry.provider === stickyProvider)
@@ -1199,7 +1272,11 @@ export function pickPoolKey(keys, sessionId, allowed = null) {
   const views = entries.map((entry) => idleView(entry, now))
   const comfortable = views.filter((view) => !view.critical)
   const probed = views.filter((view) => !view.probeDown)
-  const pool = comfortable.length > 0 ? comfortable : (probed.length > 0 ? probed : views)
+  let pool = comfortable.length > 0 ? comfortable : (probed.length > 0 ? probed : views)
+  if (typeof sessionId === 'string') {
+    const cooled = pool.filter((view) => !returnCooling(sessionId, view.provider, now))
+    if (cooled.length > 0) pool = cooled
+  }
   let best = pool[0]
   for (const view of pool) if (isMoreIdle(view, best)) best = view
   if (typeof sessionId === 'string') setSticky(sessionId, best.provider)
@@ -1313,11 +1390,14 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.32.1';
+const PLUGIN_VERSION = '3.33.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
-const LAST_SUCCESS_TTL_MS = 5 * 60 * 1000;
+// Keep the last known quota windows across transient probe outages (network blips can last
+// several minutes). Empty windows make routing blind and previously caused failover/reroute onto
+// arbitrary keys; stale-but-known data is safer and is marked stale:true on the row.
+const LAST_SUCCESS_TTL_MS = 60 * 60 * 1000;
 const JSON_HEADERS = Object.freeze({
   'content-type': 'application/json; charset=utf-8',
   'cache-control': 'no-store',
@@ -1497,7 +1577,7 @@ export function apply(ctx, config) {
         }).filter(Boolean)
         appendSwitchLog({
           type: 'switch', at, iso: new Date(at).toISOString(),
-          trigger: record.reason === 'deleted' ? 'cleanup' : (record.failSafe === true ? 'failover' : (record.step === 0 ? 'inbox-claim' : 'pre-step')),
+          trigger: record.reason === 'deleted' ? 'cleanup' : (record.failSafe === true ? 'failover' : (record.reroute === true ? 'reroute' : (record.step === 0 ? 'inbox-claim' : 'pre-step'))),
           sessionId: record.sessionId || null, from: record.from || null, to: record.to || null,
           reason: record.reason || null, step: typeof record.step === 'number' ? record.step : null,
           delegated: record.delegated === true, changed: true, result: 'selected', keys: rows,
@@ -1542,6 +1622,7 @@ export function apply(ctx, config) {
           if (!entry) return entry
           const recoveredHold = clearRecoveredBudgetHold(entry, now)
           let row = recoveredHold && entry.rateLimited === true ? { ...entry, rateLimited: false } : entry
+          row = reviveBlockedRow(row, typeof now === 'number' ? now : Date.now())
           if (enabledOverride.has(entry.provider) && row.enabled !== enabledOverride.get(entry.provider)) row = { ...row, enabled: enabledOverride.get(entry.provider) }
           row = { ...row, rpmUsed: requestsLastMinute(entry.provider, now), inflight: inFlightOf(entry.provider) }
           if (rateLimitedFor(entry.provider, now) <= 0) return row.rateLimited === true ? { ...row, rateLimited: false } : row
@@ -1564,7 +1645,7 @@ export function apply(ctx, config) {
           // and remains eligible.
           const targetRow = (snapshotKeys || []).find((row) => row && row.provider === pick.provider)
           const targetHealth = budgetHealth(targetRow, now)
-          if (targetHealth.measured && targetHealth.headroom !== null && targetHealth.headroom <= 0) continue
+          if (targetHealth.measured && targetHealth.atWall) continue
           agent.model.select({
             provider: pick.provider,
             model: current.model,
@@ -1582,6 +1663,95 @@ export function apply(ctx, config) {
     } catch { return 0 }
   }
 
+  // 3.32.2: a pre-step selection only applies to the NEXT step because the host freezes the
+  // step's modelSelection before pre-step runs. At actual dispatch time we can still reroute the
+  // current call through the llm service: if the conversation's model cursor already points at a
+  // healthy new key (pre-step or failover selected it), or the frozen provider has become
+  // walled/unusable, call ctx.llm.stream with provider replaced. The inner call passes through
+  // this hook again and is marked in reroutedStreamOptions so it is observed but never rerouted twice.
+  const reroutedStreamOptions = new WeakSet()
+  const streamAgentFor = (sessionId) => {
+    try {
+      const registry = ctx.get('agents')
+      if (!registry) return null
+      if (typeof registry.get === 'function') {
+        const one = registry.get(sessionId)
+        if (one && one.model) return one
+      }
+      const list = typeof registry.list === 'function' ? registry.list() : []
+      if (Array.isArray(list)) return list.find((a) => a && a.model && a.session && a.session.id === sessionId) || null
+    } catch { /* registry unavailable */ }
+    return null
+  }
+  const chooseStreamReroute = (sessionId, dispatchProvider, options, now, allowReserveFallback = false) => {
+    if (typeof dispatchProvider !== 'string' || !dispatchProvider.startsWith('ustc-') || dispatchProvider === PROVIDER) return null
+    const agent = streamAgentFor(sessionId)
+    if (!agent || !agent.model || typeof agent.model.current !== 'function' || typeof agent.model.select !== 'function') return null
+    if (poolSnapshot === null || !Array.isArray(poolSnapshot.keys)) return null
+    const allowed = poolProviders()
+    if (allowed && !allowed.has(dispatchProvider)) return null
+    const wasRemoved = (provider) => typeof provider === 'string' && removedKeyIds.has(provider.replace(/^ustc-/, ''))
+    const rows = (poolSnapshot.keys || []).filter((entry) => entry === null || entry === undefined || !wasRemoved(entry.provider)).map((entry) => {
+      if (!entry) return entry
+      const recoveredHold = clearRecoveredBudgetHold(entry, now)
+      let row = recoveredHold && entry.rateLimited === true ? { ...entry, rateLimited: false } : entry
+      row = reviveBlockedRow(row, typeof now === 'number' ? now : Date.now())
+      if (enabledOverride.has(entry.provider) && row.enabled !== enabledOverride.get(entry.provider)) row = { ...row, enabled: enabledOverride.get(entry.provider) }
+      row = { ...row, rpmUsed: requestsLastMinute(entry.provider, now), inflight: inFlightOf(entry.provider) }
+      if (rateLimitedFor(entry.provider, now) <= 0) return row.rateLimited === true ? { ...row, rateLimited: false } : row
+      return row.rateLimited === true ? row : { ...row, rateLimited: true }
+    })
+    const rowOf = (provider) => rows.find((entry) => entry && entry.provider === provider) || null
+    const pending = agent.model.current()
+    let target = null
+    if (pending && typeof pending.provider === 'string' && pending.provider !== dispatchProvider
+      && pending.provider.startsWith('ustc-') && pending.provider !== PROVIDER) {
+      const prow = rowOf(pending.provider)
+      if (prow && !dispatchUnsafe(prow, now)) {
+        target = { provider: pending.provider, model: pending.model || options.model, ...(pending.reasoningEffort === undefined ? {} : { reasoningEffort: pending.reasoningEffort }) }
+      }
+    }
+    let chosenReason = null
+    if (target === null) {
+      const oldRow = rowOf(dispatchProvider)
+      // A failed/unmeasured quota probe is not evidence of a wall: do not reroute on it from the
+      // synchronous path. A real 422 retry (allowReserveFallback=true) still proceeds because the
+      // upstream just proved the provider failed.
+      const oldEvidence = oldRow && (oldRow.ok !== false || allowReserveFallback)
+      if (oldEvidence && dispatchUnsafe(oldRow, now)) {
+        const decisionFrom = pending && pending.provider !== dispatchProvider ? pending : { provider: dispatchProvider, model: options.model }
+        const rowsForChoice = rows.map((row) => (row && dispatchUnsafe(row, now) ? { ...row, blocked: true } : row))
+        const decision = nextSelectionFor(decisionFrom, rowsForChoice, sessionId, { allowed, now })
+        if (decision !== null && decision.changed === true && decision.provider !== dispatchProvider) {
+          // fall through to shared apply below
+          return applyReroute(decisionFrom.provider, decision.provider, decision.model || options.model, decision.reasoningEffort, decision.reason)
+        }
+      }
+      // 3.33.0 last resort (retry after a real 422 only): when every key is inside the $3 reserve,
+      // try the usable key with the largest positive raw headroom rather than immediately failing.
+      if (allowReserveFallback) {
+        const candidates = rows.filter((row) => row && row.provider !== dispatchProvider && usable(row) && row.ok !== false)
+          .map((row) => ({ row, h: budgetHealth(row, now) }))
+          .filter((x) => x.h.measured && !x.h.resetting && x.h.headroom !== null && x.h.headroom > 0)
+          .sort((a, b) => b.h.headroom - a.h.headroom)
+        if (candidates.length > 0) {
+          const best = candidates[0].row
+          const fromProvider = pending && pending.provider !== dispatchProvider ? pending.provider : dispatchProvider
+          return applyReroute(fromProvider, best.provider, options.model, pending && pending.reasoningEffort, 'migrate')
+        }
+      }
+    }
+    function applyReroute(fromProvider, toProvider, model, reasoningEffort, reason) {
+      agent.model.select({ provider: toProvider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) })
+      setSticky(sessionId, toProvider)
+      appliedByPool.set(sessionId, toProvider)
+      noteAllocation(toProvider)
+      lastPoolMove = { sessionId, from: fromProvider, to: toProvider, reason, changed: true, delegated: false, depth: 0, step: 0, at: now, reroute: true }
+      noteMove(lastPoolMove)
+      return { provider: toProvider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
+    }
+    return target
+  }
   ctx.on('llm/stream', (options, next) => {
     // Declared in the handler scope on purpose: the generator returned below is created outside
     // the try block, so a `const` declared inside it would be invisible there (ReferenceError).
@@ -1609,6 +1779,17 @@ export function apply(ctx, config) {
         }
       }
     } catch { /* never break a call */ }
+    try {
+      const llm = ctx.get('llm') || ctx.llm || null
+      if (llm && typeof llm.stream === 'function' && callProvider !== null && callSession !== null && !reroutedStreamOptions.has(options)) {
+        const target = chooseStreamReroute(callSession, callProvider, options, Date.now())
+        if (target !== null && target.provider !== callProvider) {
+          const rerouted = { ...options, provider: target.provider, model: target.model || options.model }
+          reroutedStreamOptions.add(rerouted)
+          return llm.stream(rerouted)
+        }
+      }
+    } catch { /* reroute is best effort; fall through to the frozen provider */ }
     const chained = next()
     // The waterfall hands back a stream; watch it for a terminal failure without consuming it.
     try {
@@ -1618,12 +1799,43 @@ export function apply(ctx, config) {
           // its cleanup; it does not forward throw(), which is why the catch below is explicit.
           const session = callSession
           const trackedProvider = typeof callProvider === 'string' ? callProvider : null
+          // Just before dispatch, a near-wall frozen key may have acquired more in-flight holds
+          // since the last poll. Refresh that one key asynchronously; if it is now at the wall and
+          // another key is available, reroute this still-unstarted stream instead of sending it.
+          if (trackedProvider !== null && session !== null && !reroutedStreamOptions.has(options)) {
+            try {
+              const row = poolSnapshot === null ? null : (poolSnapshot.keys || []).find((entry) => entry && entry.provider === trackedProvider)
+              const preHealth = row === undefined || row === null ? null : budgetHealth(row, Date.now())
+              const mustRefresh = row === undefined || row === null || row.ok === false || preHealth.resetting || !preHealth.measured
+                || preHealth.headroom === null || preHealth.headroom <= DISPATCH_SAFETY_UNITS + 1
+              if (mustRefresh) {
+                const fresh = await reader.refreshProvider(trackedProvider)
+                // A failed quota probe is not evidence that the key is unusable. Never replace a
+                // known row with an ok:false/empty one and reroute because of a probe outage.
+                if (fresh && fresh.ok !== false) {
+                  replaceSnapshotRow(fresh)
+                  const target = chooseStreamReroute(session, trackedProvider, options, Date.now())
+                  if (target !== null && target.provider !== trackedProvider) {
+                  const llm = ctx.get('llm') || ctx.llm || null
+                  if (llm && typeof llm.stream === 'function') {
+                    const rerouted = { ...options, provider: target.provider, model: target.model || options.model }
+                    reroutedStreamOptions.add(rerouted)
+                    for await (const chunk of llm.stream(rerouted)) yield chunk
+                    return
+                  }
+                  }
+                }
+              }
+            } catch { /* fall through to the frozen key */ }
+          }
           if (trackedProvider !== null) {
             noteStreamStart(trackedProvider)
             noteRequestStart(trackedProvider)
           }
+          let sawContent = false
           try {
             for await (const chunk of chained) {
+              if (chunk && (chunk.type === 'text-delta' || chunk.type === 'block-end')) sawContent = true
               if (chunk && (chunk.type === 'text-delta' || chunk.type === 'block-end') && typeof session === 'string') {
                 probeTextSeen.add(session)
               }
@@ -1647,6 +1859,26 @@ export function apply(ctx, config) {
                   noteUserBudgetHit(callProvider, lastTurnError.error, entry, now)
                   if (typeof callProvider === 'string' && (rateLimitedFor(callProvider, now) > 0 || userBudgetHitFor(callProvider, now) !== null)) {
                     scheduleMoveLiveAgentsOff(callProvider, 'failover')
+                  }
+                  // 3.33.0: if the upstream refused BEFORE emitting any content (422 budget /
+                  // pre-lock or 429), transparently retry this same step on another healthy key.
+                  // The host never sees the transient error, so one-step lag/pre-lock no longer
+                  // turns into a failed turn. Only the final outcome (or a mid-stream error after
+                  // content) is yielded to the host.
+                  if (!sawContent && typeof trackedProvider === 'string' && session !== null
+                    && (status === 422 || status === 429)) {
+                    try {
+                      const llm = ctx.get('llm') || ctx.llm || null
+                      if (llm && typeof llm.stream === 'function') {
+                        const target = chooseStreamReroute(session, trackedProvider, options, now, true)
+                        if (target !== null && target.provider !== trackedProvider) {
+                          const retried = { ...options, provider: target.provider, model: target.model || options.model }
+                          reroutedStreamOptions.add(retried)
+                          for await (const retryChunk of llm.stream(retried)) yield retryChunk
+                          return
+                        }
+                      }
+                    } catch { /* propagate the original failure chunk below */ }
                   }
                 }
               }
@@ -1962,6 +2194,7 @@ export function apply(ctx, config) {
           if (!entry) return entry
           const recoveredHold = clearRecoveredBudgetHold(entry, Date.now())
           let row = recoveredHold && entry.rateLimited === true ? { ...entry, rateLimited: false } : entry
+          row = reviveBlockedRow(row, typeof now === 'number' ? now : Date.now())
           if (enabledOverride.has(entry.provider) && row.enabled !== enabledOverride.get(entry.provider)) {
             row = { ...row, enabled: enabledOverride.get(entry.provider) }
           }
@@ -1990,7 +2223,10 @@ export function apply(ctx, config) {
         now,
       })
       if (decision === null || decision.changed !== true) return
-      if (sessionId !== null) appliedByPool.set(sessionId, decision.provider)
+      if (sessionId !== null) {
+        appliedByPool.set(sessionId, decision.provider)
+        if (decision.reason === 'reserve' || decision.reason === 'rpm') noteVoluntaryLeave(sessionId, current.provider, now)
+      }
       agent.model.select({
         provider: decision.provider,
         model: decision.model,
@@ -2043,6 +2279,7 @@ export function apply(ctx, config) {
           if (!entry) return entry
           const recoveredHold = clearRecoveredBudgetHold(entry, Date.now())
           let row = recoveredHold && entry.rateLimited === true ? { ...entry, rateLimited: false } : entry
+          row = reviveBlockedRow(row, typeof now === 'number' ? now : Date.now())
           if (enabledOverride.has(entry.provider) && row.enabled !== enabledOverride.get(entry.provider)) {
             row = { ...row, enabled: enabledOverride.get(entry.provider) }
           }
@@ -2112,6 +2349,7 @@ export function apply(ctx, config) {
           if (!entry) return entry
           const recoveredHold = clearRecoveredBudgetHold(entry, Date.now())
           let row = recoveredHold && entry.rateLimited === true ? { ...entry, rateLimited: false } : entry
+          row = reviveBlockedRow(row, typeof now === 'number' ? now : Date.now())
           if (enabledOverride.has(entry.provider) && row.enabled !== enabledOverride.get(entry.provider)) {
             row = { ...row, enabled: enabledOverride.get(entry.provider) }
           }
@@ -2158,6 +2396,7 @@ export function apply(ctx, config) {
       if (decision !== null) {
         if (decision.changed) {
           appliedByPool.set(sessionId, decision.provider)
+          if (sessionId !== null && (decision.reason === 'reserve' || decision.reason === 'rpm')) noteVoluntaryLeave(sessionId, current.provider, Date.now())
           agent.model.select({
             provider: decision.provider,
             model: decision.model,
@@ -3250,6 +3489,20 @@ export function createReader(ctx, settings, poolKeySource = null) {
       const hit = userBudgetHitFor(key.provider, now)
       if (!hit) return key
       if (!Array.isArray(key.windows)) return key
+      // A user-level 422 may also be a temporary pre-authorisation pre-lock: if a poll completed
+      // AFTER the hit shows the derived 24h window active with more than the $3 reserve left,
+      // the hold fell back and the key is usable again. Do not keep overriding it as blocked.
+      const fetchedAt = typeof key.fetchedAt === 'string' ? Date.parse(key.fetchedAt) : NaN
+      const hitAt = typeof hit.at === 'number' ? hit.at : NaN
+      if (key.ok !== false && Number.isFinite(fetchedAt) && Number.isFinite(hitAt) && fetchedAt > hitAt) {
+        const w24 = key.windows.find((w) => w && w.id === '24h')
+        if (w24 && w24.state === 'active' && typeof w24.used === 'number' && typeof w24.limit === 'number'
+          && w24.limit > 0 && (w24.limit - w24.used) > RESERVE_UNITS) {
+          userBudgetHits.delete(key.provider)
+          persistUserBudgetHits()
+          return key
+        }
+      }
       let touched = false
       const windows = key.windows.map((w) => {
         if (!w || w.id !== '24h') return w
@@ -3607,11 +3860,11 @@ async function readProvider(ctx, settings, provider, cache, force, now, defaultP
 
 function failure(provider, cache, now, code, defaultProvider) {
   const cached = cache.get(provider.provider) || null;
-  const last = cached && cached.lastSuccess
-    && cached.lastSuccessAt !== null
-    && now - cached.lastSuccessAt < LAST_SUCCESS_TTL_MS
-    ? cached.lastSuccess
-    : null;
+  // Keep the last known quota windows for as long as the cache exists. Probe outages can last
+  // longer than a short TTL; dropping windows during an outage makes every key unmeasured and
+  // caused blind failover/prelock failures. Expired windows are ignored by windowBudget(now) and
+  // reviveBlockedRow, so stale-but-known data remains bounded and useful.
+  const last = cached && cached.lastSuccess ? cached.lastSuccess : null;
 
   const result = {
     provider: provider.provider,

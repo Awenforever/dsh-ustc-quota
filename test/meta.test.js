@@ -533,7 +533,7 @@ test('UI 3.26.0: key colours, percent bars, pressure label colours, hint dismiss
   assert.match(host, /ExceededBudget:\\s\*User=/, 'user-budget 422 is recognised')
   assert.match(host, /key\.spendCounter - baseline\.value/, 'derived 24h prefers spend-counter delta when a baseline exists')
   assert.match(host, /type: 'user-budget-hit'/, 'user-budget hit is logged to the shared switch log')
-  assert.match(host, /trigger: record\.reason === 'deleted' \? 'cleanup' : \(record\.failSafe === true \? 'failover' : \(record\.step === 0 \? 'inbox-claim' : 'pre-step'\)\)/, 'switch log records trigger (incl. 3.32.0 failover)')
+  assert.match(host, /trigger: record\.reason === 'deleted' \? 'cleanup' : \(record\.failSafe === true \? 'failover' : \(record\.reroute === true \? 'reroute' : \(record\.step === 0 \? 'inbox-claim' : 'pre-step'\)\)\)/, 'switch log records trigger (incl. 3.32.0 failover)')
   assert.doesNotMatch(gradBody, /inflight/, 'indicator bar no longer depends on concurrency')
   // label typography kept
   assert.match(source, /fontFamily: KEY_LABEL_FONT/, 'key label uses monospace')

@@ -280,11 +280,11 @@ test('a key inside its reserve is left before the wall, without waiting for a 42
   const mod = await import('../index.js')
   const now = 4_000_000
   // 3.32.0 absolute reserve: flh is inside its $3 buffer in the 12h window (68.9 of 70 -> $1.1
-  // left). wjh still has $4.5 left, above the same $3 buffer. The conversation must move BEFORE
+  // left). wjh still has $5.5 left, above the $3 reserve + $2 target margin. The conversation must move BEFORE
   // the refusal — measured in dollars, not in a percentage of the window.
   const keys = [
     { provider: 'ustc-flh', enabled: true, windows: [{ id: '12h', limit: 70, used: 68.9, ratio: 68.9 / 70 }] },
-    { provider: 'ustc-wjh', enabled: true, windows: [{ id: '12h', limit: 70, used: 65.5, ratio: 65.5 / 70 }] },
+    { provider: 'ustc-wjh', enabled: true, windows: [{ id: '12h', limit: 70, used: 64.5, ratio: 64.5 / 70 }] },
   ]
   const allowed = new Set(['ustc-flh', 'ustc-wjh'])
   const decision = mod.nextSelectionFor({ provider: 'ustc-flh', model: 'm' }, keys, 'sess-reserve', { allowed, now })
