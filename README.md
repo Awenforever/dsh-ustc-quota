@@ -9,6 +9,10 @@
 - 卡片里当前会话用的那把 Key 带 `*`，与模型选择器里选中的 provider 一致。
 - 2.0.0 之前由独立的 `dsh-ustc-provider-manager` 插件承担号池；该插件已归档，功能并入本插件。
 
+## Hover cards (3.31.0)
+
+Hovering the window headers, a quota cell, a key row, the card logo or the refresh control opens a rounded (12px) hover card rendered through a body portal. For a left sidebar card it sits to the right of the card; for a right rail card it sits to the left; it is vertically centred on the hovered target and flips or falls below only when the viewport has no room. It therefore never covers the hovered row or sits under the cursor. The card shows quota values only (no internal derivation labels); identical reset instants in the window header are listed once.
+
 ## 号池怎么工作
 
 1. **Key 列表**保存在 `~/.dsh/dsh-ustc-quota.keys.json`（插件自有，重启不丢）；每把 Key 在 `llm-pi-ai` 里对应一行 `ustc-<id>`，带完整模型表（含 `deepseek-flash`）。

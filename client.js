@@ -62,7 +62,7 @@ window.__ModuleLoader__.load({
     }
     /** The last snapshot any card instance painted; survives a remount. */
     let lastSnapshotBody = null
-    const CLIENT_VERSION = '3.30.2';
+    const CLIENT_VERSION = '3.31.0';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -1471,6 +1471,77 @@ function formatCountdown(iso, now) {
       return h('span', { ref: markerRef, 'data-ustc-row-tint': provider || '', style: { display: 'none' } });
     }
 
+    // ---- 3.31.0 hover cards -------------------------------------------------------------
+    // Native title tooltips are OS rectangles anchored on the pointer: they cover the row being
+    // inspected and the cursor sits on top of their first words. The quota card owns its hover
+    // copy, so it renders a rounded card beside the whole card instead (right of a left-sidebar
+    // card, left of a right-rail card), vertically aligned to the hovered target. A small delay
+    // filters rows the pointer merely passes over.
+    function QuotaHoverTip(props) {
+      const tip = props.tip;
+      const ref = React.useRef(null);
+      const [placed, setPlaced] = React.useState(null);
+      React.useLayoutEffect(() => {
+        const el = ref.current;
+        if (!el || typeof window === 'undefined') return;
+        const rect = el.getBoundingClientRect();
+        const vw = window.innerWidth || 1280;
+        const vh = window.innerHeight || 720;
+        const margin = 8;
+        const gap = 10;
+        const anchor = tip.anchor;
+        const card = tip.card;
+        let left = tip.side === 'right' ? card.right + gap : card.left - rect.width - gap;
+        let top = anchor.top + anchor.height / 2 - rect.height / 2;
+        if (left < margin || left + rect.width > vw - margin) {
+          // No room beside the card (narrow viewport): fall back to below/above the target, never on top of it.
+          left = Math.min(Math.max(anchor.left + anchor.width / 2 - rect.width / 2, margin), Math.max(margin, vw - rect.width - margin));
+          top = anchor.bottom + margin;
+          if (top + rect.height > vh - margin) top = anchor.top - rect.height - margin;
+        }
+        top = Math.min(Math.max(top, margin), Math.max(margin, vh - rect.height - margin));
+        setPlaced({ left: Math.round(left), top: Math.round(top) });
+      }, [tip]);
+      if (!tip) return null;
+      const dark = tip.theme === 'dark';
+      const node = h('div', {
+        ref,
+        role: 'tooltip',
+        className: 'ustc-hover-tip',
+        'data-ustc-hover-tip': '',
+        style: {
+          position: 'fixed',
+          left: placed ? placed.left : -9999,
+          top: placed ? placed.top : -9999,
+          zIndex: 2147483000,
+          boxSizing: 'border-box',
+          width: 'max-content',
+          maxWidth: 340,
+          padding: '9px 13px',
+          borderRadius: 12,
+          background: dark ? 'linear-gradient(180deg, #252b34 0%, #1d222a 100%)' : '#ffffff',
+          color: dark ? '#eef2f7' : '#111827',
+          border: dark ? '1px solid rgba(255,255,255,0.13)' : '1px solid rgba(15,23,42,0.12)',
+          boxShadow: dark ? '0 12px 30px rgba(0,0,0,0.50), 0 2px 8px rgba(0,0,0,0.35)' : '0 10px 26px rgba(15,23,42,0.16), 0 2px 6px rgba(15,23,42,0.08)',
+          fontFamily: tip.font || 'inherit',
+          fontSize: 11.5,
+          fontWeight: 500,
+          lineHeight: 1.55,
+          letterSpacing: '0.005em',
+          textAlign: 'left',
+          whiteSpace: 'pre-line',
+          overflowWrap: 'anywhere',
+          pointerEvents: 'none',
+          userSelect: 'none',
+          colorScheme: dark ? 'dark' : 'light',
+        },
+      }, tip.text);
+      if (ReactDOM && typeof ReactDOM.createPortal === 'function' && typeof document !== 'undefined') {
+        return ReactDOM.createPortal(node, document.body);
+      }
+      return node;
+    }
+
     function QuotaStrip(props) {
       // Everything the card does not consume is forwarded to its root element, so
       // the dock can tag the panel (data-panel-dock-*) without a wrapper element.
@@ -1583,6 +1654,65 @@ function formatCountdown(iso, now) {
       const requestSeq = React.useRef(0);
       const cancelledRef = React.useRef(false);
       const rootRef = React.useRef(null);
+      // 3.31.0 custom hover card state. Anchors/card rects are measured once on enter; the portal
+      // component measures itself and chooses a side, so the hovered row and the pointer stay clear.
+      const [hoverTip, setHoverTip] = React.useState(null);
+      const hoverTipTimer = React.useRef(0);
+      const hoverTipSeq = React.useRef(0);
+      const cancelHoverTip = React.useCallback(() => {
+        if (hoverTipTimer.current) { clearTimeout(hoverTipTimer.current); hoverTipTimer.current = 0; }
+      }, []);
+      const hideHoverTip = React.useCallback(() => {
+        cancelHoverTip();
+        setHoverTip(null);
+      }, [cancelHoverTip]);
+      const scheduleHoverTip = React.useCallback((event, text, delay) => {
+        if (!text) return;
+        const anchorEl = event && event.currentTarget;
+        const cardEl = rootRef.current;
+        if (!anchorEl || !cardEl) return;
+        cancelHoverTip();
+        const card = cardEl.getBoundingClientRect();
+        const anchorRect = anchorEl.getBoundingClientRect();
+        const vw = (typeof window !== 'undefined' && window.innerWidth) || 1280;
+        let theme = 'dark';
+        try {
+          const color = (typeof getComputedStyle === 'function' ? getComputedStyle(cardEl).color : '') || '';
+          const rgb = color.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+          if (rgb) theme = (Number(rgb[1]) + Number(rgb[2]) + Number(rgb[3])) / 3 > 128 ? 'dark' : 'light';
+        } catch { /* keep dark */ }
+        const side = card.left + card.width / 2 < vw / 2 ? 'right' : 'left';
+        const id = ++hoverTipSeq.current;
+        const tip = {
+          id,
+          text: String(text),
+          anchor: { left: anchorRect.left, top: anchorRect.top, width: anchorRect.width, height: anchorRect.height, right: anchorRect.right, bottom: anchorRect.bottom },
+          card: { left: card.left, top: card.top, width: card.width, height: card.height, right: card.right, bottom: card.bottom },
+          side,
+          theme,
+          font: fontFamily || '',
+        };
+        hoverTipTimer.current = setTimeout(() => { hoverTipTimer.current = 0; setHoverTip(tip); }, delay === undefined ? 140 : delay);
+      }, [cancelHoverTip, fontFamily]);
+      const hoverTipHandlers = React.useCallback((text, delay) => ({
+        onMouseEnter: (event) => { scheduleHoverTip(event, text, delay); },
+        onMouseLeave: () => { hideHoverTip(); },
+        onFocus: (event) => { scheduleHoverTip(event, text, 0); },
+        onBlur: () => { hideHoverTip(); },
+      }), [scheduleHoverTip, hideHoverTip]);
+      React.useEffect(() => () => cancelHoverTip(), [cancelHoverTip]);
+      React.useEffect(() => {
+        if (!hoverTip) return undefined;
+        const clear = () => setHoverTip(null);
+        window.addEventListener('scroll', clear, true);
+        window.addEventListener('resize', clear);
+        window.addEventListener('blur', clear);
+        return () => {
+          window.removeEventListener('scroll', clear, true);
+          window.removeEventListener('resize', clear);
+          window.removeEventListener('blur', clear);
+        };
+      }, [hoverTip]);
       const activeProvider = useActiveSessionProvider();
       const [updateInfo, setUpdateInfo] = React.useState(null);
       const [updateOpen, setUpdateOpen] = React.useState(false);
@@ -2054,13 +2184,15 @@ function formatCountdown(iso, now) {
             resetText = formatClock(primary.resetAt);
           }
         }
+        // 3.31.0: identical reset instants (the default: every key shares a window) are stated once.
+        const uniqueResetLines = [...new Set(candidates.map((window) => `${window.id}: ${window.resetAt ? formatFull(window.resetAt) : t('notConfigured')}`))];
         const title = candidates.length > 0
-          ? [
-            `${t('nextReset')}: ${resetText}`,
-            ...candidates.map((window) => `${window.id}: ${window.resetAt ? formatFull(window.resetAt) : t('notConfigured')}`),
-          ].join('\n')
+          ? [`${t('nextReset')}: ${resetText}`, ...uniqueResetLines].join('\n')
           : label;
-        return h('div', { style: wideLayout ? STYLE.legendCellWide : STYLE.legendCell, title },
+        return h('div', Object.assign({
+          style: wideLayout ? STYLE.legendCellWide : STYLE.legendCell,
+          'aria-label': title,
+        }, hoverTipHandlers(title, 120)),
           h('div', { style: STYLE.legendName }, label),
           h('div', { style: wideLayout ? STYLE.legendResetInline : STYLE.legendReset },
             resetText,
@@ -2075,13 +2207,13 @@ function formatCountdown(iso, now) {
         const label = t(`window${window.id}`);
 
         if (window.state === 'not-configured') {
-          return h('div', { style: STYLE.cell, title: `${label}: ${t('notConfigured')}` },
+          return h('div', Object.assign({ style: STYLE.cell, 'aria-label': label + ': ' + t('notConfigured') }, hoverTipHandlers(label + ': ' + t('notConfigured'), 260)),
             h('div', { style: { ...STYLE.value, color: 'var(--dsw-alias-label-secondary)' } }, '—')
           );
         }
 
         if (window.state === 'resetting') {
-          return h('div', { style: STYLE.cell, title: `${label}: ${t('resetting')}` },
+          return h('div', Object.assign({ style: STYLE.cell, 'aria-label': label + ': ' + t('resetting') }, hoverTipHandlers(label + ': ' + t('resetting'), 260)),
             h('div', { style: { ...STYLE.value, color: 'var(--dsw-alias-label-secondary)' } }, t('resetting')),
             h('div', { style: STYLE.bar, role: 'progressbar', 'aria-label': label, 'aria-valuetext': t('resetting') },
               h('div', { style: STYLE.track, 'aria-hidden': true })
@@ -2123,7 +2255,7 @@ function formatCountdown(iso, now) {
           const countdown = formatCountdown(window.resetAt, Date.now());
           titleParts.push(`${t('resetAt')} ${clock}${countdown ? ` (${countdown})` : ''}`);
         }
-        if (window.source) titleParts.push(sourceLabel(window.source));
+        // 3.31.0: hover cards describe quota only; internal derivation labels are not shown.
         if (isStale) titleParts.push(t('stale'));
 
         const barNode = (style) => h('div', {
@@ -2151,17 +2283,18 @@ function formatCountdown(iso, now) {
         const valueNode = (style) => h('span', { style: style }, `${isStale ? '≈ ' : ''}${valueText}`);
         const percentNode = (style) => (percent ? h('span', { style: { ...style, color: percentColor } }, percent) : null);
 
+        const cellTitle = titleParts.join(' · ');
         if (wideLayout) {
           const cellValueWidth = valueWidths.get(window.id);
           const valueStyle = cellValueWidth ? { ...STYLE.valueWide, width: `${cellValueWidth}px` } : STYLE.valueWide;
-          return h('div', { style: STYLE.cellWide, title: titleParts.join(' · ') },
+          return h('div', Object.assign({ style: STYLE.cellWide, 'aria-label': cellTitle }, hoverTipHandlers(cellTitle, 260)),
             valueNode(valueStyle),
             barNode(STYLE.inlineBar),
             percentNode(STYLE.percentWide)
           );
         }
 
-        return h('div', { style: STYLE.cell, title: titleParts.join(' · ') },
+        return h('div', Object.assign({ style: STYLE.cell, 'aria-label': cellTitle }, hoverTipHandlers(cellTitle, 120)),
           h('div', { style: STYLE.valueLine },
             valueNode(STYLE.value),
             percentNode(STYLE.percent)
@@ -2211,6 +2344,8 @@ function formatCountdown(iso, now) {
         const isCurrent = typeof currentProvider === 'string'
           ? key.provider === currentProvider
           : key.default || key.provider === defaultProvider;
+        const keyTitle = [...[key.provider, label, keyError, issue].filter(Boolean), quotaNote, inflightTitle, unavailable ? null : pressureTitle].filter(Boolean).join(' · ');
+        const indicatorTitle = isCurrent ? (typeof currentProvider === 'string' ? `${t('currentKey')} · ${currentProvider}` : t('default')) : null;
 
         // React state would need every caller to thread a hover flag through; a CSS class keeps
         // the behaviour attached to the markup itself.
@@ -2223,10 +2358,9 @@ function formatCountdown(iso, now) {
             ...(blocked ? { opacity: 0.45 } : {}),
           },
         },
-        h('span', {
+        h('span', Object.assign({
           'data-ustc-key-indicator': isCurrent ? 'current' : 'idle',
           'aria-hidden': 'true',
-          title: isCurrent ? (typeof currentProvider === 'string' ? `${t('currentKey')} · ${currentProvider}` : t('default')) : undefined,
           style: {
             position: 'absolute',
             // Percentage of the row (~ the card content width): -1.6% is about -4px on the
@@ -2242,15 +2376,11 @@ function formatCountdown(iso, now) {
             transition: 'height 150ms ease, background 150ms linear',
             ...(isCurrent ? { boxShadow: '0 0 5px hsla(' + keyHueNow + ' 80% 55% / 0.30)' } : {}),
           },
-        }),
-        h('div', {
-          style: STYLE.key,
-          title: [...[key.provider, label, keyError, issue].filter(Boolean), inflightTitle, unavailable ? null : pressureTitle].filter(Boolean).join(' · '),
-        },
+        }, indicatorTitle ? hoverTipHandlers(indicatorTitle, 120) : {})),
+        h('div', Object.assign({ style: STYLE.key, 'aria-label': keyTitle }, hoverTipHandlers(keyTitle, 140)),
         h('button', {
           type: 'button',
           className: 'ustc-key-toggle',
-          title: blocked ? t('unblockKey') : t('blockKey'),
           'aria-label': blocked ? t('unblockKey') : t('blockKey'),
           disabled: togglingProvider === key.provider,
           // Pass the state we want next: blocked -> unblock.
@@ -2260,7 +2390,6 @@ function formatCountdown(iso, now) {
         h('span', {
           // Pressure moves from the bar to the label: black/theme text -> amber -> red.
           style: { ...STYLE.keyLabel, color: keyColor, transition: 'color 150ms linear' },
-          title: [...[key.provider, label, keyError, issue].filter(Boolean), quotaNote, inflightTitle, unavailable ? null : pressureTitle].filter(Boolean).join(' · '),
         }, displayLabel),
 
         ),
@@ -2341,34 +2470,34 @@ function formatCountdown(iso, now) {
         : updateChecking
           ? t('updateChecking')
           : t('versionCheck');
+      const moveTitle = position === 'right' ? t('moveToLeft') : t('moveToRight');
       const header = h('div', { style: STYLE.header },
         h('button', {
           type: 'button',
           'data-ustc-position-toggle': '',
-          'aria-label': position === 'right' ? t('moveToLeft') : t('moveToRight'),
-          title: position === 'right' ? t('moveToLeft') : t('moveToRight'),
+          'aria-label': moveTitle,
           onClick: () => {
+            hideHoverTip();
             const dock = window.__dshPanelDock;
             if (dock && typeof dock.toggleSide === 'function' && panelDockHolds()) { dock.toggleSide('ustc-quota'); return; }
             // No dock (or one that does not hold this card): the old press was silently ignored.
             // Show what the dock adds and let the user install it explicitly.
             if (DSH_VERSION !== '') setDockDialogOpen(true);
           },
-          onMouseEnter: () => { setMarkHovered(true); },
-          onMouseLeave: () => { setMarkHovered(false); },
-          onFocus: () => { setMarkHovered(true); },
-          onBlur: () => { setMarkHovered(false); },
+          onMouseEnter: (event) => { setMarkHovered(true); scheduleHoverTip(event, moveTitle, 110); },
+          onMouseLeave: () => { setMarkHovered(false); hideHoverTip(); },
+          onFocus: (event) => { setMarkHovered(true); scheduleHoverTip(event, moveTitle, 0); },
+          onBlur: () => { setMarkHovered(false); hideHoverTip(); },
           style: STYLE.brandButton,
         }, h(TokenWorksMark, { showSwitch: markHovered || cardHovered, target: position === 'right' ? 'left' : 'right' })),
         h('span', { style: STYLE.title, 'data-ustc-title': '' }, t('title')),
-        h('button', {
+        h('button', Object.assign({
           type: 'button',
           style: { ...STYLE.versionButton, opacity: updateChecking ? 0.6 : 1 },
-          title: versionTitle,
           'aria-label': `${t('updateTitle')}: ${versionTitle}`,
           disabled: updateChecking,
           onClick: handleVersionClick,
-        },
+        }, hoverTipHandlers(versionTitle, 160)),
         `v${CLIENT_VERSION}`,
         updateInfo && updateInfo.updateAvailable
           ? h('span', { style: STYLE.versionDot, 'aria-hidden': true })
@@ -2376,27 +2505,25 @@ function formatCountdown(iso, now) {
         updateNotice ? h('span', { style: STYLE.versionNote }, updateNotice) : null
         ),
         warnings.length > 0
-          ? h('span', { style: STYLE.warn, title: warnings.join('\n'), 'aria-label': t('warnings') }, '!')
+          ? h('span', Object.assign({ style: STYLE.warn, 'aria-label': t('warnings') }, hoverTipHandlers(warnings.join('\n'), 120)), '!')
           : null,
         error && snapshot
-          ? h('span', {
+          ? h('span', Object.assign({
             style: STYLE.warn,
-            title: error,
             // A bare "!" with no text is invisible to screen readers and easy to miss.
             'aria-label': t('staleData') + ': ' + error,
             role: 'status',
-          }, '!')
+          }, hoverTipHandlers(error, 120)), '!')
           : null,
 
         h('span', { style: STYLE.meta }, updated ? `${t('updatedLabel')} ${updated}` : ''),
-        h('button', {
+        h('button', Object.assign({
           type: 'button',
           'aria-label': t('refresh'),
-          title: t('refresh'),
           disabled: refreshing,
           onClick: () => { load(true); },
           style: { ...STYLE.refresh, opacity: refreshing ? 0.5 : 1 },
-        }, '↻')
+        }, hoverTipHandlers(t('refresh'), 180)), '↻')
       );
 
       const staleBanner = error && snapshot
@@ -2405,7 +2532,7 @@ function formatCountdown(iso, now) {
         : null;
 
       const restartBanner = restartNotice
-        ? h('div', { style: STYLE.restartBanner, title: t('restartAfterUpdateHint') },
+        ? h('div', Object.assign({ style: STYLE.restartBanner }, hoverTipHandlers(t('restartAfterUpdateHint'), 120)),
           t('restartAfterUpdate'))
         : null;
 
@@ -2544,14 +2671,13 @@ function formatCountdown(iso, now) {
             onClick: () => setDockDialogOpen(true),
             style: STYLE.dockHint,
           }, t('dockHint')),
-          h('button', {
+          h('button', Object.assign({
             type: 'button',
             'data-ustc-dock-hint-close': '',
             'aria-label': t('dockHintClose'),
-            title: t('dockHintClose'),
             onClick: dismissDockHint,
             style: STYLE.dockHintClose,
-          }, '×')
+          }, hoverTipHandlers(t('dockHintClose'), 160)), '×')
         )
         : null;
       const dockDialog = dockDialogOpen && dockHintAvailable
@@ -2601,28 +2727,28 @@ function formatCountdown(iso, now) {
         ))
         : null;
 
-      return h('div', Object.assign({}, dockProps, {
-        // The dock owns geometry: it passes flex sizing through props.style and the
-        // card must apply it last, otherwise it would size itself.
-        // A docked card is framed by the dock; only the standalone fallback paints a surface.
-        style: Object.assign({},
-          STYLE.root,
-          dockHoldsCard ? {} : STYLE.surface,
-          placement === 'right' ? STYLE.rootDocked : {},
-          styleProp || {}),
-        ref: rootRef,
-        role: 'group',
-        'aria-label': t('title'),
-        'data-ustc-quota-root': '',
-        onMouseEnter: () => { setCardHovered(true); },
-        onMouseLeave: () => { setCardHovered(false); setMarkHovered(false); },
-      }),
-      header,
-      restartBanner,
-      body,
-      dockHintRow,
-      updateModal,
-      dockDialog
+      return h(React.Fragment, null,
+        h('div', Object.assign({}, dockProps, {
+          style: Object.assign({},
+            STYLE.root,
+            dockHoldsCard ? {} : STYLE.surface,
+            placement === 'right' ? STYLE.rootDocked : {},
+            styleProp || {}),
+          ref: rootRef,
+          role: 'group',
+          'aria-label': t('title'),
+          'data-ustc-quota-root': '',
+          onMouseEnter: () => { setCardHovered(true); },
+          onMouseLeave: () => { setCardHovered(false); setMarkHovered(false); hideHoverTip(); },
+        }),
+        header,
+        restartBanner,
+        body,
+        dockHintRow,
+        updateModal,
+        dockDialog
+        ),
+        hoverTip ? h(QuotaHoverTip, { key: hoverTip.id, tip: hoverTip }) : null
       );
     }
 

@@ -494,7 +494,13 @@ test('UI 3.26.0: key colours, percent bars, pressure label colours, hint dismiss
   assert.match(source, /const rpmUsed = live && typeof live\.rpmUsed === 'number'/, 'rpmUsed from live route preferred')
   assert.doesNotMatch(source, /issueDot|style: STYLE\.issueDot/, 'no exclamation badge remains')
   assert.doesNotMatch(source, /keyNeedsAttention|keyDotPad/, 'no dangling references to removed badge helpers (render crash 3.26.1)')
-  assert.match(source, /title: \[\.\.\.\[key\.provider, label, keyError, issue\]\.filter\(Boolean\), quotaNote, inflightTitle, unavailable \? null : pressureTitle\]/, 'label hover title carries issue reason, quota note and pressure')
+  assert.match(source, /const keyTitle = \[\.\.\.\[key\.provider, label, keyError, issue\]\.filter\(Boolean\), quotaNote, inflightTitle, unavailable \? null : pressureTitle\]/, 'label hover card carries issue reason, quota note and pressure');
+  assert.match(source, /function QuotaHoverTip\(props\)/, 'custom rounded hover card component exists');
+  assert.match(source, /borderRadius: 12,/, 'hover card uses a rounded-rectangle radius');
+  assert.match(source, /ReactDOM\.createPortal\(node, document\.body\)/, 'hover card renders above the dock via a body portal');
+  assert.match(source, /tip\.side === 'right' \? card\.right \+ gap : card\.left - rect\.width - gap/, 'hover card is placed beside the card, never over the hovered row');
+  assert.doesNotMatch(source, /h\('div', \{ style: STYLE\.key, title:/, 'key row no longer uses a native rectangular title tooltip');
+  assert.doesNotMatch(source, /'data-ustc-position-toggle': '',\n          'aria-label': position === 'right'/, 'logo button no longer carries a native title tooltip');
   assert.match(source, /style: \{ \.\.\.STYLE\.keyLabel, color: keyColor, transition: 'color 150ms linear' \}/, 'label carries the pressure colour')
   const gradBody = source.slice(source.indexOf('function keyBarGradient(index)'), source.indexOf('function keyPressureColor'))
   const host = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8')
