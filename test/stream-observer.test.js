@@ -230,7 +230,7 @@ test('a blocked key at the wall still moves when another key is comfortable', as
   const mod = await import('../index.js')
   const win = (id, limit, used) => ({ id, limit, used, ratio: used / limit })
   const keys = [
-    { provider: 'ustc-a', enabled: true, windows: [win('12h', 70, 63.5)] },
+    { provider: 'ustc-a', enabled: true, windows: [win('12h', 70, 68.5)] },
     { provider: 'ustc-b', enabled: true, windows: [win('12h', 70, 20)] },
   ]
   const allowed = new Set(['ustc-a', 'ustc-b'])

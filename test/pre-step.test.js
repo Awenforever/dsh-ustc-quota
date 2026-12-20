@@ -135,8 +135,10 @@ test('S-sticky: a healthy conversation below the wall keeps its key', async (t) 
   assert.equal(selects.length, afterFirst, 'a healthy key must not be disturbed on the next wake: ' + JSON.stringify(selects))
 })
 
-test('S1 wall: a conversation on a key at/over the wall moves on the next step', async (t) => {
-  const { hooks } = await mount(t, { keys: twoKeys, ratios: { USTC_POOL_A_API_KEY: 0.95, USTC_POOL_B_API_KEY: 0.1 } })
+test('S1 wall: a conversation on a key inside its absolute reserve moves on the next step', async (t) => {
+  // The stub reports a $100 3h window: 0.98 leaves $2, inside the $3 absolute reserve. (3.32.0:
+  // 0.95 leaving $5 is no longer a wall — see pool-select absolute-unit tests.)
+  const { hooks } = await mount(t, { keys: twoKeys, ratios: { USTC_POOL_A_API_KEY: 0.98, USTC_POOL_B_API_KEY: 0.1 } })
   const { agent, selects } = makeAgent('ustc-a')
   for (const hook of preStep(hooks)) await hook({ agent, step: 6 }, () => {})
   assert.equal(selects.length, 1, 'the hook must select once: ' + JSON.stringify(selects))
@@ -565,4 +567,30 @@ test('R-C: below the wall the claim hook never moves an established conversation
   const probe = makeAgent(allocated, 'session-claim-sticky')
   for (const hook of claimHooks) await hook({ agent: probe.agent, message: { role: 'user' }, turn: 2 })
   assert.equal(probe.selects.length, 0, 'below the wall an existing conversation keeps its key: ' + JSON.stringify(probe.selects))
+})
+
+test('3.32.0 fail-safe: a 422 pushes live agents still on that key onto a healthy key immediately', async (t) => {
+  // 2026-12-20 17:23-17:24: wmw answered 422 for one session; sibling sessions still pointing at
+  // wmw only selected a new key inside pre-step, which the host applies to the FOLLOWING step,
+  // so each logged a switch and then a 422 on wmw 0.47-0.57 s later. The observer must move their
+  // model cursor at once, before their next step captures the selection.
+  const keys = [{ id: 'r1', credential: 'USTC_POOL_R1_API_KEY' }, { id: 'r2', credential: 'USTC_POOL_R2_API_KEY' }]
+  const { agent, selects } = makeAgent('ustc-r1', 'session-422-live')
+  const { hooks } = await mount(t, { keys, ratios: { USTC_POOL_R1_API_KEY: 0.2, USTC_POOL_R2_API_KEY: 0.1 }, agents: { get: () => null, list: () => [agent] } })
+  const failure = { message: '422: {"message":"ExceededBudget: Key over 3h budget. Spend=$30.0287, Limit=$30.00","type":"budget_exceeded","code":"422"}', status: 422 }
+  for (const hook of hooks.get('llm/stream') || []) {
+    async function* upstream() {
+      yield { type: 'text-delta', text: 'x' }
+      yield { type: 'finish', reason: { kind: 'error', failure } }
+    }
+    const stream = hook({ sessionId: 'session-422-live', provider: 'ustc-r1', model: 'deepseek-flash' }, () => upstream())
+    for await (const chunk of stream) { void chunk }
+  }
+  assert.equal(selects.length, 1, 'the fail-safe must reselect the live agent immediately: ' + JSON.stringify(selects))
+  assert.equal(selects[0].provider, 'ustc-r2', JSON.stringify(selects))
+  assert.equal(selects[0].model, 'deepseek-flash')
+  // A following pre-step, now reading the pushed selection, must not move again.
+  const after = makeAgent('ustc-r2', 'session-422-live')
+  for (const hook of preStep(hooks)) await hook({ agent: after.agent, step: 8 }, () => {})
+  assert.equal(after.selects.length, 0, 'the pushed-to key is healthy and stays: ' + JSON.stringify(after.selects))
 })

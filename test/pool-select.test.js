@@ -279,11 +279,12 @@ test('a pinned conversation keeps its key until the wall (R-S1)', async () => {
 test('a key inside its reserve is left before the wall, without waiting for a 422', async () => {
   const mod = await import('../index.js')
   const now = 4_000_000
-  // flh is nearly spent in the 12h window: 68.9 of 70 -> 1.1 left, reserve 2% = 1.4.
-  // wjh still has 2.2 left of its reserve 1.4. The conversation must move BEFORE the refusal.
+  // 3.32.0 absolute reserve: flh is inside its $3 buffer in the 12h window (68.9 of 70 -> $1.1
+  // left). wjh still has $4.5 left, above the same $3 buffer. The conversation must move BEFORE
+  // the refusal — measured in dollars, not in a percentage of the window.
   const keys = [
     { provider: 'ustc-flh', enabled: true, windows: [{ id: '12h', limit: 70, used: 68.9, ratio: 68.9 / 70 }] },
-    { provider: 'ustc-wjh', enabled: true, windows: [{ id: '12h', limit: 70, used: 67.8, ratio: 67.8 / 70 }] },
+    { provider: 'ustc-wjh', enabled: true, windows: [{ id: '12h', limit: 70, used: 65.5, ratio: 65.5 / 70 }] },
   ]
   const allowed = new Set(['ustc-flh', 'ustc-wjh'])
   const decision = mod.nextSelectionFor({ provider: 'ustc-flh', model: 'm' }, keys, 'sess-reserve', { allowed, now })
@@ -292,14 +293,16 @@ test('a key inside its reserve is left before the wall, without waiting for a 42
   assert.equal(decision.provider, 'ustc-wjh')
 })
 
-test('reserve is per window: 3h keeps 3% and 24h keeps 1%', async () => {
+test('reserve is the same absolute $3 in every window; the legacy ratio is only a fallback', async () => {
   const mod = await import('../index.js')
-  assert.equal(mod.reserveRatioFor('3h'), 0.03)
-  assert.equal(mod.reserveRatioFor('12h'), 0.02)
-  assert.equal(mod.reserveRatioFor('24h'), 0.01)
-  assert.equal(mod.reserveRatioFor('7d'), 0.01, 'unknown windows fall back to the flat ratio')
+  assert.equal(mod.RESERVE_UNITS, 3.0)
+  assert.equal(mod.reserveUnitsFor('3h'), 3.0)
+  assert.equal(mod.reserveUnitsFor('12h'), 3.0)
+  assert.equal(mod.reserveUnitsFor('24h'), 3.0)
+  assert.equal(mod.reserveUnitsFor('7d'), 3.0, 'unknown measured windows keep the same absolute buffer')
+  assert.equal(mod.reserveRatioFor('3h'), 0.03, 'legacy ratio only for rows with no numeric limit/used')
   const now = 5_000_000
-  // 3h window: 29.2 of 30 left 0.8, reserve 3% = 0.9 -> inside reserve even though 12h is fine.
+  // 3h window: $29.20 of $30 leaves $0.80, inside the $3 reserve even though 12h is fine.
   const keys = [
     { provider: 'ustc-a', enabled: true, windows: [
       { id: '3h', limit: 30, used: 29.2, ratio: 29.2 / 30 },
@@ -469,8 +472,9 @@ test('a resetting window is neither a reason to leave the current key nor a migr
   const win = (id, limit, used, state = 'active') => state === 'resetting'
     ? { id, state, limit, used: null, ratio: null }
     : { id, state, limit, used, ratio: used / limit }
-  // wmw is at the wall through its still-active 24h window; its 3h is rolling over.
-  const wmw = { provider: 'ustc-wmw', enabled: true, blocked: false, windows: [win('3h', 30, 0, 'resetting'), win('12h', 70, 33.2), win('24h', 100, 91.8)] }
+  // wmw is inside its absolute $3 reserve through its still-active 24h window ($1.5 left); its
+  // 3h is rolling over. (3.32.0: 91.8/100 would be $8.2 left and NOT a wall any more.)
+  const wmw = { provider: 'ustc-wmw', enabled: true, blocked: false, windows: [win('3h', 30, 0, 'resetting'), win('12h', 70, 33.2), win('24h', 100, 98.5)] }
   // wjh looks emptier than flh, but its 3h window is resetting (unknown) right now.
   const wjh = { provider: 'ustc-wjh', enabled: true, blocked: false, windows: [win('3h', 30, 0, 'resetting'), win('12h', 70, 34.6), win('24h', 100, 83)] }
   const flh = { provider: 'ustc-flh', enabled: true, blocked: false, windows: [win('3h', 30, 0), win('12h', 70, 35.6), win('24h', 100, 72)] }

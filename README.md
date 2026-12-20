@@ -5,9 +5,23 @@
 在 **DeepSeek Harness（DSH）** 和 **中国科大「词元工坊」TokenWorks** 的左侧栏里，显示 USTC 模型额度的 **3h / 12h / 24h** 进度、已用额度、上限、百分比和重置时间；从 **2.0.0** 起，它同时是 USTC 多账号的**号池**：
 
 - 每把 Key 是一个**原生 provider 行**（`ustc-<id>`），流量照常走 DSH 自己的模型调用，**没有代理、没有转发、没有请求重编码**。
-- 新会话自动落到当前**最闲的 Key**（默认模型轮转），已有会话在当前 Key 接近撞墙（≥90%）时自动迁移到下一把。
+- 新会话自动落到当前**最闲的 Key**（默认模型轮转），已有会话在当前 Key 任一窗口的剩余**绝对金额**进入 $3 安全余量时，自动迁移到仍有余量的下一把（3.32.0 起不再用 90% 百分比判定）。
 - 卡片里当前会话用的那把 Key 带 `*`，与模型选择器里选中的 provider 一致。
 - 2.0.0 之前由独立的 `dsh-ustc-provider-manager` 插件承担号池；该插件已归档，功能并入本插件。
+
+## 绝对余量与切换时机 (3.32.0)
+
+**余量按窗口自己的绝对单位算。** USTC 三个窗口是 3h=$30、12h=$70、24h=$100。每个窗口分别计算 `remaining = limit - used`，并在每个窗口保留同样的 **$3 绝对安全余量**（`RESERVE_UNITS = 3.0`）：3h 留 $3（10%），12h 留 $3（4.3%），24h 也留 $3（3%）。一把 Key 只要任一窗口的 `remaining - 3 <= 0` 就算到墙（`budgetHealth().atWall`），选目标时要求每个窗口都在自己的 $3 之外。排序用“最紧那个窗口的绝对 headroom”（`min(limit-used)`），不是把三个窗口的百分比相加或取平均；不同大小窗口的百分比不参与实测行的判定。只有读不到数值 `limit/used` 的旧/合成行才退回 90% 比率和原比例余量。`rawUsed`（在途预授权）高于结算 `used` 时，安全判定用较高者；卡片展示与 `blocked` 仍用结算值。
+
+**负载均衡策略（一句话）：** 会话粘在自己的 Key 上不动；只有当前 Key 进入绝对余量、被限流/封顶/禁用/删除，或请求速率接近平台上限时，才迁到最闲的可用 Key。新会话按 “非临界 → 请求压力低 → 并发/刚分配负载低 → 最紧窗口绝对余量多 → 最差比例低 → 时间投影低” 选。不会因为邻居更空就把健康会话搬走（保护 prompt cache）。
+
+**key 何时生效（DSH 0.3.0 loop 源码事实）：**
+- 一个 **turn** = 领取一条用户消息后触发的完整 agent loop；循环中每次模型调用是一个 **step**（`dsh-agent-loop/src/agent.ts` 的 `turn()` 里 `preStep()` → `step()` → 工具结果 → 下一步）。
+- 每个 step 的 `preStep()` 先 `inbox.claim()`，紧接着就 `const selection = this.model.current()` 冻结本步的 provider；之后才运行 `agent/pre-step` 瀑布。**在 `agent/pre-step` 里调用 `agent.model.select()` 只对下一个 step 生效**——同一 turn 的下一步；若该 turn 已结束，则是下个 turn 的第一步。`agent/inbox/claimed` 也在冻结之前触发，但它只在 claim 真的领到消息（新的用户消息/排队消息）时逐个触发；多步自主执行里工具结果之后的续步通常没有新消息，因此不会触发它。
+- 所以插件把切换提前：pre-step 看到当前 Key 任一窗口进入 $3 余量时，立刻 `model.select` 新 Key，则**当前 step 仍走旧 Key，下一步（同一 turn）已走新 Key**；$3 缓冲用来覆盖当前在途请求/并发会话/计数延迟。实测 17:22:46 时 wmw 3h 只剩 $1.09，旧 3% 余量 $0.90 没有触发；之后 16 秒内 4 个会话撞上 Spend=$30.0287 的 422。
+- **发现已撞墙的兜底（3.32.0）：** 当任一请求收到 422/429 或本地禁用某 Key，插件在 `llm/stream` 观察器 / 路由里立刻对所有仍指向该 Key 的 live agent 调 `agent.model.select()`（`moveLiveAgentsOff`，switch 日志 trigger=`failover`/`blocked`）。下一次宿主冻结 selection 时已是新 Key，兄弟会话/下一步不会再补撞一次 422。已经发出并失败的那一次调用无法由插件重试（宿主会结束该 turn），但后续 step/turn 会直接用新 Key。
+- **单 Key 刷新不再丢 24h 窗口：** `refreshProvider()` 现在与完整快照共用 `decorateKeys()`，保留 user-scoped Key 的派生 24h、限流冻结、user-budget 封顶和压力字段。修复前 pre-step 刷新后把 raw 行写回快照，lja 的 24h（实际 99.9%）从快照消失、只剩 3h/12h（最差 59.6%），才出现 18:32 把会话从最有余量的 flh 迁到即将 24h 封顶的 lja、随后 lja 返回 `ExceededBudget: User=... Spend=100.1206188 Budget=100.0` 的怪象。
+- 回归测试：`test/absolute-budget.test.js`（两次 17:2x/18:3x 快照、$3 绝对余量、rawUsed、旧比率回退）、`test/refresh-provider.test.js`（派生 24h 经过 refreshProvider 仍在）、`test/pre-step.test.js` 的 fail-safe 用例；全量 `node --test test/*.test.js` 213 pass / 0 fail（2026-12-20）。
 
 ## Hover cards (3.31.0)
 
@@ -17,8 +31,8 @@ Hovering the window headers, a quota cell, a key row, the card logo or the refre
 
 1. **Key 列表**保存在 `~/.dsh/dsh-ustc-quota.keys.json`（插件自有，重启不丢）；每把 Key 在 `llm-pi-ai` 里对应一行 `ustc-<id>`，带完整模型表（含 `deepseek-flash`）。
 2. **选 key**：按快照里的三窗口用量算“最闲的一把”，跳过打不通/被墙的 Key；没有任何可用 Key 时不抢占。
-3. **生效**：新会话继承 `agent-default-model`，插件把默认 provider 轮转到最闲的 Key；已有会话通过宿主 `selectModel` 切换（客户端探针每 60 秒检查一次，超过 90% 才动）。
-4. **粘性**：同一会话尽量留在同一把 Key（缓存友好），只有接近撞墙或该 Key 不可用时才迁移。
+3. **生效**：新会话继承 `agent-default-model`，插件把默认 provider 轮转到最闲的 Key；已有会话在每个 step 的 `agent/inbox/claimed`（有新消息时）或 `agent/pre-step` 里由插件调 `agent.model.select()` 切换；pre-step 的选择对下一个 step 生效，详见上面 3.32.0 节。
+4. **粘性**：同一会话留在同一把 Key（缓存友好），只有当前 Key 任一窗口进入 $3 绝对余量或该 Key 不可用时才迁移。
 
 ## 支持的 Key 管理
 
