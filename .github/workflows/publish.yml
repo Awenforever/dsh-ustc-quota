@@ -15,6 +15,9 @@ on:
     tags:
       - 'v*'
 
+env:
+  TZ: Asia/Shanghai
+
 jobs:
   publish:
     runs-on: ubuntu-latest
