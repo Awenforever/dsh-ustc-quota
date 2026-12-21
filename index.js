@@ -151,6 +151,12 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
   const now = typeof options.now === 'number' ? options.now : Date.now()
   const pick = pickPoolKey(keys, sessionId, allowed, now)
   if (pick === null) return null
+  // Keep the stay shape available outside the healthy-current branch: a conversation whose
+  // key is already blocked/rate-limited still has to stay put when every alternative is at
+  // the wall. Moving it to another exhausted key only destroys affinity and chains a 422.
+  const stay = () => ({ provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'sticky' })
+  const pickEntry = (Array.isArray(keys) ? keys : []).find((entry) => entry && entry.provider === pick.provider) || null
+  const pickIsComfortable = pickEntry !== null && hasMigrationRoom(pickEntry, now)
   // A conversation the user pointed at a healthy key stays there; only a delegated child is
   // allocated immediately, and any agent moves once its key reaches the wall.
   const worst = (Array.isArray(keys) ? keys : [])
@@ -202,7 +208,6 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
       }
       return best
     }
-    const stay = () => ({ provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'sticky' })
     const heldNow = (Array.isArray(keys) ? keys : []).find((k) => k && k.provider === current.provider) || null
     const currentPressure = heldNow === null ? null : requestPressureOf(heldNow, typeof options.now === 'number' ? options.now : Date.now())
     // 1a) Platform request-rate pressure: when THIS key is heading for its rpm_limit / parallel
@@ -250,7 +255,15 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
     // destination; a comfortable one is preferred by idleView.
     const surplus = surplusOf(current.provider)
     if (surplus !== Number.POSITIVE_INFINITY && surplus <= 0) {
-      const withRoom = others.filter((entry) => surplusOf(entry.provider) > MIGRATE_TARGET_MARGIN_UNITS)
+      // Inbox-claim runs synchronously inside the host's claim() and cannot re-poll a target before
+      // selecting it. Ask for an extra $2 of surplus there (margin $4 instead of the default $2) so
+      // a target whose cached reading is stale is less likely to have fallen inside its reserve by
+      // dispatch time. Pre-step (async) uses the normal $2 margin and re-polls the chosen target
+      // before committing a reserve/migrate move.
+      const reserveTargetMargin = typeof options.reserveTargetMargin === 'number' && Number.isFinite(options.reserveTargetMargin)
+        ? Math.max(MIGRATE_TARGET_MARGIN_UNITS, options.reserveTargetMargin)
+        : MIGRATE_TARGET_MARGIN_UNITS
+      const withRoom = others.filter((entry) => surplusOf(entry.provider) > reserveTargetMargin)
       if (withRoom.length === 0) {
         // Every key is inside its reserve: a pointless move is worse than staying.
         migrateWatch.delete(sessionId)
@@ -295,6 +308,16 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
     migrateWatch.delete(sessionId)
     if (typeof sessionId === 'string') setSticky(sessionId, target.provider)
     return { provider: target.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'migrate' }
+  }
+  // Outside the healthy-current branch (a fresh allocation, a delegated child, or a current key
+  // that is blocked/rate-limited/probe-failed): only move onto a key that is genuinely
+  // comfortable. When every key is at the wall (2026-12-21 live incident: wmw/wjh/lxy each had
+  // <= $3 left, yet pre-step and the 422 fallback kept hopping wmw -> wjh -> lxy), do not pick
+  // the least-bad exhausted key. Existing conversations stay on their key and hit the wall at
+  // most once; fresh/delegated agents keep the inherited provider instead of a new walled one.
+  if (!pickIsComfortable) {
+    if (fresh || delegated) return null
+    return stay()
   }
   if (pick.provider === current.provider) {
     // Nothing moved, so the record must not borrow pickPoolKey's word for it. pickPoolKey says
@@ -475,10 +498,11 @@ export const RESERVE_UNITS_BY_WINDOW = { '3h': RESERVE_UNITS, '12h': RESERVE_UNI
 export const MIGRATE_TARGET_MARGIN_UNITS = 2.0
 
 /**
- * 3.33.0: extra safety margin used only at actual dispatch time (llm/stream reroute): one
- * gateway pre-authorisation hold can be up to ~$4.50 in stress tests, so a key with <= $5 left
- * can still reject the request it is about to send. Pre-step keeps the documented $3 reserve;
- * dispatch will reroute away from a key inside this dispatch margin to a target strictly above it.
+ * 3.33.0 dispatch-time safety reserve. It stays equal to the $3 pre-step reserve: raising the
+ * threshold merely starts rerouting earlier and increases prompt-cache churn. A gateway
+ * pre-authorisation hold can be larger than $3 (stress observed up to ~$4.50), so a target
+ * chosen for a proactive reserve move or a same-step 422 retry must clear BOTH the $3 reserve
+ * and the $2 MIGRATE_TARGET_MARGIN_UNITS (i.e. > $5 remaining), not just have positive headroom.
  */
 export const DISPATCH_SAFETY_UNITS = RESERVE_UNITS
 
@@ -813,7 +837,14 @@ export function budgetHoldUntilForMessage(entry, message, now, fallbackMs = 60_0
     const window = entry.windows.find((w) => w && w.id === id && typeof w.resetAt === 'string')
     if (window) {
       const at = Date.parse(window.resetAt)
-      if (Number.isFinite(at)) return Math.max(now + 1_000, at + 2_000)
+      // A resetAt already at/past now means the gateway is still refusing a window our snapshot
+      // has marked resetting/expired (reset lag; observed 2026-12-21 18:00:01 wjh: 3h resetAt was
+      // 18:00:00 but upstream still answered 'over 3h budget' until ~18:07). Returning at+2s
+      // here produced a 1-second hold, so the key looked healthy again and the next scheduled
+      // turn hit the same stale window. Hold for fallbackMs instead; a fresh non-resetting poll
+      // can still clear it early via clearRecoveredBudgetHold.
+      if (Number.isFinite(at) && at > now) return Math.max(now + 1_000, at + 2_000)
+      if (Number.isFinite(at)) return now + fallbackMs
     }
   }
   return budgetHoldUntil(entry, now, fallbackMs)
@@ -856,7 +887,11 @@ export function clearRecoveredBudgetHold(entry, now = Date.now()) {
   if (!Number.isFinite(fetchedAt) || fetchedAt <= heldAt) return false
   const candidate = entry.rateLimited === true ? { ...entry, rateLimited: false } : entry
   const health = budgetHealth(candidate, now)
-  if (!health.measured || health.atWall || health.headroom === null || health.headroom <= 0) return false
+  // A row with any window still resetting cannot prove recovery: on 2026-12-21 18:00:07 wjh's
+  // 3h window was resetting/null while 12h/24h looked fine, and health.headroom>0 let a 1-second
+  // budget hold be cleared even though upstream kept refusing the stale 3h window for minutes.
+  // Wait for a genuinely fresh (non-resetting) poll before releasing a 422 budget hold.
+  if (!health.measured || health.resetting || health.atWall || health.headroom === null || health.headroom <= 0) return false
   rateLimitedUntil.delete(entry.provider)
   budgetRateLimited.delete(entry.provider)
   return true
@@ -1194,6 +1229,22 @@ export function isMoreIdle(a, b) {
   return false
 }
 
+/**
+ * Whether a key is a safe destination for a move, failover, retry or a fresh pool allocation.
+ *
+ * Measured keys must have positive surplus above the $3 reserve in every window (i.e. are not
+ * atWall), be usable, and not be critical for any other reason (blocked, rate-limited, probe
+ * down, resetting, or request-pressure critical). A key inside its reserve (like lxy with
+ * $2.61 left on 2026-12-21) is never a valid target. Proactive reserve migrations additionally
+ * use MIGRATE_TARGET_MARGIN_UNITS ($2 above reserve) in the healthy branch; recovery moves
+ * after the current key is already dead use this lower "above wall" bar so that a genuinely
+ * usable key with $4 left is not rejected (the strict $5 bar caused 1,548 avoidable failures
+ * in the first patched overload run). Legacy ratio-only rows keep their !critical rule.
+ */
+export function hasMigrationRoom(entry, now = Date.now()) {
+  return !!(entry && typeof entry === 'object' && usable(entry) && idleView(entry, now).critical === false)
+}
+
 
 /** Pressure at/above which a key is not a "comfortable" target (platform-aligned, 0..1). */
 export const RPM_CRITICAL_PRESSURE = 0.9
@@ -1390,7 +1441,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.33.0';
+const PLUGIN_VERSION = '3.34.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1639,13 +1690,12 @@ export function apply(ctx, config) {
           const sessionId = agent.session && typeof agent.session.id === 'string' ? agent.session.id : null
           const pick = pickPoolKey(snapshotKeys, sessionId, allowed)
           if (pick === null || pick.provider === failedProvider) continue
-          // Never rotate a live conversation onto a key whose tightest window is already <= 0:
-          // under saturation that merely chains another guaranteed 422 and adds a pointless
-          // migration. A target still inside its reserve but with positive headroom may succeed
-          // and remains eligible.
+          // Never fail over onto another critical key (at the wall, blocked, rate-limited,
+          // resetting, probe-down or request-pressure critical). When every key is exhausted,
+          // leave the live conversations alone and let the original failure surface: chaining
+          // another guaranteed 422 is not a recovery.
           const targetRow = (snapshotKeys || []).find((row) => row && row.provider === pick.provider)
-          const targetHealth = budgetHealth(targetRow, now)
-          if (targetHealth.measured && targetHealth.atWall) continue
+          if (!targetRow || !hasMigrationRoom(targetRow, now)) continue
           agent.model.select({
             provider: pick.provider,
             model: current.model,
@@ -1727,13 +1777,17 @@ export function apply(ctx, config) {
           return applyReroute(decisionFrom.provider, decision.provider, decision.model || options.model, decision.reasoningEffort, decision.reason)
         }
       }
-      // 3.33.0 last resort (retry after a real 422 only): when every key is inside the $3 reserve,
-      // try the usable key with the largest positive raw headroom rather than immediately failing.
+      // Last resort after a real 422 only: retry on another usable key that clears the same
+      // reserve + $2 target margin as a proactive reserve migration (> $5 remaining). Never
+      // fall through to merely-positive headroom: 2026-12-21 lxy had $2.61 left in 24h (inside
+      // the $3 reserve) and was chosen anyway only to answer 422 again; a key with $4 left is
+      // still inside the range where a pre-authorisation hold can pre-lock it. If no key clears
+      // the margin, surface the original failure instead of hopping.
       if (allowReserveFallback) {
-        const candidates = rows.filter((row) => row && row.provider !== dispatchProvider && usable(row) && row.ok !== false)
+        const candidates = rows.filter((row) => row && row.provider !== dispatchProvider && hasMigrationRoom(row, now))
           .map((row) => ({ row, h: budgetHealth(row, now) }))
-          .filter((x) => x.h.measured && !x.h.resetting && x.h.headroom !== null && x.h.headroom > 0)
-          .sort((a, b) => b.h.headroom - a.h.headroom)
+          .filter((x) => x.h.measured && !x.h.resetting && !x.h.atWall && x.h.surplus !== null && x.h.surplus > 0)
+          .sort((a, b) => b.h.surplus - a.h.surplus || b.h.headroom - a.h.headroom)
         if (candidates.length > 0) {
           const best = candidates[0].row
           const fromProvider = pending && pending.provider !== dispatchProvider ? pending.provider : dispatchProvider
@@ -1742,12 +1796,16 @@ export function apply(ctx, config) {
       }
     }
     function applyReroute(fromProvider, toProvider, model, reasoningEffort, reason) {
-      agent.model.select({ provider: toProvider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) })
-      setSticky(sessionId, toProvider)
-      appliedByPool.set(sessionId, toProvider)
-      noteAllocation(toProvider)
-      lastPoolMove = { sessionId, from: fromProvider, to: toProvider, reason, changed: true, delegated: false, depth: 0, step: 0, at: now, reroute: true }
-      noteMove(lastPoolMove)
+      // A retry on the provider the model cursor already points at is not a key switch: do not
+      // re-select it or log a bogus "lxy -> lxy migrate" move.
+      if (toProvider !== fromProvider) {
+        agent.model.select({ provider: toProvider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) })
+        setSticky(sessionId, toProvider)
+        appliedByPool.set(sessionId, toProvider)
+        noteAllocation(toProvider)
+        lastPoolMove = { sessionId, from: fromProvider, to: toProvider, reason, changed: true, delegated: false, depth: 0, step: 0, at: now, reroute: true }
+        noteMove(lastPoolMove)
+      }
       return { provider: toProvider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) }
     }
     return target
@@ -2221,6 +2279,8 @@ export function apply(ctx, config) {
           return union
         })(),
         now,
+        // Synchronous hook: the target cannot be re-polled before the next step.
+        reserveTargetMargin: MIGRATE_TARGET_MARGIN_UNITS + 2,
       })
       if (decision === null || decision.changed !== true) return
       if (sessionId !== null) {
@@ -2394,20 +2454,57 @@ export function apply(ctx, config) {
         })(),
       })
       if (decision !== null) {
-        if (decision.changed) {
-          appliedByPool.set(sessionId, decision.provider)
-          if (sessionId !== null && (decision.reason === 'reserve' || decision.reason === 'rpm')) noteVoluntaryLeave(sessionId, current.provider, Date.now())
-          agent.model.select({
-            provider: decision.provider,
-            model: decision.model,
-            ...(decision.reasoningEffort === undefined ? {} : { reasoningEffort: decision.reasoningEffort }),
-          })
-          // The stream this decision starts is not visible in quota numbers yet: hold the target
-          // as busy so the next fresh allocation in a burst goes to a different key.
-          noteAllocation(decision.provider)
+        // A cached target snapshot can be up to one poll interval old. Reserve/migrate moves are
+        // optional optimisations; re-poll the chosen target once before committing so a stale
+        // reading cannot move a conversation onto a key that has meanwhile fallen inside its
+        // reserve (overload v2: 2 such reserve moves out of 1,193). If the recheck says stay, the
+        // target is no longer comfortable, or another hook changed the model cursor meanwhile,
+        // do not apply the old decision.
+        let finalDecision = decision
+        if (decision.changed && decision.provider !== current.provider && (decision.reason === 'reserve' || decision.reason === 'migrate')) {
+          try {
+            const fresh = await reader.refreshProvider(decision.provider)
+            if (fresh && fresh.ok !== false) {
+              replaceSnapshotRow(fresh)
+              const recheckedKeys = snapshotKeys.map((row) => (row && row.provider === decision.provider ? fresh : row))
+              let latest = current
+              try {
+                const nowSel = agent && agent.model && typeof agent.model.current === 'function' ? agent.model.current() : null
+                if (nowSel && typeof nowSel.provider === 'string') latest = nowSel
+              } catch { /* keep current */ }
+              if (latest.provider === current.provider) {
+                finalDecision = nextSelectionFor(latest, recheckedKeys, sessionId, {
+                  allowed, delegated: depth > 0, fresh: firstStep,
+                  previouslyPooled: (() => {
+                    if (removedKeyIds.size === 0) return poolOwnedEver
+                    const union = new Set(poolOwnedEver)
+                    for (const id of removedKeyIds) union.add('ustc-' + id)
+                    return union
+                  })(),
+                  now: Date.now(),
+                })
+              } else {
+                finalDecision = null
+              }
+            }
+          } catch { /* keep original decision if the extra poll failed */ }
         }
-        lastPoolMove = { sessionId, from: current.provider, to: decision.provider, reason: decision.reason, changed: decision.changed, delegated: depth > 0, depth, step, at: Date.now() }
-        noteMove(lastPoolMove)
+        if (finalDecision !== null) {
+          if (finalDecision.changed) {
+            appliedByPool.set(sessionId, finalDecision.provider)
+            if (sessionId !== null && (finalDecision.reason === 'reserve' || finalDecision.reason === 'rpm')) noteVoluntaryLeave(sessionId, current.provider, Date.now())
+            agent.model.select({
+              provider: finalDecision.provider,
+              model: finalDecision.model,
+              ...(finalDecision.reasoningEffort === undefined ? {} : { reasoningEffort: finalDecision.reasoningEffort }),
+            })
+            // The stream this decision starts is not visible in quota numbers yet: hold the target
+            // as busy so the next fresh allocation in a burst goes to a different key.
+            noteAllocation(finalDecision.provider)
+          }
+          lastPoolMove = { sessionId, from: current.provider, to: finalDecision.provider, reason: finalDecision.reason, changed: finalDecision.changed, delegated: depth > 0, depth, step, at: Date.now() }
+          noteMove(lastPoolMove)
+        }
       }
     } catch (error) {
       // Never break a step, but never hide the failure either: a swallowed error here means the
@@ -2494,6 +2591,13 @@ export function apply(ctx, config) {
         : Math.max(0, ...(Array.isArray(currentEntry.windows) ? currentEntry.windows : [])
           .map((window) => (window && typeof window.ratio === 'number' ? window.ratio : 0)), 0)
       const mustMove = mustRotateDefault(currentEntry, vanished)
+      const pickEntry = (Array.isArray(snapshot && snapshot.keys) ? snapshot.keys : [])
+        .find((entry) => entry && entry.provider === pick.provider) || null
+      const pickHasRoom = pickEntry !== null && hasMigrationRoom(pickEntry, Date.now())
+      if (mustMove && !pickHasRoom && !vanished && currentProvider.startsWith('ustc-') && currentProvider !== PROVIDER) {
+        lastRotation = { pick: pick.provider, defaultProvider: composed.provider, reason: 'walled-no-better', changed: false, error: null, at: Date.now() }
+        return
+      }
       const changed = mustMove && composed.provider !== pick.provider
       let error = null
       if (changed) {

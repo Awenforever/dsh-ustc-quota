@@ -679,3 +679,42 @@ test('3.32.1 race: a failover selection arriving while pre-step awaits the quota
   assert.equal(selects.length, 0, 'pre-step must keep the failover choice q2 instead of deciding from stale q1: ' + JSON.stringify(selects))
   assert.equal(provider, 'ustc-q2')
 })
+
+test('3.34.0 exhausted pool: a 422 neither retries on nor moves to another key at the wall', async (t) => {
+  const keys = [
+    { id: 'wmw', credential: 'USTC_POOL_WMW_API_KEY' },
+    { id: 'wjh', credential: 'USTC_POOL_WJH_API_KEY' },
+    { id: 'lxy', credential: 'USTC_POOL_LXY_API_KEY' },
+  ]
+  let current = { provider: 'ustc-wmw', model: 'deepseek-flash' }
+  const selects = []
+  const agent = {
+    session: { id: 'session-exhausted-wall' }, options: { subagentDepth: 0 },
+    model: { current: () => current, select: (choice) => { selects.push(choice); current = { provider: choice.provider, model: choice.model } } },
+  }
+  const calls = []
+  const llm = { stream: (opts) => { calls.push(opts.provider); return (async function* () { yield { type: 'text-delta', text: 'should not happen' }; yield { type: 'finish', reason: { kind: 'stop' } } })() } }
+  const { hooks } = await mount(t, {
+    keys,
+    // 100-unit 3h window: remaining is 1.1, 0.8 and 2.6 respectively — all inside the $3 reserve.
+    ratios: { USTC_POOL_WMW_API_KEY: 0.989, USTC_POOL_WJH_API_KEY: 0.992, USTC_POOL_LXY_API_KEY: 0.974 },
+    agents: { get: () => null, list: () => [agent] }, llm,
+  })
+  const mod = await import('../index.js')
+  mod.setSticky('session-exhausted-wall', 'ustc-wmw')
+  const hook = (hooks.get('llm/stream') || [])[0]
+  assert.ok(hook, 'llm/stream hook exists')
+  const failure = { message: '422: {"message":"ExceededBudget: Key over 3h budget. Spend=$30.01, Limit=$30.00","type":"budget_exceeded","code":"422"}', status: 422 }
+  const stream = hook({ sessionId: 'session-exhausted-wall', provider: 'ustc-wmw', model: 'deepseek-flash' }, () => (async function* () { yield { type: 'finish', reason: { kind: 'error', failure } } })())
+  const events = []
+  for await (const chunk of stream) events.push(chunk.type === 'finish' ? 'finish:' + chunk.reason.kind : chunk.type)
+  await sleep(30)
+  assert.deepEqual(events, ['finish:error'], 'host sees the original 422 once: ' + JSON.stringify(events))
+  assert.deepEqual(calls, [], 'no same-step retry onto a key that is also inside its reserve')
+  assert.equal(selects.length, 0, 'failover does not push live agents onto another exhausted key: ' + JSON.stringify(selects))
+  // Next pre-step: wmw is now known 422-limited, wjh and lxy are also at the wall. Stay on wmw.
+  const next = makeAgent('ustc-wmw', 'session-exhausted-wall')
+  for (const h of preStep(hooks)) await h({ agent: next.agent, step: 4 }, () => {})
+  assert.equal(next.selects.length, 0, 'pre-step must not hop wmw -> wjh/lxy when every key is at the wall: ' + JSON.stringify(next.selects))
+})
+
