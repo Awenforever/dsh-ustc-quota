@@ -155,6 +155,18 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
   // key is already blocked/rate-limited still has to stay put when every alternative is at
   // the wall. Moving it to another exhausted key only destroys affinity and chains a 422.
   const stay = () => ({ provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'sticky' })
+  const emergencyPick = () => {
+    const candidates = (Array.isArray(keys) ? keys : []).filter((entry) => entry && typeof entry.provider === 'string'
+      && entry.provider.startsWith('ustc-') && entry.provider !== PROVIDER
+      && (allowed === null || allowed === undefined || allowed.has(entry.provider))
+      && entry.provider !== current.provider && usable(entry) && hasEmergencyTargetRoom(entry, now))
+    let best = null
+    for (const entry of candidates) {
+      const view = idleView(entry, now)
+      if (best === null || isMoreIdle(view, best)) best = view
+    }
+    return best
+  }
   const pickEntry = (Array.isArray(keys) ? keys : []).find((entry) => entry && entry.provider === pick.provider) || null
   const pickIsComfortable = pickEntry !== null && hasMigrationRoom(pickEntry, now)
   // A conversation the user pointed at a healthy key stays there; only a delegated child is
@@ -265,7 +277,18 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
         : MIGRATE_TARGET_MARGIN_UNITS
       const withRoom = others.filter((entry) => surplusOf(entry.provider) > reserveTargetMargin)
       if (withRoom.length === 0) {
-        // Every key is inside its reserve: a pointless move is worse than staying.
+        // No target outside its soft reserve. If THIS key has actually hit zero remaining, the
+        // user-approved emergency rule allows a zero-pressure target that still has positive raw
+        // room, even inside its $3 reserve. A merely soft-wall current key does NOT qualify.
+        if (isHardWalled(held, now)) {
+          const emergency = emergencyPick()
+          if (emergency !== null) {
+            migrateWatch.delete(sessionId)
+            if (typeof sessionId === 'string') setSticky(sessionId, emergency.provider)
+            return { provider: emergency.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'wall' }
+          }
+        }
+        // Every key is inside its reserve (or only busy/zero-room in-reserve keys remain): stay.
         migrateWatch.delete(sessionId)
         return stay()
       }
@@ -317,6 +340,13 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
   // most once; fresh/delegated agents keep the inherited provider instead of a new walled one.
   if (!pickIsComfortable) {
     if (fresh || delegated) return null
+    // Current key is blocked/rate-limited/probe-failed/removed (or hard-walled): after that proven
+    // failure an existing conversation may move to a zero-pressure target with positive raw room.
+    const emergency = emergencyPick()
+    if (emergency !== null) {
+      if (typeof sessionId === 'string') setSticky(sessionId, emergency.provider)
+      return { provider: emergency.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'wall' }
+    }
     return stay()
   }
   if (pick.provider === current.provider) {
@@ -1245,6 +1275,64 @@ export function hasMigrationRoom(entry, now = Date.now()) {
   return !!(entry && typeof entry === 'object' && usable(entry) && idleView(entry, now).critical === false)
 }
 
+/**
+ * Hard wall (user rule 2026-12-21): a key whose closest window has literally no remaining quota
+ * (headroom <= 0, or a legacy ratio >= 1). This is deliberately narrower than budgetHealth.atWall,
+ * which also fires inside the $3 soft reserve. Platform pre-authorisation holds can bounce after
+ * a migration, so we only enter the emergency path after the reading proves zero remaining or
+ * after the upstream has actually rejected a request (422/429 failover).
+ */
+export function isHardWalled(entry, now = Date.now()) {
+  if (!entry || typeof entry !== 'object') return false
+  // Use SETTLED usage only. rawUsed includes temporary pre-authorisation holds that can fall
+  // back after a request settles (user 2026-12-21 warning): treating rawUsed<=0 as "proven zero"
+  // caused 263 invalid emergency moves in overload v8. Only real settled exhaustion, or an actual
+  // upstream 422/429 (handled in the blocked/rate-limited failover paths), proves the wall.
+  let anyMeasured = false
+  let worstRatio = 0
+  for (const w of Array.isArray(entry.windows) ? entry.windows : []) {
+    if (!w || typeof w !== 'object' || w.state === 'resetting') continue
+    if (typeof w.resetAt === 'string') { const resetMs = Date.parse(w.resetAt); if (Number.isFinite(resetMs) && resetMs <= now) continue }
+    const limit = typeof w.limit === 'number' && Number.isFinite(w.limit) && w.limit > 0 ? w.limit : null
+    const used = typeof w.used === 'number' && Number.isFinite(w.used) ? w.used : null
+    const ratio = typeof w.ratio === 'number' && Number.isFinite(w.ratio) ? w.ratio : null
+    if (limit !== null && (used !== null || ratio !== null)) {
+      anyMeasured = true
+      const u = used !== null ? used : ratio * limit
+      if (limit - u <= 0) return true
+      worstRatio = Math.max(worstRatio, ratio !== null ? ratio : u / limit)
+    } else if (ratio !== null) {
+      worstRatio = Math.max(worstRatio, ratio)
+    }
+  }
+  return !anyMeasured && worstRatio >= 1
+}
+
+/**
+ * Emergency destination after a proven wall: the target may be inside its $3 soft reserve, but
+ * MUST still have positive raw remaining quota and ZERO concurrency pressure (no rpm requests,
+ * no in-flight stream, no local pending allocation). Unknown pressure (null) is not accepted:
+ * "pressure is zero" is a hard requirement, not a guess. Blocked/rate-limited/resetting/probe-
+ * failed rows are rejected by usable()/budgetHealth.
+ */
+export function hasEmergencyTargetRoom(entry, now = Date.now()) {
+  if (!entry || typeof entry !== 'object' || !usable(entry)) return false
+  const h = budgetHealth(entry, now)
+  // Hard-wall emergency is deliberately narrow: the target must still cover at least one full
+  // $3 safety reserve of raw room. In practice this admits the user's exact wmw case (24h 97/100,
+  // remaining $3, pressure 0) while rejecting thinner inside-reserve targets (remaining $0.50-$2.99)
+  // that were immediately pre-locked again in overload v9 (191 retries / 115 bad retry targets
+  // before the analyzer's pressure/evidence corrections).
+  if (!h.measured || h.resetting || h.headroom === null || h.headroom < RESERVE_UNITS - 1e-9) return false
+  if (typeof entry.inflight === 'number' && entry.inflight > 0) return false
+  if (typeof entry.rpmUsed === 'number' && entry.rpmUsed > 0) return false
+  const pressure = requestPressureOf(entry, now)
+  if (pressure !== 0) return false
+  if (inFlightOf(entry.provider) !== 0) return false
+  if (recentAllocationsOf(entry.provider) !== 0) return false
+  return true
+}
+
 
 /** Pressure at/above which a key is not a "comfortable" target (platform-aligned, 0..1). */
 export const RPM_CRITICAL_PRESSURE = 0.9
@@ -1441,7 +1529,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.34.0';
+const PLUGIN_VERSION = '3.34.1';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1622,8 +1710,9 @@ export function apply(ctx, config) {
           return {
             p: k.provider.replace(/^ustc-/, ''), ok: k.ok !== false, blocked: k.blocked === true, rl: k.rateLimited === true,
             worst: Math.round(worst * 1000) / 1000,
-            rpmUsed: typeof k.rpmUsed === 'number' ? k.rpmUsed : null, rpmLimit: k.rpmLimit === undefined ? null : k.rpmLimit,
-            inflight: typeof k.inflight === 'number' ? k.inflight : null, maxParallel: k.maxParallelRequests === undefined ? null : k.maxParallelRequests,
+            // Log the live local request pressure that the decision actually saw, not only the \n            // stale cached snapshot fields (R48 analyzer must verify zero-pressure targets).
+            rpmUsed: requestsLastMinute(k.provider, at), rpmLimit: k.rpmLimit === undefined ? null : k.rpmLimit,
+            inflight: inFlightOf(k.provider), maxParallel: k.maxParallelRequests === undefined ? null : k.maxParallelRequests,
           }
         }).filter(Boolean)
         appendSwitchLog({
@@ -1688,14 +1777,21 @@ export function apply(ctx, config) {
           if (!current || current.provider !== failedProvider) continue
           if (!agent.model || typeof agent.model.select !== 'function') continue
           const sessionId = agent.session && typeof agent.session.id === 'string' ? agent.session.id : null
-          const pick = pickPoolKey(snapshotKeys, sessionId, allowed)
-          if (pick === null || pick.provider === failedProvider) continue
-          // Never fail over onto another critical key (at the wall, blocked, rate-limited,
-          // resetting, probe-down or request-pressure critical). When every key is exhausted,
-          // leave the live conversations alone and let the original failure surface: chaining
-          // another guaranteed 422 is not a recovery.
-          const targetRow = (snapshotKeys || []).find((row) => row && row.provider === pick.provider)
-          if (!targetRow || !hasMigrationRoom(targetRow, now)) continue
+          // Prefer a comfortable target outside its reserve. If none exists, this provider has
+          // just actually failed (422/429/blocked), so the user-approved emergency path allows a
+          // zero-pressure target with positive raw room even inside its $3 reserve.
+          const eligible = (snapshotKeys || []).filter((row) => row && row.provider !== failedProvider && allowed.has(row.provider) && usable(row))
+          const comfortable = eligible.filter((row) => hasMigrationRoom(row, now))
+          const emergency = comfortable.length === 0 ? eligible.filter((row) => hasEmergencyTargetRoom(row, now)) : []
+          const candidatePool = comfortable.length > 0 ? comfortable : emergency
+          let targetRow = null
+          let bestView = null
+          for (const row of candidatePool) {
+            const view = idleView(row, now)
+            if (bestView === null || isMoreIdle(view, bestView)) { bestView = view; targetRow = row }
+          }
+          if (!targetRow) continue
+          const pick = { provider: targetRow.provider }
           agent.model.select({
             provider: pick.provider,
             model: current.model,
@@ -1704,7 +1800,8 @@ export function apply(ctx, config) {
           if (sessionId !== null) setSticky(sessionId, pick.provider)
           noteAllocation(pick.provider)
           const depth = agent.options && Number.isFinite(agent.options.subagentDepth) ? agent.options.subagentDepth : 0
-          lastPoolMove = { sessionId, from: current.provider, to: pick.provider, reason, changed: true, delegated: depth > 0, depth, step: 0, at: now, failSafe: true }
+          const moveReason = comfortable.length > 0 ? reason : 'wall'
+          lastPoolMove = { sessionId, from: current.provider, to: pick.provider, reason: moveReason, changed: true, delegated: depth > 0, depth, step: 0, at: now, failSafe: true }
           noteMove(lastPoolMove)
           moved += 1
         } catch { /* one bad agent must not stop the fail-safe */ }
@@ -1768,7 +1865,13 @@ export function apply(ctx, config) {
       // synchronous path. A real 422 retry (allowReserveFallback=true) still proceeds because the
       // upstream just proved the provider failed.
       const oldEvidence = oldRow && (oldRow.ok !== false || allowReserveFallback)
-      if (oldEvidence && dispatchUnsafe(oldRow, now)) {
+      // User rule 2026-12-21: a proactive dispatch-time reroute is only allowed to a comfortable
+      // target while the current key is NOT yet proven dead. Merely being inside the $3 soft reserve
+      // (rawUsed/pre-deduction) is not a wall: wait for an actual 422/429 or a settled hard-zero
+      // reading before entering the emergency path. v10 overload had 4 stale-target moves here
+      // (stream/reroute/migrate) when both source and target were merely soft-walled.
+      const oldDead = oldRow && (!usable(oldRow) || oldRow.blocked === true || oldRow.rateLimited === true || isHardWalled(oldRow, now))
+      if (oldEvidence && oldDead && dispatchUnsafe(oldRow, now)) {
         const decisionFrom = pending && pending.provider !== dispatchProvider ? pending : { provider: dispatchProvider, model: options.model }
         const rowsForChoice = rows.map((row) => (row && dispatchUnsafe(row, now) ? { ...row, blocked: true } : row))
         const decision = nextSelectionFor(decisionFrom, rowsForChoice, sessionId, { allowed, now })
@@ -1792,6 +1895,17 @@ export function apply(ctx, config) {
           const best = candidates[0].row
           const fromProvider = pending && pending.provider !== dispatchProvider ? pending.provider : dispatchProvider
           return applyReroute(fromProvider, best.provider, options.model, pending && pending.reasoningEffort, 'migrate')
+        }
+        // Proven 422/429 wall but no comfortable target: allow a zero-pressure target with
+        // positive raw room even inside its $3 reserve (user rule 2026-12-21). Unknown pressure
+        // or any inflight/rpm load stays disallowed; truly exhausted targets are never chosen.
+        const emergency = rows.filter((row) => row && row.provider !== dispatchProvider && hasEmergencyTargetRoom(row, now))
+          .map((row) => ({ row, h: budgetHealth(row, now) }))
+          .sort((a, b) => b.h.headroom - a.h.headroom || b.h.surplus - a.h.surplus)
+        if (emergency.length > 0) {
+          const best = emergency[0].row
+          const fromProvider = pending && pending.provider !== dispatchProvider ? pending.provider : dispatchProvider
+          return applyReroute(fromProvider, best.provider, options.model, pending && pending.reasoningEffort, 'wall')
         }
       }
     }
@@ -1924,6 +2038,7 @@ export function apply(ctx, config) {
                   // turns into a failed turn. Only the final outcome (or a mid-stream error after
                   // content) is yielded to the host.
                   if (!sawContent && typeof trackedProvider === 'string' && session !== null
+                    && !reroutedStreamOptions.has(options)
                     && (status === 422 || status === 429)) {
                     try {
                       const llm = ctx.get('llm') || ctx.llm || null

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { pickPoolKey, nextSelectionFor, budgetHealth, idleView, budgetHoldUntilForMessage, clearRecoveredBudgetHold, noteRateLimit, forgetStickyMemory, forgetRequestStarts } from '../index.js'
+import { pickPoolKey, nextSelectionFor, budgetHealth, idleView, budgetHoldUntilForMessage, clearRecoveredBudgetHold, noteRateLimit, forgetStickyMemory, forgetRequestStarts, isHardWalled, hasEmergencyTargetRoom } from '../index.js'
 
 const win = (id, limit, used, extra = {}) => ({ id, limit, used, ratio: used / limit, ...extra })
 
@@ -109,4 +109,56 @@ test('sync inbox-claim reserve asks for extra margin; default/pre-step keeps $2 
   assert.equal(dDefault.provider, 'ustc-alpha', 'default $2 margin can use alpha when it is the idle choice: ' + JSON.stringify(dDefault))
   const dSync = nextSelectionFor({ provider: 'ustc-beta', model: 'm' }, keys, 'sess-claim-sync', { allowed, now, reserveTargetMargin: 4 })
   assert.equal(dSync.provider, 'ustc-epsilon', 'sync inbox-claim reserves extra room instead of thin alpha: ' + JSON.stringify(dSync))
+})
+
+test('post-wall rule: hard-walled wjh may move to zero-pressure wmw with $3 raw remaining inside reserve', () => {
+  forgetStickyMemory(); forgetRequestStarts()
+  const now = Date.parse('2026-12-21T20:15:00+08:00')
+  const zero = { rpmLimit: 20, maxParallelRequests: 20, rpmUsed: 0, inflight: 0 }
+  const wjh = { provider: 'ustc-wjh', enabled: true, ok: true, blocked: true, windows: [win('3h', 30, 21.4), win('12h', 70, 63.9), win('24h', 100, 100.2)] }
+  const wmw = { provider: 'ustc-wmw', enabled: true, ok: true, blocked: false, windows: [win('3h', 30, 4.2), win('12h', 70, 39.8), win('24h', 100, 97.0)], ...zero }
+  const allowed = new Set(['ustc-wmw', 'ustc-wjh'])
+  assert.equal(isHardWalled(wjh, now), true, 'wjh 24h 100.2/100 is hard-walled')
+  assert.equal(budgetHealth(wmw, now).atWall, true, 'wmw $3 raw remaining is inside the soft $3 reserve')
+  assert.equal(budgetHealth(wmw, now).headroom, 3)
+  assert.equal(hasEmergencyTargetRoom(wmw, now), true, 'wmw has positive raw room and zero pressure')
+  const d = nextSelectionFor({ provider: 'ustc-wjh', model: 'm' }, [wjh, wmw], 'sess-post-wall-ok', { allowed, now })
+  assert.equal(d.changed, true, 'post-wall migration is allowed: ' + JSON.stringify(d))
+  assert.equal(d.provider, 'ustc-wmw')
+  assert.equal(d.reason, 'wall')
+  const busy = { ...wmw, provider: 'ustc-wmw', inflight: 1 }
+  const thin = { ...wmw, windows: [win('3h', 30, 4.2), win('12h', 70, 39.8), win('24h', 100, 98.0)] }
+  assert.equal(hasEmergencyTargetRoom(thin, now), false, 'remaining $2 is below the emergency $3 cushion')
+  assert.equal(hasEmergencyTargetRoom(busy, now), false, 'inflight > 0 is not zero pressure')
+  const rpmBusy = { ...wmw, rpmUsed: 1 }
+  assert.equal(hasEmergencyTargetRoom(rpmBusy, now), false, 'rpmUsed > 0 is not zero pressure')
+  const d2 = nextSelectionFor({ provider: 'ustc-wjh', model: 'm' }, [wjh, busy], 'sess-post-wall-busy', { allowed, now })
+  assert.equal(d2.changed, false, 'do not move to a busy target: ' + JSON.stringify(d2))
+})
+
+test('soft-wall before proven zero/422 does not move to an inside-reserve target', () => {
+  forgetStickyMemory(); forgetRequestStarts()
+  const now = Date.parse('2026-12-21T20:15:00+08:00')
+  const zero = { rpmLimit: 20, maxParallelRequests: 20, rpmUsed: 0, inflight: 0 }
+  const wjh = { provider: 'ustc-wjh', enabled: true, ok: true, blocked: false, windows: [win('3h', 30, 21.4), win('12h', 70, 63.9), win('24h', 100, 98.0)] }
+  const wmw = { provider: 'ustc-wmw', enabled: true, ok: true, blocked: false, windows: [win('3h', 30, 4.2), win('12h', 70, 39.8), win('24h', 100, 97.0)], ...zero }
+  const allowed = new Set(['ustc-wmw', 'ustc-wjh'])
+  assert.equal(isHardWalled(wjh, now), false, 'wjh still has $2 raw remaining: soft wall only')
+  assert.equal(hasEmergencyTargetRoom(wmw, now), true)
+  const d = nextSelectionFor({ provider: 'ustc-wjh', model: 'm' }, [wjh, wmw], 'sess-soft-no-emergency', { allowed, now })
+  assert.equal(d.changed, false, 'wait for actual zero/422 before using inside-reserve target: ' + JSON.stringify(d))
+})
+
+test('pre-deduction rawUsed is not a proven wall: emergency migration waits for settled zero or a real 422', () => {
+  forgetStickyMemory(); forgetRequestStarts()
+  const now = Date.parse('2026-12-21T20:15:00+08:00')
+  const zero = { rpmLimit: 20, maxParallelRequests: 20, rpmUsed: 0, inflight: 0 }
+  // settled used=97 leaves $3; a temporary pre-authorisation hold rawUsed=100 makes headroom 0.
+  const current = { provider: 'ustc-wjh', enabled: true, ok: true, blocked: false, windows: [win('3h', 30, 21.4), win('12h', 70, 63.9), win('24h', 100, 97.0, { rawUsed: 100 })] }
+  const target = { provider: 'ustc-wmw', enabled: true, ok: true, blocked: false, windows: [win('3h', 30, 4.2), win('12h', 70, 39.8), win('24h', 100, 97.0)], ...zero }
+  const allowed = new Set(['ustc-wmw', 'ustc-wjh'])
+  assert.equal(isHardWalled(current, now), false, 'rawUsed pre-deduction alone is not settled zero')
+  assert.equal(hasEmergencyTargetRoom(target, now), true)
+  const d = nextSelectionFor({ provider: 'ustc-wjh', model: 'm' }, [current, target], 'sess-raw-used-not-wall', { allowed, now })
+  assert.equal(d.changed, false, 'do not emergency-migrate before the hold actualizes: ' + JSON.stringify(d))
 })

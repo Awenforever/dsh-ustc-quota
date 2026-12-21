@@ -84,7 +84,8 @@ async function mount(t, options = {}) {
     const ref = auth.replace(/^Bearer\s+sk-/, '')
     fetchCounts[ref] = (fetchCounts[ref] || 0) + 1
     const ratio = Object.prototype.hasOwnProperty.call(ratios, ref) ? ratios[ref] : 0.1
-    const body = { info: { spend: ratio * 100, max_budget: 100, budget_duration: '3h', budget_reset_at: new Date(Date.now() + 3600_000).toISOString() } }
+    const pressure = options.pressures && Object.prototype.hasOwnProperty.call(options.pressures, ref) ? options.pressures[ref] : null
+    const body = { info: { spend: ratio * 100, max_budget: 100, budget_duration: '3h', budget_reset_at: new Date(Date.now() + 3600_000).toISOString(), ...(pressure || {}) } }
     return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
   }
   t.after(() => { globalThis.fetch = realFetch })
@@ -718,3 +719,29 @@ test('3.34.0 exhausted pool: a 422 neither retries on nor moves to another key a
   assert.equal(next.selects.length, 0, 'pre-step must not hop wmw -> wjh/lxy when every key is at the wall: ' + JSON.stringify(next.selects))
 })
 
+
+test('3.34.1 post-wall 422 retry: a real budget wall may move to a zero-pressure target with positive raw room inside its $3 reserve', async (t) => {
+  const keys = [{ id: 'p1', credential: 'USTC_POOL_P1_API_KEY' }, { id: 'p2', credential: 'USTC_POOL_P2_API_KEY' }]
+  let current = { provider: 'ustc-p1', model: 'deepseek-flash' }
+  const selects = []
+  const agent = { session: { id: 'session-post-wall' }, options: { subagentDepth: 0 }, model: { current: () => current, select: (choice) => { selects.push(choice); current = { provider: choice.provider, model: choice.model } } } }
+  const calls = []
+  const llm = { stream: (opts) => { calls.push(opts.provider); return (async function* () { yield { type: 'text-delta', text: 'ok' }; yield { type: 'finish', reason: { kind: 'stop' } } })() } }
+  const { hooks } = await mount(t, {
+    keys,
+    // p1 is inside soft reserve (headroom $2), not hard-zero; p2 is also inside reserve (headroom $3)
+    // but has zero rpm/inflight pressure. Only an actual 422 may use p2.
+    ratios: { USTC_POOL_P1_API_KEY: 0.98, USTC_POOL_P2_API_KEY: 0.97 },
+    pressures: { USTC_POOL_P2_API_KEY: { rpm_limit: 20, max_parallel_requests: 20 } },
+    agents: { get: () => null, list: () => [agent] }, llm,
+  })
+  const hook = (hooks.get('llm/stream') || [])[0]
+  assert.ok(hook, 'llm/stream hook exists')
+  const failure = { message: '422: {"message":"ExceededBudget: Key over 24h budget. Spend=$100.2, Limit=$100.00","type":"budget_exceeded","code":"422"}', status: 422 }
+  const stream = hook({ sessionId: 'session-post-wall', provider: 'ustc-p1', model: 'deepseek-flash' }, () => (async function* () { yield { type: 'finish', reason: { kind: 'error', failure } } })())
+  const events = []
+  for await (const chunk of stream) events.push(chunk.type === 'finish' ? 'finish:' + chunk.reason.kind : chunk.type)
+  assert.deepEqual(events, ['text-delta', 'finish:stop'], 'host sees the successful retry: ' + JSON.stringify(events))
+  assert.deepEqual(calls, ['ustc-p2'], 'retried on the zero-pressure positive-raw-room key inside reserve')
+  assert.equal(current.provider, 'ustc-p2', 'cursor moved after proven 422: ' + JSON.stringify(selects))
+})
