@@ -62,7 +62,7 @@ window.__ModuleLoader__.load({
     }
     /** The last snapshot any card instance painted; survives a remount. */
     let lastSnapshotBody = null
-    const CLIENT_VERSION = '3.34.1';
+    const CLIENT_VERSION = '3.34.2';
     const UPDATE_INTERVAL_MS = 24 * 60 * 60 * 1000;
     const CLIENT_VERSION_KEY = `${NS}:client-version`;
     const CLIENT_RELOAD_KEY = `${NS}:client-reload`;
@@ -1434,23 +1434,31 @@ function formatCountdown(iso, now) {
     function RowKeyTint(props) {
       const sessionId = typeof props.sessionId === 'string' ? props.sessionId : null;
       const markerRef = React.useRef(null);
+      const tintRef = React.useRef(null);
       const [provider, setProvider] = React.useState(null);
-      React.useEffect(() => {
-        if (sessionId === null) return undefined;
-        let stopped = false;
-        const sync = () => { if (!stopped) setProvider(sessionKeyState.map[sessionId] || null); };
-        sync();
-        const off = subscribeSessionKeys(sync);
-        return () => { stopped = true; off(); };
-      }, [sessionId]);
       // Lightweight: only recolour the row's existing time span. No extra DOM node, no
       // per-row observer/transition — the earlier left-bar version was heavier and is replaced.
-      React.useLayoutEffect(() => {
+      // The host reuses the SAME span for the relative time and for compact status labels
+      // (待回答/待审批/计划待审). Switching away from USTC and back flips provider null -> ustc
+      // once; if the label is a status word at that moment a one-shot tint pass gives up and
+      // never paints the timestamp when it returns. Painting is therefore idempotent and is
+      // retried on every poll (unchanged provider included) and on row re-render, and it
+      // restores the span while it holds a non-time label or has been replaced by the host.
+      const restoreTint = React.useCallback(() => {
+        const current = tintRef.current;
+        if (!current) return;
+        tintRef.current = null;
+        const { time, previous, priority } = current;
+        if (previous) time.style.setProperty('color', previous, priority); else time.style.removeProperty('color');
+        time.removeAttribute('data-ustc-key-color');
+      }, []);
+      const paint = React.useCallback((nextProvider) => {
         const marker = markerRef.current;
-        if (!marker || typeof provider !== 'string') return undefined;
-        const index = keyPaletteIndex(provider);
+        if (!marker) return;
+        if (typeof nextProvider !== 'string') { restoreTint(); return; }
+        const index = keyPaletteIndex(nextProvider);
         const row = typeof marker.closest === 'function' ? marker.closest('[data-row-key]') : null;
-        if (!row) return undefined;
+        if (!row) { restoreTint(); return; }
         let time = null;
         const relTime = /^(刚刚|now|\d+\s*(秒|分钟|小时|天|个月|年|s|sec|min|m|h|d|mo|y)(\s*ago)?|\d+\s*(秒|分钟|小时|天)前)$/i;
         for (const span of Array.from(row.querySelectorAll('span'))) {
@@ -1458,16 +1466,39 @@ function formatCountdown(iso, now) {
           const text = (span.textContent || '').trim();
           if (text.length > 0 && text.length <= 14 && relTime.test(text)) { time = span; break; }
         }
-        if (!time) return undefined;
+        if (!time) { restoreTint(); return; }
+        const current = tintRef.current;
+        if (current && current.time === time && current.provider === nextProvider) return;
+        restoreTint();
         const previous = time.style.getPropertyValue('color');
         const priority = time.style.getPropertyPriority('color');
         time.style.setProperty('color', keyTintColor(index), 'important');
-        time.setAttribute('data-ustc-key-color', provider.replace(/^ustc-/, ''));
-        return () => {
-          if (previous) time.style.setProperty('color', previous, priority); else time.style.removeProperty('color');
-          time.removeAttribute('data-ustc-key-color');
+        time.setAttribute('data-ustc-key-color', nextProvider.replace(/^ustc-/, ''));
+        tintRef.current = { time, previous, priority, provider: nextProvider };
+      }, [restoreTint]);
+      React.useEffect(() => {
+        if (sessionId === null) return undefined;
+        let stopped = false;
+        const sync = () => {
+          if (stopped) return;
+          const next = sessionKeyState.map[sessionId] || null;
+          // Every successful poll reaches here even when the provider is unchanged, so a row
+          // whose trailing label just became a timestamp again (or whose span was replaced)
+          // gets its tint back without waiting for another key switch.
+          paint(next);
+          setProvider(next);
         };
-      }, [provider, sessionId]);
+        sync();
+        const off = subscribeSessionKeys(sync);
+        return () => { stopped = true; off(); restoreTint(); };
+      }, [sessionId, paint, restoreTint]);
+      React.useLayoutEffect(() => {
+        paint(provider);
+        return restoreTint;
+      }, [provider, sessionId, paint, restoreTint]);
+      // Slot children may re-render without a provider change (the host flips the trailing
+      // label between a timestamp and a status word); repaint after those renders too.
+      React.useLayoutEffect(() => { paint(provider); });
       return h('span', { ref: markerRef, 'data-ustc-row-tint': provider || '', style: { display: 'none' } });
     }
 
