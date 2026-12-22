@@ -530,17 +530,26 @@ export function nextDerivationState(prev, windows, spendCounter = null, nowMs = 
     if (prevHour === 12) morning = { day: wallDay(prev.endIso, 0), value: prev.used }
     else if (prevHour === 0) morning = null
   }
-  // Daily reset of the upstream cumulative spend counter: capture its value when a real day
-  // rollover is observed (never seed a baseline mid-day: delta since mid-day would understate).
+  // A morning total is only meaningful for its own calendar day. If the process was off for a
+  // whole day (or longer), prev.morning still belongs to the old day: never carry it into today.
+  if (morning && morning.day !== day) morning = null
+  // Keep only a baseline that belongs to today. A first observation made in the afternoon must
+  // NOT seed spendBaseline with the mid-day cumulative counter (that delta would drop the whole
+  // morning from 24h). A true midnight baseline can be reconstructed below whenever the first
+  // active observation of the day is a morning 12h window.
+  if (spendBaseline && spendBaseline.day !== day) spendBaseline = null
   if (hasCounter) {
-    if (prevDay !== null && prevDay !== day) spendBaseline = { day, value: spendCounter }
-    else if (spendBaseline === null || spendBaseline.day !== day) spendBaseline = null
+    // Morning 12h and 24h windows both start at 00:00, so the cumulative spend at midnight is
+    // spendCounter - used12h. Reconstructing it on any active morning poll makes the 24h
+    // estimate survive cold starts / overnight restarts even if midnight itself was not observed.
+    if (hour === 12 && spendBaseline === null && typeof w.used === 'number' && Number.isFinite(w.used)) {
+      spendBaseline = { day, value: spendCounter - w.used }
+    }
   } else if (spendBaseline !== null && spendBaseline.day !== day) {
     spendBaseline = null
   }
   return { day, endIso, used: w.used, morning, spendBaseline }
 }
-
 /**
  * The 24h used derived from the 12h window and the captured morning total, or null when the
  * boundary sample is missing (then the caller must show nothing rather than guess).
