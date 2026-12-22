@@ -1721,7 +1721,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.35.0';
+const PLUGIN_VERSION = '3.35.1';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -3998,6 +3998,9 @@ export function createReader(ctx, settings, poolKeySource = null) {
      * flh onto a key about to hit its 24h limit (422 user budget Spend=100.12 at 18:33). Both
      * paths now apply rateLimited, pressure, derived24 and persisted user-budget holds.
      */
+    // Last numeric 24h reading actually shown per provider (queried or derived). Used only as a
+    // stale fallback when a probe failure / missing derive boundary would otherwise blank the 24h cell.
+    const lastKnown24h = new Map();
     function decorateKeys(rawKeys, now) {
       let keys = rawKeys;
     // A rate-limited key serves nobody: mark it so selection skips it and the card explains why.
@@ -4111,6 +4114,26 @@ export function createReader(ctx, settings, poolKeySource = null) {
       })
       return touched ? { ...key, blocked: true, windows } : key
     })
+      // Never blank an already-known 24h window: keep it as a stale (≈) cached value when this poll
+      // could not produce a numeric 24h (probe timeout, missing derive boundary, resetting placeholder).
+      keys = keys.map((key) => {
+        if (!key || typeof key.provider !== 'string' || !Array.isArray(key.windows)) return key
+        const w24 = key.windows.find((w) => w && w.id === '24h')
+        const numeric24 = w24 && typeof w24.used === 'number' && Number.isFinite(w24.used)
+          && typeof w24.limit === 'number' && w24.limit > 0
+          && (w24.state === 'active' || w24.state === 'stale' || w24.source === 'derived')
+        if (numeric24) {
+          lastKnown24h.set(key.provider, { window: { ...w24 }, at: Date.now() })
+          return key
+        }
+        const cached24 = lastKnown24h.get(key.provider)
+        if (!cached24) return key
+        const fallback = { ...cached24.window, state: 'stale' }
+        return {
+          ...key,
+          windows: w24 ? key.windows.map((w) => (w && w.id === '24h' ? fallback : w)) : [...key.windows, fallback],
+        }
+      })
       return keys;
     }
 
@@ -4463,12 +4486,24 @@ function failure(provider, cache, now, code, defaultProvider) {
   // caused blind failover/prelock failures. Expired windows are ignored by windowBudget(now) and
   // reviveBlockedRow, so stale-but-known data remains bounded and useful.
   const last = cached && cached.lastSuccess ? cached.lastSuccess : null;
+  const previous = cached && cached.value ? cached.value : null;
+  // A failed probe must not erase what the row already knew. In particular budgetScope and
+  // spendCounter are needed by decorateKeys to re-derive 24h for user-scoped keys; dropping them
+  // turned a transient timeout into a card with no 24h column at all. Also always include a
+  // 24h placeholder (lastSuccess for user-scoped keys contains only upstream 3h/12h windows).
+  let failureWindows = last && Array.isArray(last.windows)
+    ? last.windows.map((w) => ({ ...w }))
+    : (previous && Array.isArray(previous.windows) ? previous.windows.map((w) => ({ ...w })) : emptyWindows());
+  if (!failureWindows.some((w) => w && w.id === '24h')) {
+    failureWindows.push({ id: '24h', state: 'not-configured', source: null, used: null, limit: null, ratio: null, resetAt: null });
+  }
 
   const result = {
     provider: provider.provider,
     label: provider.label,
     keyRef: typeof provider.keyRef === 'string' ? provider.keyRef : null,
     default: provider.provider === defaultProvider,
+    enabled: provider.enabled !== false,
     ok: false,
     // Selection tolerates a fresh failure and gives up on a persisted one, so the row has to
     // say how long it has been down.
@@ -4482,7 +4517,11 @@ function failure(provider, cache, now, code, defaultProvider) {
     fetchedAt: new Date(last !== null ? last.at : now).toISOString(),
     blocked: false,
     error: code,
-    windows: last !== null ? last.windows : emptyWindows(),
+    budgetScope: previous && typeof previous.budgetScope === 'string' ? previous.budgetScope : null,
+    spendCounter: previous && typeof previous.spendCounter === 'number' ? previous.spendCounter : null,
+    rpmLimit: previous && typeof previous.rpmLimit === 'number' ? previous.rpmLimit : null,
+    maxParallelRequests: previous && typeof previous.maxParallelRequests === 'number' ? previous.maxParallelRequests : null,
+    windows: failureWindows,
   };
 
   cache.set(provider.provider, {

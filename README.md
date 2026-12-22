@@ -9,6 +9,13 @@
 - 卡片里当前会话用的那把 Key 带 `*`，与模型选择器里选中的 provider 一致。
 - 2.0.0 之前由独立的 `dsh-ustc-provider-manager` 插件承担号池；该插件已归档，功能并入本插件。
 
+## 3.35.1 查询超时时保留 24h（2026-12-22）
+
+- **现象**：key/info 偶发超时（`ok:false`）时，user-scoped Key 估算的 24h 窗口整列消失，卡片显示未配置/缺失；key-scoped 若缓存未补齐也可能缺失。
+- **根因**：`failure()` 返回的失败行没有带上 `budgetScope`/`spendCounter`，且只用 `lastSuccess` 的 3h/12h 窗口（缺少 24h 占位），`decorateKeys()` 因此不会重新派生 24h；刷新失败行覆盖快照时把原派生 24h 也丢掉。
+- **修复**：失败行保留上次的 `budgetScope`/`spendCounter`/rpm 字段与已知窗口并补齐 24h 占位；`decorateKeys()` 继续用缓存 12h + 持久化 derive state 估算 24h；同时按 provider 记录最后一次展示过的数值 24h（查询或估算），若某次仍无法生成（如跨重置边界/派生缺 M），以 `state:"stale"` 回退展示上次数值（卡片显示 ≈），不再空白。
+- **回归**：`test/refresh-provider.test.js` 增加超时后 `refreshProvider()` 与完整 `snapshot(true)` 仍显示派生 24h（99/100）的断言；全量 242/242 通过。
+
 ## 3.35.0 近极限榨干模式（2026-12-22）
 
 - 当全池没有可用 Key 的任一窗口剩余 > $5 时进入 **last-mile 模式**：原先每把 Key 的 $3 保留区会把每把最后约 $3 永久搁浅；现在每把 Key 继续用到 **24h 剩余 < $1（>99% 已用）** 才视为榨干并迁走。

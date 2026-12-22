@@ -79,4 +79,30 @@ test('3.32.0 refreshProvider keeps the derived 24h window on a user-scoped key',
   assert.ok(Math.abs(fresh24.used - 99) < 1e-6, 'refreshed derived24 must stay 99, got ' + fresh24.used)
   assert.ok(Math.abs(fresh24.ratio - 0.99) < 1e-6)
   assert.equal(fresh.derived24, true)
+
+  // 3.35.1: a key/info timeout must not blank the derived 24h window. The failed row must keep
+  // budgetScope/spendCounter and a 24h window, and decorateKeys must still derive (or fall back
+  // to the last numeric cached value) instead of showing 未配置 / missing.
+  const callsBeforeTimeout = keyInfoCalls
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/user/info')) return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } })
+    keyInfoCalls += 1
+    throw new Error('request timeout')
+  }
+  const timedOut = await reader.refreshProvider('ustc-a')
+  assert.ok(keyInfoCalls > callsBeforeTimeout, 'timeout must have come from a real re-poll attempt')
+  assert.equal(timedOut.ok, false, 'timeout row is marked failed')
+  assert.equal(timedOut.budgetScope, 'user', 'failed row keeps scope so derived24 can run')
+  const timeout24 = timedOut.windows.find((w) => w.id === '24h')
+  assert.ok(timeout24, 'failed row must still contain a 24h window: ' + JSON.stringify(timedOut))
+  assert.ok(typeof timeout24.used === 'number' && typeof timeout24.limit === 'number' && timeout24.limit > 0,
+    'timeout must show cached/derived 24h numbers, not not-configured: ' + JSON.stringify(timeout24))
+  assert.ok(Math.abs(timeout24.used - 99) < 1e-6, 'derived 24h must survive timeout: ' + JSON.stringify(timeout24))
+  assert.ok(Math.abs(timeout24.limit - 100) < 1e-6)
+  const snapDuringTimeout = await reader.snapshot(true, 'zh')
+  const aDuringTimeout = snapDuringTimeout.keys.find((k) => k.provider === 'ustc-a')
+  const snap24 = aDuringTimeout.windows.find((w) => w.id === '24h')
+  assert.ok(snap24 && typeof snap24.used === 'number' && snap24.limit > 0,
+    'full snapshot during timeout keeps numeric 24h: ' + JSON.stringify(snapDuringTimeout))
+  assert.ok(Math.abs(snap24.used - 99) < 1e-6)
 })
