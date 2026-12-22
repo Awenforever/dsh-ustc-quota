@@ -697,8 +697,8 @@ test('3.34.0 exhausted pool: a 422 neither retries on nor moves to another key a
   const llm = { stream: (opts) => { calls.push(opts.provider); return (async function* () { yield { type: 'text-delta', text: 'should not happen' }; yield { type: 'finish', reason: { kind: 'stop' } } })() } }
   const { hooks } = await mount(t, {
     keys,
-    // 100-unit 3h window: remaining is 1.1, 0.8 and 2.6 respectively — all inside the $3 reserve.
-    ratios: { USTC_POOL_WMW_API_KEY: 0.989, USTC_POOL_WJH_API_KEY: 0.992, USTC_POOL_LXY_API_KEY: 0.974 },
+    // 100-unit 3h window: remaining is 0 (over budget), 0.8 and 0.5 respectively — all at/below the $1 drained floor.
+    ratios: { USTC_POOL_WMW_API_KEY: 1.001, USTC_POOL_WJH_API_KEY: 0.992, USTC_POOL_LXY_API_KEY: 0.995 },
     agents: { get: () => null, list: () => [agent] }, llm,
   })
   const mod = await import('../index.js')

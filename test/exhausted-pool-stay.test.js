@@ -27,7 +27,7 @@ const incidentKeys = () => [
 const incidentAllowed = new Set(['ustc-wmw', 'ustc-wjh', 'ustc-lja', 'ustc-lxy', 'ustc-flh'])
 const INCIDENT_NOW = Date.parse('2026-12-21T17:05:42+08:00')
 
-test('all keys at wall: a rate-limited conversation stays put instead of hopping to lxy', () => {
+test('last-mile: a conversation leaves its drained key for lxy when every key is inside the old $3 reserve', () => {
   const keys = incidentKeys()
   const allowed = new Set(keys.map((k) => k.provider))
   for (const key of keys) assert.equal(budgetHealth(key, INCIDENT_NOW).atWall, true, key.provider + ' is at its wall')
@@ -36,18 +36,19 @@ test('all keys at wall: a rate-limited conversation stays put instead of hopping
     'lxy has positive raw headroom but is inside the $3 reserve: ' + JSON.stringify(lxy))
   assert.equal(idleView(keys.find((k) => k.provider === 'ustc-lxy'), INCIDENT_NOW).critical, true)
   const decision = nextSelectionFor({ provider: 'ustc-wmw', model: 'm' }, keys, 'sess-all-wall-wmw', { allowed, now: INCIDENT_NOW })
-  assert.equal(decision.changed, false, 'no migration when every candidate is exhausted: ' + JSON.stringify(decision))
-  assert.equal(decision.provider, 'ustc-wmw', 'keep the conversation on its own (failed) key and let it hit the wall')
-  assert.equal(decision.reason, 'sticky', 'a kept key must not be recorded as migrate/new: ' + JSON.stringify(decision))
+  assert.equal(decision.changed, true, 'last-mile drains lxy down to <$1 instead of stranding it at $2.61: ' + JSON.stringify(decision))
+  assert.equal(decision.provider, 'ustc-lxy')
+  assert.equal(decision.reason, 'last-mile')
 })
 
-test('all keys at wall: fresh allocations and subagents do not land on another exhausted key', () => {
+test('last-mile: fresh allocations and subagents use the remaining >$1 key when the old $3 reserve is all that is left', () => {
   const keys = incidentKeys()
   const allowed = incidentAllowed
   const fresh = nextSelectionFor({ provider: 'ustc-wmw', model: 'm' }, keys, 'sess-all-wall-fresh', { allowed, now: INCIDENT_NOW, fresh: true })
-  assert.equal(fresh, null, 'a new conversation inherits the current provider rather than chasing lxy: ' + JSON.stringify(fresh))
+  assert.equal(fresh.provider, 'ustc-lxy', 'fresh allocation uses the last >$1 key: ' + JSON.stringify(fresh))
+  assert.equal(fresh.reason, 'last-mile')
   const delegated = nextSelectionFor({ provider: 'ustc-wmw', model: 'm' }, keys, 'sess-all-wall-child', { allowed, now: INCIDENT_NOW, delegated: true })
-  assert.equal(delegated, null, 'a delegated child inherits its parent provider instead of moving to a walled key: ' + JSON.stringify(delegated))
+  assert.equal(delegated.provider, 'ustc-lxy', 'delegated child also uses the last >$1 key: ' + JSON.stringify(delegated))
 })
 
 test('an exhausted current key still moves when a genuinely comfortable key exists', () => {
@@ -125,7 +126,7 @@ test('post-wall rule: hard-walled wjh may move to zero-pressure wmw with $3 raw 
   const d = nextSelectionFor({ provider: 'ustc-wjh', model: 'm' }, [wjh, wmw], 'sess-post-wall-ok', { allowed, now })
   assert.equal(d.changed, true, 'post-wall migration is allowed: ' + JSON.stringify(d))
   assert.equal(d.provider, 'ustc-wmw')
-  assert.equal(d.reason, 'wall')
+  assert.equal(d.reason, 'last-mile')
   const busy = { ...wmw, provider: 'ustc-wmw', inflight: 1 }
   const thin = { ...wmw, windows: [win('3h', 30, 4.2), win('12h', 70, 39.8), win('24h', 100, 98.0)] }
   assert.equal(hasEmergencyTargetRoom(thin, now), false, 'remaining $2 is below the emergency $3 cushion')
@@ -153,12 +154,12 @@ test('pre-deduction rawUsed is not a proven wall: emergency migration waits for 
   forgetStickyMemory(); forgetRequestStarts()
   const now = Date.parse('2026-12-21T20:15:00+08:00')
   const zero = { rpmLimit: 20, maxParallelRequests: 20, rpmUsed: 0, inflight: 0 }
-  // settled used=97 leaves $3; a temporary pre-authorisation hold rawUsed=100 makes headroom 0.
-  const current = { provider: 'ustc-wjh', enabled: true, ok: true, blocked: false, windows: [win('3h', 30, 21.4), win('12h', 70, 63.9), win('24h', 100, 97.0, { rawUsed: 100 })] }
-  const target = { provider: 'ustc-wmw', enabled: true, ok: true, blocked: false, windows: [win('3h', 30, 4.2), win('12h', 70, 39.8), win('24h', 100, 97.0)], ...zero }
+  // settled used=99.5 leaves only $0.50 (below the $1 drained floor); a temporary pre-authorisation hold rawUsed=100 makes headroom 0.
+  const current = { provider: 'ustc-wjh', enabled: true, ok: true, blocked: false, windows: [win('3h', 30, 21.4), win('12h', 70, 63.9), win('24h', 100, 99.5, { rawUsed: 100 })] }
+  const target = { provider: 'ustc-wmw', enabled: true, ok: true, blocked: false, windows: [win('3h', 30, 4.2), win('12h', 70, 39.8), win('24h', 100, 99.5)], ...zero }
   const allowed = new Set(['ustc-wmw', 'ustc-wjh'])
   assert.equal(isHardWalled(current, now), false, 'rawUsed pre-deduction alone is not settled zero')
-  assert.equal(hasEmergencyTargetRoom(target, now), true)
+  assert.equal(hasEmergencyTargetRoom(target, now), false)
   const d = nextSelectionFor({ provider: 'ustc-wjh', model: 'm' }, [current, target], 'sess-raw-used-not-wall', { allowed, now })
-  assert.equal(d.changed, false, 'do not emergency-migrate before the hold actualizes: ' + JSON.stringify(d))
+  assert.equal(d.changed, false, 'a truly drained target (<$1) is never selected: ' + JSON.stringify(d))
 })

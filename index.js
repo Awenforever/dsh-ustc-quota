@@ -37,6 +37,16 @@ const POOL_ROWS_PATH = '/plugins/dsh-ustc-quota/pool/rows'
 const poolSticky = new Map()
 /** provider -> last near-wall forced refresh, so a hot key is re-polled at most every 10s. */
 const lastNearWallRefreshAt = new Map()
+let lastLastMileRefreshAt = 0
+/** Pool-wide single-flight gate for last-mile dispatch. Only one last-mile stream is dispatched/streaming at a time. */
+let lastMileGate = null
+/** FIFO waiters for the last-mile gate, so 8 conversations over 5 keys cannot starve one indefinitely. */
+const lastMileGateQueue = []
+function lastMileGateHeldByOther(sessionId, now = Date.now()) {
+  if (lastMileGate === null) return false
+  if (lastMileGate.until <= now) { lastMileGate = null; return false }
+  return lastMileGate.owner !== sessionId
+}
 const STICKY_LIMIT = 512
 // Affinity must survive a plugin reload. The plugin is reloaded whenever it is updated or toggled
 // in Settings -> Plugins, which rebuilds module state; with an in-memory-only map every existing
@@ -149,8 +159,14 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
     && ((allowed === null || allowed === undefined || allowed.has(current.provider)) || previouslyPooled)
   if (!owned) return null
   const now = typeof options.now === 'number' ? options.now : Date.now()
+  // Pool-level last-mile mode: no usable key has more than $5 remaining in every window.
+  // Normal $3 reserve / $5 target rules are kept intact outside this mode.
+  const lastMile = poolInLastMile(keys, now, allowed)
   const pick = pickPoolKey(keys, sessionId, allowed, now)
-  if (pick === null) return null
+  // Outside last-mile, 'no usable / no comfortable target' keeps the historic null result
+  // (caller leaves the inherited provider untouched). In last-mile we keep evaluating so the
+  // pre-step waiting loop can wait for a free $1+ target instead of dispatching into a drained key.
+  if (pick === null && !lastMile) return null
   // Keep the stay shape available outside the healthy-current branch: a conversation whose
   // key is already blocked/rate-limited still has to stay put when every alternative is at
   // the wall. Moving it to another exhausted key only destroys affinity and chains a 422.
@@ -167,8 +183,10 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
     }
     return best
   }
-  const pickEntry = (Array.isArray(keys) ? keys : []).find((entry) => entry && entry.provider === pick.provider) || null
+  const pickEntry = pick === null ? null : ((Array.isArray(keys) ? keys : []).find((entry) => entry && entry.provider === pick.provider) || null)
   const pickIsComfortable = pickEntry !== null && hasMigrationRoom(pickEntry, now)
+  const pickLastMileHeadroom = pickEntry === null ? null : lastMileHeadroom(pickEntry, now)
+  const pickIsLastMile = pickLastMileHeadroom !== null && pickLastMileHeadroom > DRAINED_REMAINING_UNITS
   // A conversation the user pointed at a healthy key stays there; only a delegated child is
   // allocated immediately, and any agent moves once its key reaches the wall.
   const worst = (Array.isArray(keys) ? keys : [])
@@ -191,9 +209,16 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
     // healthy key must not be abandoned just because another one is quieter.
     if (typeof sessionId === 'string') setSticky(sessionId, current.provider)
     // 3.32.0: absolute-unit wall when the row has numeric limits/used; ratio only for legacy rows.
-    const atWall = budgetHealth(held, now).atWall
+    const heldHealth = budgetHealth(held, now)
+    const atWall = heldHealth.atWall
+    // Last-mile: the wall moves from the $3 soft reserve to the user's drained definition
+    // (remaining < $1, i.e. >99% used). Keep using the current key down to that floor so the
+    // final dollars are actually consumed, not stranded per key.
+    const atWallNow = lastMile
+      ? ((heldHealth.headroom !== null && heldHealth.headroom <= DRAINED_REMAINING_UNITS) || isHardWalled(held, now))
+      : atWall
     // A key the user picked by hand stays until it reaches the wall (R-S1, user 2026-12-14).
-    if (!atWall && isSessionPinned(sessionId)) {
+    if (!atWallNow && isSessionPinned(sessionId)) {
       migrateWatch.delete(sessionId)
       return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'pinned' }
     }
@@ -219,6 +244,28 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
         if (best === null || isMoreIdle(view, best)) best = view
       }
       return best
+    }
+    // Last-mile: no RPM-pressure migrations and no reserve-wall jump; stay until this key is
+    // drained below $1, then move to the free key with the largest remaining headroom.
+    if (lastMile) {
+      if (!atWallNow) {
+        if (!lastMileBusy(current.provider, now, sessionId)) {
+          migrateWatch.delete(sessionId)
+          return stay()
+        }
+        // Another conversation's stream/lease currently owns this tiny remaining key. Never send
+        // a second concurrent hold onto it; use a free last-mile key if one exists.
+        const alt = chooseLastMileTarget(others, current.provider, allowed, now, false)
+        migrateWatch.delete(sessionId)
+        if (alt === null) return stay()
+        if (typeof sessionId === 'string') setSticky(sessionId, alt.provider)
+        return { provider: alt.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'last-mile' }
+      }
+      const target = chooseLastMileTarget(others, current.provider, allowed, now, false)
+      migrateWatch.delete(sessionId)
+      if (target === null) return stay()
+      if (typeof sessionId === 'string') setSticky(sessionId, target.provider)
+      return { provider: target.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'last-mile' }
     }
     const heldNow = (Array.isArray(keys) ? keys : []).find((k) => k && k.provider === current.provider) || null
     const currentPressure = heldNow === null ? null : requestPressureOf(heldNow, typeof options.now === 'number' ? options.now : Date.now())
@@ -338,6 +385,38 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
   // <= $3 left, yet pre-step and the 422 fallback kept hopping wmw -> wjh -> lxy), do not pick
   // the least-bad exhausted key. Existing conversations stay on their key and hit the wall at
   // most once; fresh/delegated agents keep the inherited provider instead of a new walled one.
+  // Last-mile fresh/delegated allocation or recovery from an unhealthy current key: keep the
+  // normal path untouched unless the pool is actually in last-mile mode.
+  if (lastMile) {
+    if (fresh || delegated) {
+      let target = null
+      if (pickEntry !== null && pickLastMileHeadroom !== null && pickLastMileHeadroom > DRAINED_REMAINING_UNITS) target = pickEntry
+      if (target === null) target = chooseLastMileTarget(keys, current.provider, allowed, now, false)
+      if (target === null) return null
+      if (typeof sessionId === 'string') setSticky(sessionId, target.provider)
+      if (target.provider === current.provider) {
+        // Same provider as the inherited default is still a fresh allocation: the caller must
+        // record the allocation lease so a burst cannot pile every new conversation onto it.
+        return { provider: current.provider, model: current.model, reasoningEffort: current.reasoningEffort, changed: false, reason: 'last-mile' }
+      }
+      return { provider: target.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'last-mile' }
+    }
+    const target = chooseLastMileTarget(keys, current.provider, allowed, now, false)
+    if (target !== null) {
+      if (typeof sessionId === 'string') setSticky(sessionId, target.provider)
+      return { provider: target.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'last-mile' }
+    }
+    const emergency = emergencyPick()
+    if (emergency !== null) {
+      if (typeof sessionId === 'string') setSticky(sessionId, emergency.provider)
+      return { provider: emergency.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'wall' }
+    }
+    return stay()
+  }
+  if (pick === null) {
+    if (fresh || delegated) return null
+    return stay()
+  }
   if (!pickIsComfortable) {
     if (fresh || delegated) return null
     // Current key is blocked/rate-limited/probe-failed/removed (or hard-walled): after that proven
@@ -549,6 +628,17 @@ export function reserveUnitsFor(windowId) {
  */
 export const RESERVE_RATIO = 0.01
 export const RESERVE_BY_WINDOW = { '3h': 0.03, '12h': 0.02, '24h': 0.01 }
+/**
+ * User-defined definition of 'squeezed dry': every key above 99% used, i.e. less than $1 remains.
+ * In last-mile mode the old per-key $3 wall / $5 target bar would strand up to $3 on every key.
+ */
+export const DRAINED_REMAINING_UNITS = 1.0
+/** If no usable key has more than $5 remaining in every window, enter pool-level last-mile mode. */
+export const LAST_MILE_ENTER_UNITS = 5.0
+/** A selected last-mile target is reserved until its stream starts (then live in-flight guards it). */
+export const LAST_MILE_LEASE_MS = 10_000
+/** In last-mile mode refresh all pool rows on this cadence so settled usage/holds are fresh. */
+export const LAST_MILE_REFRESH_MS = 1500
 export function reserveRatioFor(windowId) {
   return Object.prototype.hasOwnProperty.call(RESERVE_BY_WINDOW, windowId)
     ? RESERVE_BY_WINDOW[windowId]
@@ -649,6 +739,67 @@ export function budgetHealth(entry, now = null) {
     if (v.ratio > worstRatio) worstRatio = v.ratio
   }
   return { atWall, near, surplus: surplus === null ? Number.POSITIVE_INFINITY : surplus, headroom, worstRatio, measured, resetting }
+}
+
+
+/** Remaining headroom (min over measured windows, raw holds guarded) if the row is usable and healthy. */
+export function lastMileHeadroom(entry, now = Date.now()) {
+  if (!entry || typeof entry !== 'object' || !usable(entry)) return null
+  const h = budgetHealth(entry, now)
+  return h.measured && !h.resetting && h.headroom !== null ? h.headroom : null
+}
+
+/** Pool-level last-mile mode: no usable pool key has more than $5 remaining in every window. */
+export function poolInLastMile(keys, now = Date.now(), allowed = null) {
+  let measuredAny = false
+  for (const entry of Array.isArray(keys) ? keys : []) {
+    if (!entry || typeof entry.provider !== 'string' || !entry.provider.startsWith('ustc-') || entry.provider === PROVIDER) continue
+    if (allowed !== null && allowed !== undefined && !allowed.has(entry.provider)) continue
+    if (!usable(entry)) continue
+    const h = budgetHealth(entry, now)
+    if (!h.measured || h.resetting || h.headroom === null) continue
+    measuredAny = true
+    if (h.headroom > LAST_MILE_ENTER_UNITS) return false
+  }
+  return measuredAny
+}
+
+/** Whether a row is a free last-mile target: healthy, measured, > $1 left, not in-flight/leased. */
+export function isLastMileTarget(entry, now = Date.now()) {
+  if (!entry || typeof entry !== 'object' || !usable(entry)) return false
+  if (lastMileBusy(entry.provider, now)) return false
+  const h = budgetHealth(entry, now)
+  return h.measured && !h.resetting && h.headroom !== null && h.headroom > DRAINED_REMAINING_UNITS
+}
+
+/** Own pending selection (made by pre-step): allowed while its lease is held, but never while a stream is in flight. */
+export function isLastMileOwnTarget(entry, now = Date.now()) {
+  if (!entry || typeof entry !== 'object' || !usable(entry)) return false
+  if (inFlightOf(entry.provider) > 0) return false
+  const h = budgetHealth(entry, now)
+  return h.measured && !h.resetting && h.headroom !== null && h.headroom > DRAINED_REMAINING_UNITS
+}
+
+/** Deterministic last-mile target: largest remaining headroom first; prefer a free key, optionally fall back to busy. */
+export function chooseLastMileTarget(rows, excludeProvider, allowed, now = Date.now(), allowBusy = false) {
+  const free = [], busy = []
+  for (const entry of Array.isArray(rows) ? rows : []) {
+    if (!entry || typeof entry.provider !== 'string' || entry.provider === excludeProvider) continue
+    if (!entry.provider.startsWith('ustc-') || entry.provider === PROVIDER) continue
+    if (allowed !== null && allowed !== undefined && !allowed.has(entry.provider)) continue
+    if (!usable(entry)) continue
+    const h = budgetHealth(entry, now)
+    if (!h.measured || h.resetting || h.headroom === null || h.headroom <= DRAINED_REMAINING_UNITS) continue
+    const item = { entry, headroom: h.headroom }
+    if (lastMileBusy(entry.provider, now) || (typeof entry.inflight === 'number' && entry.inflight > 0)) busy.push(item); else free.push(item)
+  }
+  const pool = free.length > 0 ? free : (allowBusy ? busy : [])
+  if (pool.length === 0) return null
+  pool.sort((a, b) => b.headroom - a.headroom
+    || (inFlightOf(a.entry.provider) - inFlightOf(b.entry.provider))
+    || ((a.entry.rpmUsed || 0) - (b.entry.rpmUsed || 0))
+    || String(a.entry.provider).localeCompare(String(b.entry.provider)))
+  return pool[0].entry
 }
 
 /**
@@ -908,7 +1059,7 @@ export function noteRateLimit(providerId, message, now, explicitUntil = null) {
  * not blocked and still has positive headroom outside its reserve, drop the in-memory hold so the
  * next step can use that recovered capacity instead of waiting hours for a window reset.
  */
-export function clearRecoveredBudgetHold(entry, now = Date.now()) {
+export function clearRecoveredBudgetHold(entry, now = Date.now(), floorUnits = null) {
   if (!entry || typeof entry.provider !== 'string' || !budgetRateLimited.has(entry.provider)) return false
   if (entry.ok === false || entry.blocked === true) return false
   const heldAt = budgetRateLimited.get(entry.provider)
@@ -921,7 +1072,11 @@ export function clearRecoveredBudgetHold(entry, now = Date.now()) {
   // 3h window was resetting/null while 12h/24h looked fine, and health.headroom>0 let a 1-second
   // budget hold be cleared even though upstream kept refusing the stale 3h window for minutes.
   // Wait for a genuinely fresh (non-resetting) poll before releasing a 422 budget hold.
-  if (!health.measured || health.resetting || health.atWall || health.headroom === null || health.headroom <= 0) return false
+  if (typeof floorUnits === 'number' && Number.isFinite(floorUnits)) {
+    // Last-mile: a pre-lock 422 on a key that still has > $1 settled room is not a spent wall.
+    // Wait for a genuinely fresh poll and require more than the drained floor.
+    if (!health.measured || health.resetting || health.headroom === null || health.headroom <= floorUnits) return false
+  } else if (!health.measured || health.resetting || health.atWall || health.headroom === null || health.headroom <= 0) return false
   rateLimitedUntil.delete(entry.provider)
   budgetRateLimited.delete(entry.provider)
   return true
@@ -1079,6 +1234,7 @@ export function usable(entry) {
 const inFlightStreams = new Map()
 function noteStreamStart(provider) {
   if (typeof provider !== 'string' || provider === '') return
+  lastMileLeases.delete(provider)
   inFlightStreams.set(provider, (inFlightStreams.get(provider) || 0) + 1)
 }
 function noteStreamEnd(provider) {
@@ -1086,6 +1242,8 @@ function noteStreamEnd(provider) {
   const remaining = (inFlightStreams.get(provider) || 0) - 1
   if (remaining > 0) inFlightStreams.set(provider, remaining)
   else inFlightStreams.delete(provider)
+  // Release the pool-wide last-mile dispatch gate only when the stream really ends.
+  lastMileGate = null
 }
 /** In-flight LLM streams for one provider (0 when idle). */
 export function inFlightOf(provider) {
@@ -1100,12 +1258,30 @@ export function inFlightOf(provider) {
 const recentAllocations = new Map()
 /** How long an assignment counts as live load. */
 export const ALLOCATION_HOLD_MS = 20_000
-function noteAllocation(provider) {
+export const lastMileLeases = new Map()
+function lastMileBusy(provider, now = Date.now(), owner = null) {
+  if (typeof provider !== 'string') return true
+  if (inFlightOf(provider) > 0) return true
+  const lease = lastMileLeases.get(provider)
+  if (lease === undefined) return false
+  if (lease.until <= now) { lastMileLeases.delete(provider); return false }
+  if (owner !== null && lease.owner === owner) return false
+  return true
+}
+function noteLastMileLease(provider, owner = null) {
+  if (typeof provider === 'string' && provider !== '') lastMileLeases.set(provider, { until: Date.now() + LAST_MILE_LEASE_MS, owner })
+}
+function releaseLastMileLease(provider, owner = null) {
+  const lease = lastMileLeases.get(provider)
+  if (lease && (owner === null || lease.owner === owner)) lastMileLeases.delete(provider)
+}
+function noteAllocation(provider, owner = null) {
   if (typeof provider !== 'string' || provider === '') return
   const now = Date.now()
   const list = (recentAllocations.get(provider) || []).filter((t) => now - t < ALLOCATION_HOLD_MS)
   list.push(now)
   recentAllocations.set(provider, list)
+  noteLastMileLease(provider, owner)
 }
 function recentAllocationsOf(provider) {
   if (typeof provider !== 'string') return 0
@@ -1395,12 +1571,28 @@ export function pickPoolKey(keys, sessionId, allowed = null, now = Date.now()) {
   const measured = all.filter((entry) => worstOf(entry) !== null)
   const entries = measured.length > 0 ? measured : all
   const stickyProvider = typeof sessionId === 'string' ? poolSticky.get(sessionId) : undefined
+  const lastMile = poolInLastMile(entries, now)
   if (typeof stickyProvider === 'string') {
     const held = entries.find((entry) => entry.provider === stickyProvider)
     // Keep the conversation on its key until it reaches the wall. For measured rows the wall is
     // the absolute reserve ($RESERVE_UNITS left in any window), not a 90% ratio; a key with
     // $8.28 or more absolute headroom is not abandoned for a neighbour with less (3.32.0).
-    if (held && worstOf(held) !== null && !budgetHealth(held, now).atWall) return { provider: held.provider, reason: 'sticky' }
+    // In last-mile mode keep it until drained below $1 (user definition: >99% used is dry).
+    if (held && worstOf(held) !== null) {
+      const h = budgetHealth(held, now)
+      const heldUsable = lastMile
+        ? (h.measured && !h.resetting && h.headroom !== null && h.headroom > DRAINED_REMAINING_UNITS)
+        : !h.atWall
+      if (heldUsable) return { provider: held.provider, reason: 'sticky' }
+    }
+  }
+  if (lastMile) {
+    // Fresh allocation in last-mile: largest remaining headroom, free target first. This lets new
+    // conversations use the remaining dollars instead of inheriting an exhausted default key.
+    const picked = chooseLastMileTarget(entries, stickyProvider, null, now, false)
+    if (picked === null) return null
+    if (typeof sessionId === 'string') setSticky(sessionId, picked.provider)
+    return { provider: picked.provider, reason: stickyProvider === undefined ? 'new' : 'migrate' }
   }
   // Fresh allocations (a new conversation, a subagent's first step, or a conversation that must
   // leave a broken key) use the full layered idleness view: not critical (quota wall / reserve),
@@ -1529,7 +1721,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.34.3';
+const PLUGIN_VERSION = '3.35.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1760,7 +1952,7 @@ export function apply(ctx, config) {
         .filter((entry) => entry === null || entry === undefined || !wasRemoved(entry.provider))
         .map((entry) => {
           if (!entry) return entry
-          const recoveredHold = clearRecoveredBudgetHold(entry, now)
+          const recoveredHold = clearRecoveredBudgetHold(entry, now, poolInLastMile(poolSnapshot && poolSnapshot.keys, now) ? DRAINED_REMAINING_UNITS : null)
           let row = recoveredHold && entry.rateLimited === true ? { ...entry, rateLimited: false } : entry
           row = reviveBlockedRow(row, typeof now === 'number' ? now : Date.now())
           if (enabledOverride.has(entry.provider) && row.enabled !== enabledOverride.get(entry.provider)) row = { ...row, enabled: enabledOverride.get(entry.provider) }
@@ -1782,8 +1974,10 @@ export function apply(ctx, config) {
           // zero-pressure target with positive raw room even inside its $3 reserve.
           const eligible = (snapshotKeys || []).filter((row) => row && row.provider !== failedProvider && allowed.has(row.provider) && usable(row))
           const comfortable = eligible.filter((row) => hasMigrationRoom(row, now))
-          const emergency = comfortable.length === 0 ? eligible.filter((row) => hasEmergencyTargetRoom(row, now)) : []
-          const candidatePool = comfortable.length > 0 ? comfortable : emergency
+          const inLastMile = poolInLastMile(snapshotKeys || [], now, allowed)
+          const lastMileRow = comfortable.length === 0 && inLastMile ? chooseLastMileTarget(snapshotKeys || [], failedProvider, allowed, now, false) : null
+          const emergency = comfortable.length === 0 && lastMileRow === null ? eligible.filter((row) => hasEmergencyTargetRoom(row, now)) : []
+          const candidatePool = comfortable.length > 0 ? comfortable : (lastMileRow !== null ? [lastMileRow] : emergency)
           let targetRow = null
           let bestView = null
           for (const row of candidatePool) {
@@ -1798,9 +1992,9 @@ export function apply(ctx, config) {
             ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }),
           })
           if (sessionId !== null) setSticky(sessionId, pick.provider)
-          noteAllocation(pick.provider)
+          noteAllocation(pick.provider, sessionId)
           const depth = agent.options && Number.isFinite(agent.options.subagentDepth) ? agent.options.subagentDepth : 0
-          const moveReason = comfortable.length > 0 ? reason : 'wall'
+          const moveReason = comfortable.length > 0 ? reason : (lastMileRow !== null ? 'last-mile' : 'wall')
           lastPoolMove = { sessionId, from: current.provider, to: pick.provider, reason: moveReason, changed: true, delegated: depth > 0, depth, step: 0, at: now, failSafe: true }
           noteMove(lastPoolMove)
           moved += 1
@@ -1817,6 +2011,7 @@ export function apply(ctx, config) {
   // walled/unusable, call ctx.llm.stream with provider replaced. The inner call passes through
   // this hook again and is marked in reroutedStreamOptions so it is observed but never rerouted twice.
   const reroutedStreamOptions = new WeakSet()
+const streamRetryDepth = new WeakMap()
   const streamAgentFor = (sessionId) => {
     try {
       const registry = ctx.get('agents')
@@ -1840,7 +2035,7 @@ export function apply(ctx, config) {
     const wasRemoved = (provider) => typeof provider === 'string' && removedKeyIds.has(provider.replace(/^ustc-/, ''))
     const rows = (poolSnapshot.keys || []).filter((entry) => entry === null || entry === undefined || !wasRemoved(entry.provider)).map((entry) => {
       if (!entry) return entry
-      const recoveredHold = clearRecoveredBudgetHold(entry, now)
+      const recoveredHold = clearRecoveredBudgetHold(entry, now, poolInLastMile(poolSnapshot && poolSnapshot.keys, now) ? DRAINED_REMAINING_UNITS : null)
       let row = recoveredHold && entry.rateLimited === true ? { ...entry, rateLimited: false } : entry
       row = reviveBlockedRow(row, typeof now === 'number' ? now : Date.now())
       if (enabledOverride.has(entry.provider) && row.enabled !== enabledOverride.get(entry.provider)) row = { ...row, enabled: enabledOverride.get(entry.provider) }
@@ -1849,12 +2044,16 @@ export function apply(ctx, config) {
       return row.rateLimited === true ? row : { ...row, rateLimited: true }
     })
     const rowOf = (provider) => rows.find((entry) => entry && entry.provider === provider) || null
+    const lastMile = poolInLastMile(rows, now, allowed)
     const pending = agent.model.current()
     let target = null
     if (pending && typeof pending.provider === 'string' && pending.provider !== dispatchProvider
       && pending.provider.startsWith('ustc-') && pending.provider !== PROVIDER) {
       const prow = rowOf(pending.provider)
-      if (prow && !dispatchUnsafe(prow, now)) {
+      // In last-mile mode the normal dispatch safety ($3) rejects every valid target. Use the
+      // drained floor ($1) instead, and allow our own pending lease (but never a concurrent stream).
+      const pendingOk = prow !== null && (lastMile ? isLastMileOwnTarget(prow, now) : !dispatchUnsafe(prow, now))
+      if (pendingOk) {
         target = { provider: pending.provider, model: pending.model || options.model, ...(pending.reasoningEffort === undefined ? {} : { reasoningEffort: pending.reasoningEffort }) }
       }
     }
@@ -1870,8 +2069,17 @@ export function apply(ctx, config) {
       // (rawUsed/pre-deduction) is not a wall: wait for an actual 422/429 or a settled hard-zero
       // reading before entering the emergency path. v10 overload had 4 stale-target moves here
       // (stream/reroute/migrate) when both source and target were merely soft-walled.
-      const oldDead = oldRow && (!usable(oldRow) || oldRow.blocked === true || oldRow.rateLimited === true || isHardWalled(oldRow, now))
+      const oldHealth = oldRow ? budgetHealth(oldRow, now) : null
+      const oldDead = oldRow && (!usable(oldRow) || oldRow.blocked === true || oldRow.rateLimited === true || isHardWalled(oldRow, now)
+        || (lastMile && oldHealth !== null && oldHealth.headroom !== null && oldHealth.headroom <= DRAINED_REMAINING_UNITS))
       if (oldEvidence && oldDead && dispatchUnsafe(oldRow, now)) {
+        if (lastMile) {
+          const lm = chooseLastMileTarget(rows, dispatchProvider, allowed, now, false)
+          if (lm !== null) {
+            const fromP = pending && pending.provider !== dispatchProvider ? pending.provider : dispatchProvider
+            return applyReroute(fromP, lm.provider, options.model, pending && pending.reasoningEffort, 'last-mile')
+          }
+        }
         const decisionFrom = pending && pending.provider !== dispatchProvider ? pending : { provider: dispatchProvider, model: options.model }
         const rowsForChoice = rows.map((row) => (row && dispatchUnsafe(row, now) ? { ...row, blocked: true } : row))
         const decision = nextSelectionFor(decisionFrom, rowsForChoice, sessionId, { allowed, now })
@@ -1887,6 +2095,13 @@ export function apply(ctx, config) {
       // still inside the range where a pre-authorisation hold can pre-lock it. If no key clears
       // the margin, surface the original failure instead of hopping.
       if (allowReserveFallback) {
+        if (lastMile) {
+          const lm = chooseLastMileTarget(rows, dispatchProvider, allowed, now, false)
+          if (lm !== null) {
+            const fromProvider = pending && pending.provider !== dispatchProvider ? pending.provider : dispatchProvider
+            return applyReroute(fromProvider, lm.provider, options.model, pending && pending.reasoningEffort, 'last-mile')
+          }
+        }
         const candidates = rows.filter((row) => row && row.provider !== dispatchProvider && hasMigrationRoom(row, now))
           .map((row) => ({ row, h: budgetHealth(row, now) }))
           .filter((x) => x.h.measured && !x.h.resetting && !x.h.atWall && x.h.surplus !== null && x.h.surplus > 0)
@@ -1916,7 +2131,8 @@ export function apply(ctx, config) {
         agent.model.select({ provider: toProvider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) })
         setSticky(sessionId, toProvider)
         appliedByPool.set(sessionId, toProvider)
-        noteAllocation(toProvider)
+        releaseLastMileLease(fromProvider, sessionId)
+        noteAllocation(toProvider, sessionId)
         lastPoolMove = { sessionId, from: fromProvider, to: toProvider, reason, changed: true, delegated: false, depth: 0, step: 0, at: now, reroute: true }
         noteMove(lastPoolMove)
       }
@@ -2037,16 +2253,49 @@ export function apply(ctx, config) {
                   // The host never sees the transient error, so one-step lag/pre-lock no longer
                   // turns into a failed turn. Only the final outcome (or a mid-stream error after
                   // content) is yielded to the host.
+                  const retryDepth = streamRetryDepth.get(options) || 0
                   if (!sawContent && typeof trackedProvider === 'string' && session !== null
-                    && !reroutedStreamOptions.has(options)
+                    && retryDepth < 5
                     && (status === 422 || status === 429)) {
                     try {
                       const llm = ctx.get('llm') || ctx.llm || null
                       if (llm && typeof llm.stream === 'function') {
                         const target = chooseStreamReroute(session, trackedProvider, options, now, true)
-                        if (target !== null && target.provider !== trackedProvider) {
-                          const retried = { ...options, provider: target.provider, model: target.model || options.model }
+                        let retryTarget = target !== null && target.provider !== trackedProvider ? target : null
+                        // Last-mile: a 422 may be only a pre-authorisation hold that did not fit the
+                        // last few dollars. A fresh poll can prove the key still has > $1 settled room;
+                        // retry the SAME key once with its new (usually smaller) hold. This is the
+                        // difference between leaving $1-3 stranded and actually crossing 99%.
+                        if (retryTarget === null && status === 422 && poolSnapshot !== null && poolInLastMile(poolSnapshot.keys, now)) {
+                          try {
+                            const fresh = await reader.refreshProvider(trackedProvider)
+                            if (fresh && fresh.ok !== false) {
+                              const clean = { ...fresh, rateLimited: false }
+                              const fh = budgetHealth(clean, Date.now())
+                              // This poll was explicitly issued AFTER the 422, so it is authoritative
+                              // even if both events share the same millisecond timestamp. A settled
+                              // headroom above $1 proves the rejection was only a pre-lock hold.
+                              if (usable(clean) && fh.measured && !fh.resetting && fh.headroom !== null && fh.headroom > DRAINED_REMAINING_UNITS && inFlightOf(trackedProvider) <= 1) { // own failed stream still counts 1 until finally
+                                rateLimitedUntil.delete(trackedProvider)
+                                budgetRateLimited.delete(trackedProvider)
+                                userBudgetHits.delete(trackedProvider)
+                                // Re-decorate once after deleting the provisional holds so blocked/user-window
+                                // overrides from the first (pre-clear) poll are not left on the row.
+                                let retryRow = clean
+                                try {
+                                  const again = await reader.refreshProvider(trackedProvider)
+                                  if (again && again.ok !== false) retryRow = { ...again, rateLimited: false, blocked: false }
+                                } catch { /* keep clean */ }
+                                replaceSnapshotRow(retryRow)
+                                retryTarget = { provider: trackedProvider, model: options.model }
+                              }
+                            }
+                          } catch { /* fall through to the original failure */ }
+                        }
+                        if (retryTarget !== null) {
+                          const retried = { ...options, provider: retryTarget.provider, model: retryTarget.model || options.model }
                           reroutedStreamOptions.add(retried)
+                          streamRetryDepth.set(retried, retryDepth + 1)
                           for await (const retryChunk of llm.stream(retried)) yield retryChunk
                           return
                         }
@@ -2360,12 +2609,15 @@ export function apply(ctx, config) {
       try { recorded = typeof agent.model.recordedSelection === 'function' ? agent.model.recordedSelection() : null } catch { recorded = null }
       const firstStep = sessionId === null || (poolSticky.get(sessionId) === undefined && recorded === null)
       const now = Date.now()
+      // Strict last-mile gate runs in pre-step; claim-time leases would block the gate holder's
+      // target choices for 10s, so claims only choose a cursor here and never hold a lease in last-mile.
+      const inLastMileNow = poolSnapshot !== null && poolInLastMile(poolSnapshot.keys, now)
       const wasRemoved = (provider) => typeof provider === 'string' && removedKeyIds.has(provider.replace(/^ustc-/, ''))
       const snapshotKeys = (poolSnapshot === null ? [] : (poolSnapshot.keys || []))
         .filter((entry) => entry === null || typeof entry === 'undefined' || !wasRemoved(entry.provider))
         .map((entry) => {
           if (!entry) return entry
-          const recoveredHold = clearRecoveredBudgetHold(entry, Date.now())
+          const recoveredHold = clearRecoveredBudgetHold(entry, Date.now(), poolInLastMile(poolSnapshot && poolSnapshot.keys, Date.now()) ? DRAINED_REMAINING_UNITS : null)
           let row = recoveredHold && entry.rateLimited === true ? { ...entry, rateLimited: false } : entry
           row = reviveBlockedRow(row, typeof now === 'number' ? now : Date.now())
           if (enabledOverride.has(entry.provider) && row.enabled !== enabledOverride.get(entry.provider)) {
@@ -2397,7 +2649,14 @@ export function apply(ctx, config) {
         // Synchronous hook: the target cannot be re-polled before the next step.
         reserveTargetMargin: MIGRATE_TARGET_MARGIN_UNITS + 2,
       })
-      if (decision === null || decision.changed !== true) return
+      if (decision === null) return
+      if (decision.changed !== true) {
+        // In last-mile, even staying on the inherited/current key takes the single-flight lease.
+        if (decision.reason === 'last-mile' || inLastMileNow) {
+          noteAllocation(decision.provider, sessionId)
+        }
+        return
+      }
       if (sessionId !== null) {
         appliedByPool.set(sessionId, decision.provider)
         if (decision.reason === 'reserve' || decision.reason === 'rpm') noteVoluntaryLeave(sessionId, current.provider, now)
@@ -2407,7 +2666,7 @@ export function apply(ctx, config) {
         model: decision.model,
         ...(decision.reasoningEffort === undefined ? {} : { reasoningEffort: decision.reasoningEffort }),
       })
-      noteAllocation(decision.provider)
+      noteAllocation(decision.provider, sessionId)
       lastPoolMove = { sessionId, from: current.provider, to: decision.provider, reason: decision.reason, changed: true, delegated: depth > 0, depth, step: 0, at: now }
       noteMove(lastPoolMove)
     } catch (error) {
@@ -2452,7 +2711,7 @@ export function apply(ctx, config) {
         .filter((entry) => entry === null || typeof entry === 'undefined' || !wasRemoved(entry.provider))
         .map((entry) => {
           if (!entry) return entry
-          const recoveredHold = clearRecoveredBudgetHold(entry, Date.now())
+          const recoveredHold = clearRecoveredBudgetHold(entry, Date.now(), poolInLastMile(poolSnapshot && poolSnapshot.keys, Date.now()) ? DRAINED_REMAINING_UNITS : null)
           let row = recoveredHold && entry.rateLimited === true ? { ...entry, rateLimited: false } : entry
           row = reviveBlockedRow(row, typeof now === 'number' ? now : Date.now())
           if (enabledOverride.has(entry.provider) && row.enabled !== enabledOverride.get(entry.provider)) {
@@ -2468,6 +2727,44 @@ export function apply(ctx, config) {
       // before the pool noticed. When the key we are on is close to the wall, poll once more
       // (at most every 10s) and decide on the fresh numbers.
       const currentId = current && typeof current.provider === 'string' ? current.provider : null
+      // Pool-wide last-mile gate: acquire BEFORE any refresh/await/decision and hold it until
+      // this step's stream ends (noteStreamEnd). Strict single-flight eliminates concurrent holds
+      // on the last dollars, including 8-conversation bursts over 5 near-empty keys.
+      if (currentId !== null && poolSnapshot !== null && poolInLastMile(poolSnapshot.keys, Date.now())) {
+        const waiter = String(sessionId || ('anonymous-' + currentId))
+        if (!lastMileGateQueue.some((q) => q.sessionId === waiter)) lastMileGateQueue.push({ sessionId: waiter, at: Date.now() })
+        while (true) {
+          const nowGate = Date.now()
+          if (lastMileGate !== null && lastMileGate.until <= nowGate) lastMileGate = null
+          while (lastMileGateQueue.length > 0 && nowGate - lastMileGateQueue[0].at > 120_000) lastMileGateQueue.shift()
+          if (poolSnapshot !== null && !poolInLastMile(poolSnapshot.keys, Date.now())) {
+            const ix = lastMileGateQueue.findIndex((q) => q.sessionId === waiter)
+            if (ix >= 0) lastMileGateQueue.splice(ix, 1)
+            break
+          }
+          const front = lastMileGateQueue[0]
+          if (front && front.sessionId === waiter && (lastMileGate === null || lastMileGate.owner === sessionId)) {
+            lastMileGateQueue.shift()
+            lastMileGate = { owner: sessionId, provider: currentId, until: Date.now() + 30_000 }
+            // Drop other waiters' spreading leases once the gate holder starts its serialized decision.
+            for (const [prov, lease] of lastMileLeases) {
+              if (!lease || lease.owner !== sessionId) lastMileLeases.delete(prov)
+            }
+            break
+          }
+          await new Promise((resolve) => setTimeout(resolve, 20))
+        }
+      }
+      // Single-flight early lock in last-mile mode: take the current key's lease synchronously
+      // before any await/refresh so two conversations cannot both decide to stay and race holds.
+      if (currentId !== null && poolSnapshot !== null && poolInLastMile(poolSnapshot.keys, Date.now())) {
+        const earlyRow = (poolSnapshot.keys || []).find((row) => row && row.provider === currentId)
+        const earlyHealth = earlyRow ? budgetHealth(earlyRow, Date.now()) : null
+        if (earlyHealth !== null && earlyHealth.measured && !earlyHealth.resetting && earlyHealth.headroom !== null
+          && earlyHealth.headroom > DRAINED_REMAINING_UNITS && !lastMileBusy(currentId, Date.now(), sessionId)) {
+          noteAllocation(currentId, sessionId)
+        }
+      }
       // R-S1: on a conversation's first step the pool would otherwise re-allocate and override the
       // key the user set as their default. If the conversation already sits on that key, it is the
       // user's choice, not an allocation: pin it (the wall still overrides, see nextSelectionFor).
@@ -2494,19 +2791,40 @@ export function apply(ctx, config) {
       // most every 10s) before deciding. The row is refreshed silently; a failed poll keeps the
       // previous reading. 3.32.0: measured rows use budgetHealth(row).near (surplus <= $1 above
       // the $3 reserve), not the old 85%-of-any-window trigger.
-      const nearWallNow = (() => {
-        const row = poolSnapshot === null ? null : (poolSnapshot.keys || []).find((entry) => entry && entry.provider === currentId)
-        return row !== null && row !== undefined && budgetHealth(row, Date.now()).near
-      })()
+      const nearRow = poolSnapshot === null ? null : (poolSnapshot.keys || []).find((entry) => entry && entry.provider === currentId)
+      const nearHealth = nearRow !== null && nearRow !== undefined ? budgetHealth(nearRow, Date.now()) : null
+      const nearHeadroom = nearHealth && nearHealth.headroom !== null ? nearHealth.headroom : null
+      const nearWallNow = nearHealth !== null && (nearHealth.near || (nearHeadroom !== null && nearHeadroom <= LAST_MILE_ENTER_UNITS))
+      const nearInterval = nearHeadroom !== null && nearHeadroom <= LAST_MILE_ENTER_UNITS ? 1_000 : 10_000
       const lastNearRefresh = currentId === null ? undefined : lastNearWallRefreshAt.get(currentId)
       const nearRefreshNow = Date.now()
       if (currentId !== null && nearWallNow
-        && (lastNearRefresh === undefined || nearRefreshNow - lastNearRefresh >= 10_000)) {
+        && (lastNearRefresh === undefined || nearRefreshNow - lastNearRefresh >= nearInterval)) {
         lastNearWallRefreshAt.set(currentId, nearRefreshNow)
         try {
           const fresh = await reader.refreshProvider(currentId)
           replaceSnapshotRow(fresh)
         } catch { /* keep the cached view */ }
+      }
+      // Last-mile freshness: every call here is near the final dollars, so a stale settled/raw
+      // reading is dangerous. Refresh the current key every step and the whole (tiny) pool at a bounded cadence.
+      const snapshotNow = Date.now()
+      const snapshotInLastMile = poolSnapshot !== null && poolInLastMile(poolSnapshot.keys, snapshotNow)
+      if (currentId !== null && snapshotInLastMile) {
+        try {
+          const fresh = await reader.refreshProvider(currentId)
+          if (fresh && fresh.ok !== false) replaceSnapshotRow(fresh)
+        } catch { /* keep the cached row */ }
+      }
+      if (snapshotInLastMile && snapshotNow - lastLastMileRefreshAt >= LAST_MILE_REFRESH_MS) {
+        lastLastMileRefreshAt = snapshotNow
+        const rowsToRefresh = (poolSnapshot.keys || []).filter((row) => row && typeof row.provider === 'string')
+        await Promise.all(rowsToRefresh.map(async (row) => {
+          try {
+            const fresh = await reader.refreshProvider(row.provider)
+            if (fresh && fresh.ok !== false) replaceSnapshotRow(fresh)
+          } catch { /* keep the cached row */ }
+        }))
       }
       // A sibling's 422 can run the fail-safe microtask while this pre-step awaits the resume /
       // near-wall refresh above. Re-read the model cursor before deciding: using the captured
@@ -2522,7 +2840,7 @@ export function apply(ctx, config) {
         .filter((entry) => entry === null || typeof entry === 'undefined' || !wasRemoved(entry.provider))
         .map((entry) => {
           if (!entry) return entry
-          const recoveredHold = clearRecoveredBudgetHold(entry, Date.now())
+          const recoveredHold = clearRecoveredBudgetHold(entry, Date.now(), poolInLastMile(poolSnapshot && poolSnapshot.keys, Date.now()) ? DRAINED_REMAINING_UNITS : null)
           let row = recoveredHold && entry.rateLimited === true ? { ...entry, rateLimited: false } : entry
           row = reviveBlockedRow(row, typeof now === 'number' ? now : Date.now())
           if (enabledOverride.has(entry.provider) && row.enabled !== enabledOverride.get(entry.provider)) {
@@ -2555,19 +2873,66 @@ export function apply(ctx, config) {
         } catch { return null }
       })()
       const firstStep = sessionId === null || (poolSticky.get(sessionId) === undefined && recordedSelection === null)
-      const decision = nextSelectionFor(current, snapshotKeys, sessionId, {
-        allowed,
-        delegated: depth > 0,
-        fresh: firstStep,
-        previouslyPooled: (() => {
-          // Deleted-but-still-in-use counts as pool-owned: the row is gone, which is exactly why
-          // this conversation has to move.
-          if (removedKeyIds.size === 0) return poolOwnedEver
-          const union = new Set(poolOwnedEver)
-          for (const id of removedKeyIds) union.add('ustc-' + id)
-          return union
-        })(),
-      })
+      const previouslyPooledFn = () => {
+        // Deleted-but-still-in-use counts as pool-owned: the row is gone, which is exactly why
+        // this conversation has to move.
+        if (removedKeyIds.size === 0) return poolOwnedEver
+        const union = new Set(poolOwnedEver)
+        for (const id of removedKeyIds) union.add('ustc-' + id)
+        return union
+      }
+      const selectionOptions = { allowed, delegated: depth > 0, fresh: firstStep, previouslyPooled: previouslyPooledFn() }
+      let decision = nextSelectionFor(current, snapshotKeys, sessionId, selectionOptions)
+      // Last-mile waiting: with more conversations than tiny-remaining keys, never dispatch a
+      // second concurrent hold onto an owned key or surface a predictable 422. Wait (bounded)
+      // until a free last-mile slot appears, refreshing the tiny pool while waiting.
+      if (snapshotInLastMile) {
+        const deadline = Date.now() + 30_000
+        let lastWaitRefresh = 0
+        while ((decision === null || Date.now() < deadline)) {
+          const nowCheck = Date.now()
+          const currentRowNow = snapshotKeys.find((row) => row && row.provider === current.provider) || null
+          const currentHead = currentRowNow ? budgetHealth(currentRowNow, nowCheck).headroom : null
+          const currentNeedsOut = currentRowNow === null || !usable(currentRowNow) || currentHead === null || currentHead <= DRAINED_REMAINING_UNITS || lastMileBusy(current.provider, nowCheck, sessionId)
+          const targetRowNow = snapshotKeys.find((row) => row && row.provider === decision.provider) || null
+          const targetHead = targetRowNow ? budgetHealth(targetRowNow, nowCheck).headroom : null
+          const decisionUsable = targetRowNow !== null && usable(targetRowNow) && targetHead !== null && targetHead > DRAINED_REMAINING_UNITS
+          const targetBusy = decision.provider !== current.provider && lastMileBusy(decision.provider, nowCheck, sessionId)
+          const stuck = decision === null ? true : ((decision.provider === current.provider && currentNeedsOut)
+            || !decisionUsable || targetBusy)
+          if (!stuck && !lastMileGateHeldByOther(sessionId, nowCheck)) {
+            lastMileGate = { owner: sessionId, provider: decision.provider, until: Date.now() + 15_000 }
+            break
+          }
+          if (Date.now() >= deadline) break
+          await new Promise((resolve) => setTimeout(resolve, 45))
+          const refreshNow = Date.now()
+          if (poolSnapshot !== null && refreshNow - lastWaitRefresh >= 180) {
+            lastWaitRefresh = refreshNow
+            await Promise.all((poolSnapshot.keys || []).filter((row) => row && typeof row.provider === 'string').map(async (row) => {
+              try {
+                const fresh = await reader.refreshProvider(row.provider)
+                if (fresh && fresh.ok !== false) replaceSnapshotRow(fresh)
+              } catch { /* keep row */ }
+            }))
+          }
+          snapshotKeys = (poolSnapshot === null ? [] : (poolSnapshot.keys || []))
+            .filter((entry) => entry === null || typeof entry === 'undefined' || !wasRemoved(entry.provider))
+            .map((entry) => {
+              if (!entry) return entry
+              const recoveredHold = clearRecoveredBudgetHold(entry, Date.now(), DRAINED_REMAINING_UNITS)
+              let row = recoveredHold && entry.rateLimited === true ? { ...entry, rateLimited: false } : entry
+              row = reviveBlockedRow(row, Date.now())
+              if (enabledOverride.has(entry.provider) && row.enabled !== enabledOverride.get(entry.provider)) row = { ...row, enabled: enabledOverride.get(entry.provider) }
+              row = { ...row, rpmUsed: requestsLastMinute(entry.provider, Date.now()), inflight: inFlightOf(entry.provider) }
+              if (rateLimitedFor(entry.provider, Date.now()) <= 0) return row.rateLimited === true ? { ...row, rateLimited: false } : row
+              return row.rateLimited === true ? row : { ...row, rateLimited: true }
+            })
+          const latestSel = agent && agent.model && typeof agent.model.current === 'function' ? agent.model.current() : null
+          if (latestSel && typeof latestSel.provider === 'string') current = latestSel
+          decision = nextSelectionFor(current, snapshotKeys, sessionId, { ...selectionOptions, now: Date.now(), fresh: firstStep, previouslyPooled: previouslyPooledFn() })
+        }
+      }
       if (decision !== null) {
         // A cached target snapshot can be up to one poll interval old. Reserve/migrate moves are
         // optional optimisations; re-poll the chosen target once before committing so a stale
@@ -2576,7 +2941,7 @@ export function apply(ctx, config) {
         // target is no longer comfortable, or another hook changed the model cursor meanwhile,
         // do not apply the old decision.
         let finalDecision = decision
-        if (decision.changed && decision.provider !== current.provider && (decision.reason === 'reserve' || decision.reason === 'migrate')) {
+        if (decision.changed && decision.provider !== current.provider && (decision.reason === 'reserve' || decision.reason === 'migrate' || decision.reason === 'last-mile')) {
           try {
             const fresh = await reader.refreshProvider(decision.provider)
             if (fresh && fresh.ok !== false) {
@@ -2605,6 +2970,7 @@ export function apply(ctx, config) {
           } catch { /* keep original decision if the extra poll failed */ }
         }
         if (finalDecision !== null) {
+          if (lastMileGate !== null && lastMileGate.owner === sessionId) lastMileGate.provider = finalDecision.provider
           if (finalDecision.changed) {
             appliedByPool.set(sessionId, finalDecision.provider)
             if (sessionId !== null && (finalDecision.reason === 'reserve' || finalDecision.reason === 'rpm')) noteVoluntaryLeave(sessionId, current.provider, Date.now())
@@ -2615,7 +2981,14 @@ export function apply(ctx, config) {
             })
             // The stream this decision starts is not visible in quota numbers yet: hold the target
             // as busy so the next fresh allocation in a burst goes to a different key.
-            noteAllocation(finalDecision.provider)
+            releaseLastMileLease(current.provider, sessionId)
+            noteAllocation(finalDecision.provider, sessionId)
+          } else if (finalDecision.reason === 'last-mile') {
+            noteAllocation(finalDecision.provider, sessionId)
+          } else if (snapshotInLastMile && finalDecision.provider === current.provider) {
+            // Staying on a tiny-remaining key also takes the single-flight lease so another
+            // conversation cannot dispatch a concurrent hold onto the same last dollars.
+            noteAllocation(finalDecision.provider, sessionId)
           }
           lastPoolMove = { sessionId, from: current.provider, to: finalDecision.provider, reason: finalDecision.reason, changed: finalDecision.changed, delegated: depth > 0, depth, step, at: Date.now() }
           noteMove(lastPoolMove)
@@ -2624,6 +2997,8 @@ export function apply(ctx, config) {
     } catch (error) {
       // Never break a step, but never hide the failure either: a swallowed error here means the
       // pool silently stops balancing while the card still looks healthy.
+      if (lastMileGate !== null && lastMileGate.owner === (agent && agent.session && agent.session.id)) lastMileGate = null
+      try { const ix = lastMileGateQueue.findIndex((q) => q.sessionId === (agent && agent.session && agent.session.id)); if (ix >= 0) lastMileGateQueue.splice(ix, 1) } catch { /* ignore */ }
       lastStepError = { error: String(error && (error.message || error)).slice(0, 160), at: Date.now() }
     }
     return next()
@@ -2708,7 +3083,8 @@ export function apply(ctx, config) {
       const mustMove = mustRotateDefault(currentEntry, vanished)
       const pickEntry = (Array.isArray(snapshot && snapshot.keys) ? snapshot.keys : [])
         .find((entry) => entry && entry.provider === pick.provider) || null
-      const pickHasRoom = pickEntry !== null && hasMigrationRoom(pickEntry, Date.now())
+      const pickHasRoom = pickEntry !== null && (hasMigrationRoom(pickEntry, Date.now())
+        || (poolInLastMile(snapshot && snapshot.keys, Date.now()) && (lastMileHeadroom(pickEntry, Date.now()) || 0) > DRAINED_REMAINING_UNITS))
       if (mustMove && !pickHasRoom && !vanished && currentProvider.startsWith('ustc-') && currentProvider !== PROVIDER) {
         lastRotation = { pick: pick.provider, defaultProvider: composed.provider, reason: 'walled-no-better', changed: false, error: null, at: Date.now() }
         return
@@ -3715,8 +4091,11 @@ export function createReader(ctx, settings, poolKeySource = null) {
       const hitAt = typeof hit.at === 'number' ? hit.at : NaN
       if (key.ok !== false && Number.isFinite(fetchedAt) && Number.isFinite(hitAt) && fetchedAt > hitAt) {
         const w24 = key.windows.find((w) => w && w.id === '24h')
-        if (w24 && w24.state === 'active' && typeof w24.used === 'number' && typeof w24.limit === 'number'
-          && w24.limit > 0 && (w24.limit - w24.used) > RESERVE_UNITS) {
+        const remaining24 = w24 && typeof w24.used === 'number' && typeof w24.limit === 'number' && w24.limit > 0 ? w24.limit - w24.used : null
+        // Last-mile: a user-level 422 can be a temporary pre-lock; a fresh poll showing > $1
+        // remaining proves the budget was not actually exhausted.
+        if (w24 && w24.state === 'active' && remaining24 !== null
+          && (remaining24 > RESERVE_UNITS || (poolInLastMile(keys, now) && remaining24 > DRAINED_REMAINING_UNITS))) {
           userBudgetHits.delete(key.provider)
           persistUserBudgetHits()
           return key
