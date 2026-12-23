@@ -1007,13 +1007,48 @@ export function forgetUsageTrail() { usageTrail.clear() }
  * meaningless 60s hold and the key looked usable again while it was really spent. Prefer the
  * reset time of the window the message names; only then fall back to the old inference.
  */
+function budgetWindowIdFromMessage(text) {
+  const named = /(?:Key\s+)?over\s+(3h|12h|24h)\s+budget/i.exec(text) || /\b(3h|12h|24h)\b[^.]{0,24}budget/i.exec(text)
+  if (named) return named[1]
+  if (/ExceededBudget:\s*User=|User=\S+\s+over budget/i.test(text)) return '24h'
+  if (/Budget has been exceeded|Max budget/i.test(text)) return '24h'
+  return null
+}
+
+export const RESET_LAG_GRACE_MS = 30 * 60_000
+/**
+ * Detect the reset-buffer case: the gateway rejects with the OLD bucket's Spend > Limit while the
+ * local quota row already shows the new bucket (state resetting, resetAt passed, or a freshly
+ * reset window with near-zero local usage). A real exhausted window does NOT match: local used is
+ * already at/over the limit. Returns the window id ('3h'/'12h'/'24h') or null.
+ */
+export function resetBufferWindowIdForMessage(entry, message, now = Date.now()) {
+  const text = String(message || '')
+  const id = budgetWindowIdFromMessage(text)
+  if (id === null || !entry || !Array.isArray(entry.windows)) return null
+  const window = entry.windows.find((w) => w && w.id === id)
+  if (!window) return null
+  if (window.state === 'resetting') return id
+  const resetMs = typeof window.resetAt === 'string' ? Date.parse(window.resetAt) : NaN
+  if (Number.isFinite(resetMs) && resetMs <= now) return id
+  const spent = /Spend=\$?([0-9.]+)\s*,\s*(?:Limit|Budget)=\$?([0-9.]+)/i.exec(text)
+  if (!spent) return null
+  const spend = Number(spent[1]); const limit = Number(spent[2])
+  if (!(Number.isFinite(spend) && Number.isFinite(limit) && spend > limit + 1e-9)) return null
+  const localLimit = typeof window.limit === 'number' && Number.isFinite(window.limit) && window.limit > 0 ? window.limit : limit
+  const localUsed = typeof window.used === 'number' && Number.isFinite(window.used) ? window.used : null
+  if (localUsed !== null && localUsed >= localLimit - 1e-6) return null
+  if (Number.isFinite(resetMs)) {
+    const durationMs = id === '3h' ? 3 * 3600_000 : id === '12h' ? 12 * 3600_000 : 24 * 3600_000
+    const startMs = resetMs - durationMs
+    if (now >= startMs && now - startMs <= RESET_LAG_GRACE_MS) return id
+  }
+  return null
+}
+
 export function budgetHoldUntilForMessage(entry, message, now, fallbackMs = 60_000) {
   const text = String(message || '')
-  let id = null
-  const named = /(?:Key\s+)?over\s+(3h|12h|24h)\s+budget/i.exec(text) || /\b(3h|12h|24h)\b[^.]{0,24}budget/i.exec(text)
-  if (named) id = named[1]
-  else if (/ExceededBudget:\s*User=|User=\S+\s+over budget/i.test(text)) id = '24h'
-  else if (/Budget has been exceeded|Max budget/i.test(text)) id = '24h'
+  let id = budgetWindowIdFromMessage(text)
   if (id && entry && Array.isArray(entry.windows)) {
     const window = entry.windows.find((w) => w && w.id === id && typeof w.resetAt === 'string')
     if (window) {
@@ -1721,7 +1756,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.35.1';
+const PLUGIN_VERSION = '3.35.2';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -2140,6 +2175,53 @@ const streamRetryDepth = new WeakMap()
     }
     return target
   }
+  const RESET_WAIT_MAX_MS = 15 * 60_000
+  const resetWaitPollMs = Math.max(1000, Math.min(10_000, settings.resettingRefreshIntervalMs || 8000))
+  const sleepMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+  /**
+   * Suspend one in-flight model step until a resetting/expired budget window has genuinely rolled
+   * over to the new active bucket. Polls this ONE key (refreshProvider forces a fresh upstream
+   * read), releases the provisional 422 hold only after a non-resetting positive-headroom row is
+   * seen, and gives up after RESET_WAIT_MAX_MS so a permanently broken row cannot hang a turn.
+   */
+  const waitForResetReady = async (providerId, windowId = null, signal = null) => {
+    if (typeof providerId !== 'string' || providerId === '') return null
+    const deadline = Date.now() + RESET_WAIT_MAX_MS
+    // A user-scoped 24h reset-lag 422 may have installed a user-budget hold that decorateKeys
+    // would keep overriding the fresh 0-usage row with blocked 100/100. Temporarily lift only
+    // that old hold while polling; restore it if the row never proves a genuinely fresh bucket.
+    const savedHit = windowId === '24h' ? (userBudgetHits.get(providerId) || null) : null
+    if (savedHit !== null) { userBudgetHits.delete(providerId); persistUserBudgetHits() }
+    let readyFound = false
+    try {
+      for (;;) {
+        if (signal && signal.aborted === true) return null
+        if (Date.now() >= deadline) return null
+        let fresh = null
+        try { fresh = await reader.refreshProvider(providerId) } catch { fresh = null }
+        if (fresh && fresh.ok !== false && fresh.blocked !== true) {
+          replaceSnapshotRow(fresh)
+          const clean = { ...fresh, rateLimited: false }
+          const health = budgetHealth(clean, Date.now())
+          if (!health.resetting) {
+            if (!health.measured || health.headroom === null || health.headroom <= 0) return null
+            rateLimitedUntil.delete(providerId)
+            budgetRateLimited.delete(providerId)
+            if (windowId === '24h') { userBudgetHits.delete(providerId); persistUserBudgetHits() }
+            replaceSnapshotRow(clean)
+            readyFound = true
+            return clean
+          }
+        }
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) return null
+        await sleepMs(Math.min(resetWaitPollMs, remaining))
+      }
+    } finally {
+      if (!readyFound && savedHit !== null) { userBudgetHits.set(providerId, savedHit); persistUserBudgetHits() }
+    }
+  }
+
   ctx.on('llm/stream', (options, next) => {
     // Declared in the handler scope on purpose: the generator returned below is created outside
     // the try block, so a `const` declared inside it would be invisible there (ReferenceError).
@@ -2190,6 +2272,7 @@ const streamRetryDepth = new WeakMap()
           // Just before dispatch, a near-wall frozen key may have acquired more in-flight holds
           // since the last poll. Refresh that one key asynchronously; if it is now at the wall and
           // another key is available, reroute this still-unstarted stream instead of sending it.
+          let confirmedResetting = false
           if (trackedProvider !== null && session !== null && !reroutedStreamOptions.has(options)) {
             try {
               const row = poolSnapshot === null ? null : (poolSnapshot.keys || []).find((entry) => entry && entry.provider === trackedProvider)
@@ -2202,6 +2285,7 @@ const streamRetryDepth = new WeakMap()
                 // known row with an ok:false/empty one and reroute because of a probe outage.
                 if (fresh && fresh.ok !== false) {
                   replaceSnapshotRow(fresh)
+                  confirmedResetting = budgetHealth(fresh, Date.now()).resetting
                   const target = chooseStreamReroute(session, trackedProvider, options, Date.now())
                   if (target !== null && target.provider !== trackedProvider) {
                   const llm = ctx.get('llm') || ctx.llm || null
@@ -2215,6 +2299,20 @@ const streamRetryDepth = new WeakMap()
                 }
               }
             } catch { /* fall through to the frozen key */ }
+          }
+          // Reset-buffer boundary: the quota row is still rolling over (old gateway bucket can reject
+          // for minutes). If no healthy alternative can take this step, suspend BEFORE dispatch until
+          // the fresh poll proves the window active, instead of sending a request known to 422.
+          if (confirmedResetting && trackedProvider !== null && session !== null && !reroutedStreamOptions.has(options)) {
+            const target = chooseStreamReroute(session, trackedProvider, options, Date.now())
+            const llm = ctx.get('llm') || ctx.llm || null
+            if (target !== null && target.provider !== trackedProvider && llm && typeof llm.stream === 'function') {
+              const rerouted = { ...options, provider: target.provider, model: target.model || options.model }
+              reroutedStreamOptions.add(rerouted)
+              for await (const chunk of llm.stream(rerouted)) yield chunk
+              return
+            }
+            await waitForResetReady(trackedProvider, null, options && options.signal ? options.signal : null)
           }
           if (trackedProvider !== null) {
             noteStreamStart(trackedProvider)
@@ -2262,6 +2360,16 @@ const streamRetryDepth = new WeakMap()
                       if (llm && typeof llm.stream === 'function') {
                         const target = chooseStreamReroute(session, trackedProvider, options, now, true)
                         let retryTarget = target !== null && target.provider !== trackedProvider ? target : null
+                        // Reset-buffer 422: local row has the new bucket but upstream refused using the old
+                        // one. If no other key can take the step, wait for the window to finish rolling over
+                        // and retry the same key transparently.
+                        if (retryTarget === null && status === 422) {
+                          const resetId = resetBufferWindowIdForMessage(entry, lastTurnError.error, now)
+                          if (resetId !== null) {
+                            const ready = await waitForResetReady(trackedProvider, resetId, options && options.signal ? options.signal : null)
+                            if (ready !== null) retryTarget = { provider: trackedProvider, model: options.model }
+                          }
+                        }
                         // Last-mile: a 422 may be only a pre-authorisation hold that did not fit the
                         // last few dollars. A fresh poll can prove the key still has > $1 settled room;
                         // retry the SAME key once with its new (usually smaller) hold. This is the
@@ -2320,6 +2428,38 @@ const streamRetryDepth = new WeakMap()
               if (typeof callProvider === 'string' && (rateLimitedFor(callProvider, now) > 0 || userBudgetHitFor(callProvider, now) !== null)) {
                 scheduleMoveLiveAgentsOff(callProvider, 'failover')
               }
+            }
+            // A provider can surface its 422 by throwing instead of yielding a finish:error chunk.
+            // Apply the same transparent retry here: healthy alternative first, otherwise suspend
+            // this step until a resetting budget window completes its rollover.
+            const thrownStatus = upstreamStatusOf(lastTurnError.error)
+            const retryNow = Date.now()
+            const catchRetryDepth = streamRetryDepth.get(options) || 0
+            if (!sawContent && typeof trackedProvider === 'string' && session !== null
+              && catchRetryDepth < 5 && (thrownStatus === 422 || thrownStatus === 429)) {
+              try {
+                const llm = ctx.get('llm') || ctx.llm || null
+                if (llm && typeof llm.stream === 'function') {
+                  const target = chooseStreamReroute(session, trackedProvider, options, retryNow, true)
+                  let retryTarget = target !== null && target.provider !== trackedProvider ? target : null
+                  if (retryTarget === null && thrownStatus === 422) {
+                    const row = poolSnapshot === null ? null
+                      : (poolSnapshot.keys || []).find((entry) => entry && entry.provider === trackedProvider) || null
+                    const resetId = resetBufferWindowIdForMessage(row, lastTurnError.error, retryNow)
+                    if (resetId !== null) {
+                      const ready = await waitForResetReady(trackedProvider, resetId, options && options.signal ? options.signal : null)
+                      if (ready !== null) retryTarget = { provider: trackedProvider, model: options.model }
+                    }
+                  }
+                  if (retryTarget !== null) {
+                    const retried = { ...options, provider: retryTarget.provider, model: retryTarget.model || options.model }
+                    reroutedStreamOptions.add(retried)
+                    streamRetryDepth.set(retried, catchRetryDepth + 1)
+                    for await (const retryChunk of llm.stream(retried)) yield retryChunk
+                    return
+                  }
+                }
+              } catch { /* propagate the original failure below */ }
             }
             if (typeof session === 'string') lastTurnErrorBySession.set(session, lastTurnError)
             throw error

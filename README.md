@@ -9,6 +9,18 @@
 - 卡片里当前会话用的那把 Key 带 `*`，与模型选择器里选中的 provider 一致。
 - 2.0.0 之前由独立的 `dsh-ustc-provider-manager` 插件承担号池；该插件已归档，功能并入本插件。
 
+## 3.35.2 重置缓冲期 422：挂起直到新桶生效并无感重试（2026-12-23）
+
+- **现象**：3h/12h/24h 配额窗口到达重置点后，quota 探测已显示新桶（如 3h 0/30，state=resetting/或 resetAt 已过/新桶 used≈0），但网关仍按旧桶结算并返回 `422 ExceededBudget: Key over 3h budget. Spend=$30.18, Limit=$30.00`；若此时异常未在正文前被重试救下，任务直接失败。
+- **根因**：插件只有短 hold（fallback 60s）与“换健康 Key 同一步重试”，没有“等当前 Key 的重置缓冲结束”。又分两条异常路径：`finish:error` chunk 与 `llm.stream` throw 的 422，后者原先没有同一步重试。
+- **修复**：
+  1. 新增 `resetBufferWindowIdForMessage(entry,message,now)`：识别“错误消息指向的窗口在本地为 resetting / resetAt 已过 / 新桶刚重置且本地 used 远未满，但消息 Spend>Limit”的重置缓冲 422。
+  2. `waitForResetReady(providerId,windowId,signal)`：仅强制轮询这一个 Key（`refreshProvider`），直到不再有 resetting 且新桶有正余量；成功后清除临时 422 hold（24h 用户预算旧 hold 暂存并在失败时恢复），超时上限 15 分钟，支持 AbortSignal。
+  3. 派发前：若刷新确认目标 Key 仍在 resetting，且有健康替代 Key 则立即同一步改发；无替代则在发出请求前挂起，直到新桶 active 再发。
+  4. 派发后若正文前 `finish:error` 或 `throw` 出重置缓冲 422：优先立即改发健康 Key；无替代则挂起等待重置完成，再用同一 Key 重试；宿主只看到最终成功流，不看到中间 422。
+- **边界**：只处理可证明的重置缓冲 422（本地 used 已达上限的真实耗尽不会等待重试）；
+  非重置原因的 422/429 继续走原逻辑。新增 `test/pre-step.test.js` 3 条测试（派发前挂起、finish 422 同 Key 等待重试、throw 422 同 Key 重试），全量 **245/245 pass**。
+
 ## 3.35.1 查询超时时保留 24h（2026-12-22）
 
 - **现象**：key/info 偶发超时（`ok:false`）时，user-scoped Key 估算的 24h 窗口整列消失，卡片显示未配置/缺失；key-scoped 若缓存未补齐也可能缺失。

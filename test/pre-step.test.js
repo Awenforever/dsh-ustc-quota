@@ -79,7 +79,7 @@ async function mount(t, options = {}) {
 
   const fetchCounts = {}
   const realFetch = globalThis.fetch
-  globalThis.fetch = async (url, init) => {
+  const defaultFetch = async (url, init) => {
     const auth = String((init && init.headers && init.headers.authorization) || '')
     const ref = auth.replace(/^Bearer\s+sk-/, '')
     fetchCounts[ref] = (fetchCounts[ref] || 0) + 1
@@ -88,10 +88,11 @@ async function mount(t, options = {}) {
     const body = { info: { spend: ratio * 100, max_budget: 100, budget_duration: '3h', budget_reset_at: new Date(Date.now() + 3600_000).toISOString(), ...(pressure || {}) } }
     return new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
   }
+  globalThis.fetch = typeof options.fetchImpl === 'function' ? options.fetchImpl : defaultFetch
   t.after(() => { globalThis.fetch = realFetch })
 
   const mod = await import('../index.js')
-  mod.apply(ctx, { keys })
+  mod.apply(ctx, { ...(options.config || {}), keys })
   // The snapshot is filled by an effect-driven refresh; give it a tick before the hook runs.
   await sleep(40)
   return { hooks, routes, fetchCounts }
@@ -744,4 +745,106 @@ test('3.34.1 post-wall 422 retry: a real budget wall may move to a zero-pressure
   assert.deepEqual(events, ['text-delta', 'finish:stop'], 'host sees the successful retry: ' + JSON.stringify(events))
   assert.deepEqual(calls, ['ustc-p2'], 'retried on the zero-pressure positive-raw-room key inside reserve')
   assert.equal(current.provider, 'ustc-p2', 'cursor moved after proven 422: ' + JSON.stringify(selects))
+})
+
+// 3.35.2 reset-buffer handling: the gateway can still enforce the OLD bucket after the quota row
+// already shows the new bucket (state resetting, resetAt passed, or fresh used~0). A pre-content
+// 422/throw must not surface: reroute if possible, otherwise suspend this step until the window
+// finishes rolling over and retry transparently.
+const resetKeyBody = (mode) => {
+  const now = Date.now()
+  const reset3h = mode === 'resetting' ? new Date(now - 1000).toISOString() : new Date(now + 3 * 3600_000).toISOString()
+  const used3h = mode === 'resetting' ? 30.1815 : 0
+  return {
+    spend: 2000, rpm_limit: 20, max_parallel_requests: 20, max_budget: null, budget_duration: null,
+    budget_limits: [
+      { budget_duration: '3h', max_budget: 30, reset_at: reset3h },
+      { budget_duration: '24h', max_budget: 100, reset_at: new Date(now + 12 * 3600_000).toISOString() },
+    ],
+    budget_limits_usage: { '3h': { current_spend: used3h }, '24h': { current_spend: 20 } },
+    metadata: { platform_budget_scope: 'key' },
+  }
+}
+const jsonResponse = (body) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
+
+test('3.35.2 reset-buffer pre-dispatch: a resetting target suspends the step until the window is active, then dispatches normally', async (t) => {
+  let keyInfoCalls = 0
+  const fetchImpl = async (url) => {
+    if (String(url).includes('/user/info')) return jsonResponse({})
+    keyInfoCalls++
+    // initial snapshot & pre-dispatch refresh both still show the old bucket resetting; the first
+    // wait-loop poll proves the new active bucket.
+    return jsonResponse(resetKeyBody(keyInfoCalls <= 2 ? 'resetting' : 'active'))
+  }
+  const dispatched = []
+  const hookFactory = (hooks) => (hooks.get('llm/stream') || [])[0]
+  const { hooks } = await mount(t, { keys: [{ id: 'r1', credential: 'USTC_POOL_R1_API_KEY' }], fetchImpl })
+  const hook = hookFactory(hooks)
+  let dispatchCount = 0
+  const stream = hook(
+    { sessionId: 'session-reset-pre', provider: 'ustc-r1', model: 'deepseek-flash' },
+    () => { dispatchCount++; return (async function* () { yield { type: 'text-delta', text: 'ok' }; yield { type: 'finish', reason: { kind: 'stop' } } })() }
+  )
+  const events = []
+  for await (const chunk of stream) events.push(chunk.type === 'finish' ? 'finish:' + chunk.reason.kind : chunk.type)
+  assert.deepEqual(events, ['text-delta', 'finish:stop'], 'pre-dispatch suspension must deliver a normal stream')
+  assert.equal(dispatchCount, 1)
+  assert.ok(keyInfoCalls >= 3, 'wait loop must poll until the window is active: ' + keyInfoCalls)
+})
+
+test('3.35.2 reset-buffer same-step: a pre-content 422 during reset lag waits for the new bucket, then retries the same key with no visible failure', async (t) => {
+  let keyInfoCalls = 0
+  let afterError = false
+  const fetchImpl = async (url) => {
+    if (String(url).includes('/user/info')) return jsonResponse({})
+    keyInfoCalls++
+    // initial snapshot = fresh active bucket; first wait poll still resetting, second active.
+    if (afterError) return jsonResponse(resetKeyBody(keyInfoCalls >= 3 ? 'active' : 'resetting'))
+    return jsonResponse(resetKeyBody('active'))
+  }
+  let current = { provider: 'ustc-r1', model: 'deepseek-flash' }
+  const agent = { session: { id: 'session-reset-422' }, options: { subagentDepth: 0 }, model: { current: () => current, select: (choice) => { current = { provider: choice.provider, model: choice.model } } } }
+  const calls = []
+  const llm = { stream: (opts) => { calls.push(opts.provider); return (async function* () { yield { type: 'text-delta', text: 'ok' }; yield { type: 'finish', reason: { kind: 'stop' } } })() } }
+  const { hooks } = await mount(t, {
+    keys: [{ id: 'r1', credential: 'USTC_POOL_R1_API_KEY' }],
+    fetchImpl, llm, agents: { get: () => null, list: () => [agent] },
+    config: { resettingRefreshIntervalMs: 5000 },
+  })
+  const hook = (hooks.get('llm/stream') || [])[0]
+  const failure = { message: '422: {"message":"ExceededBudget: Key over 3h budget. Spend=$30.1815, Limit=$30.00","type":"budget_exceeded","code":"422"}', status: 422 }
+  const stream = hook(
+    { sessionId: 'session-reset-422', provider: 'ustc-r1', model: 'deepseek-flash' },
+    () => { afterError = true; return (async function* () { yield { type: 'finish', reason: { kind: 'error', failure } } })() }
+  )
+  const events = []
+  for await (const chunk of stream) events.push(chunk.type === 'finish' ? 'finish:' + chunk.reason.kind : chunk.type)
+  assert.deepEqual(events, ['text-delta', 'finish:stop'], 'host must not see the reset-buffer 422: ' + JSON.stringify(events))
+  assert.deepEqual(calls, ['ustc-r1'], 'retry must return to the same key after its window becomes active')
+  assert.ok(keyInfoCalls >= 3, 'must include the resetting poll and the active poll: ' + keyInfoCalls)
+})
+
+test('3.35.2 reset-buffer thrown 422: an exception-style 422 is also transparently retried after the window resets', async (t) => {
+  let afterError = false
+  const fetchImpl = async (url) => {
+    if (String(url).includes('/user/info')) return jsonResponse({})
+    return jsonResponse(resetKeyBody(afterError ? 'active' : 'active'))
+  }
+  let current = { provider: 'ustc-r1', model: 'deepseek-flash' }
+  const agent = { session: { id: 'session-reset-throw' }, options: { subagentDepth: 0 }, model: { current: () => current, select: (choice) => { current = { provider: choice.provider, model: choice.model } } } }
+  const calls = []
+  const llm = { stream: (opts) => { calls.push(opts.provider); return (async function* () { yield { type: 'text-delta', text: 'ok' }; yield { type: 'finish', reason: { kind: 'stop' } } })() } }
+  const { hooks } = await mount(t, {
+    keys: [{ id: 'r1', credential: 'USTC_POOL_R1_API_KEY' }],
+    fetchImpl, llm, agents: { get: () => null, list: () => [agent] },
+  })
+  const hook = (hooks.get('llm/stream') || [])[0]
+  const stream = hook(
+    { sessionId: 'session-reset-throw', provider: 'ustc-r1', model: 'deepseek-flash' },
+    () => { afterError = true; return (async function* () { throw new Error('422: {"message":"ExceededBudget: Key over 3h budget. Spend=$30.1815, Limit=$30.00"}') })() }
+  )
+  const events = []
+  for await (const chunk of stream) events.push(chunk.type === 'finish' ? 'finish:' + chunk.reason.kind : chunk.type)
+  assert.deepEqual(events, ['text-delta', 'finish:stop'], 'thrown 422 must be rescued too')
+  assert.deepEqual(calls, ['ustc-r1'])
 })
