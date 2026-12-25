@@ -9,6 +9,14 @@
 - 卡片里当前会话用的那把 Key 带 `*`，与模型选择器里选中的 provider 一致。
 - 2.0.0 之前由独立的 `dsh-ustc-provider-manager` 插件承担号池；该插件已归档，功能并入本插件。
 
+## 3.35.4 每日切换路径审计日志 schema2 + 持久化留存（2026-12-25）
+
+- **目的**：为每日 00:15 的全量 Key 切换路径审计提供决策当时证据，不再依赖最近 sample 猜测。
+- **switch 记录（`logSchema:2`）新增**：`pluginVersion`、`mode`（normal/last-mile）、`gate`（owner/provider/streaming/streamCount/until）、`leases`（活跃 last-mile 租约）、`failSafe`、`reroute`、`depth`；每个 Key 的 `keys[]` 证据补齐 `provider`、`stale/error/fetchedAt/scope`、`headroom/surplus/atWall/near/measured/resetting/worstRatio`、`busy`、`lease{owner,until}`、`windows[]`（每窗口 used/limit/ratio/state/source/resetAt/rawUsed）、实时 rpm/inflight/maxParallel。
+- **stream 生命周期事件**：新增 `type:"stream", phase:"start"|"end"`，含 provider、sessionId、当前 inflight、闸门状态；end 带 durationMs，可直接验证长流与单飞是否被破坏。
+- **可靠持久化**：switch/stream 日志每次 append 后 fsync；按 16 MB 轮转保留 `.1`–`.8`（不会静默覆盖旧的 `.1`）；samples 轮转改用同一安全轮转（64 MB × `.1`–`.3`，先清最旧再移位，修复 Windows 目标存在时 rename 失败风险）。
+- **回归**：新增 `test/audit-log.test.js`（schema2 字段/headroom/lease/windows；危险阈值轮转保留代数；durable append）；全量 **249/249 pass**。
+
 ## 3.35.3 末段并发稳定性：闸门不再 15s 过期 + 未榨干不因 busy 跳 Key（2026-12-25）
 
 - **现象**：2026-12-25 11:23–11:42 生产日志多会话在 `wjh ↔ lxy`（以及 wjh→wmw→wjh）之间每十几秒来回切换（session-97317ef0… 等）。

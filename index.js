@@ -9,7 +9,7 @@
 
 import { networkInterfaces, homedir } from 'node:os'
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 
 import {
   WINDOW_IDS,
@@ -461,14 +461,34 @@ function safeLogText(text) {
     .replace(/api_key:\s*[A-Za-z0-9_-]+/gi, 'api_key:[redacted]')
     .slice(0, 260)
 }
-function appendSwitchLog(record) {
+export const SWITCH_ROTATE_BYTES = 16 * 1024 * 1024
+export const SWITCH_ROTATE_KEEP = 8
+/** Rotate a JSONL log by size, keeping `.1`..`.keep` generations (oldest pruned first). */
+export function rotateLogBySize(file, maxBytes, keep) {
+  if (!existsSync(file) || statSync(file).size < maxBytes) return false
+  if (keep <= 0) { try { unlinkSync(file) } catch {} return true }
+  try { unlinkSync(file + '.' + keep) } catch { /* oldest absent */ }
+  for (let i = keep; i >= 2; i -= 1) {
+    const from = file + '.' + (i - 1)
+    if (existsSync(from)) renameSync(from, file + '.' + i)
+  }
+  renameSync(file, file + '.1')
+  return true
+}
+/** Append one JSONL line and fsync it so switch/audit evidence survives a crash or restart. */
+export function appendJsonLineDurable(file, line) {
+  const fd = openSync(file, 'a')
+  try {
+    writeSync(fd, Buffer.from(line.endsWith('\n') ? line : line + '\n', 'utf8'))
+    try { fsyncSync(fd) } catch { /* filesystem may not support fsync */ }
+  } finally { closeSync(fd) }
+}
+export function appendSwitchLog(record) {
   if (process.env.NODE_TEST_CONTEXT) return
   try {
     const file = switchLogFilePath()
-    try {
-      if (existsSync(file) && statSync(file).size > 4 * 1024 * 1024) renameSync(file, file + '.1')
-    } catch { /* rotation is best effort */ }
-    appendFileSync(file, JSON.stringify(record) + '\n', 'utf8')
+    try { rotateLogBySize(file, SWITCH_ROTATE_BYTES, SWITCH_ROTATE_KEEP) } catch { /* rotation is best effort */ }
+    appendJsonLineDurable(file, JSON.stringify(record))
   } catch { /* never break a turn for telemetry */ }
 }
 let deriveState = null
@@ -536,15 +556,7 @@ function appendQuotaSample(now, keys) {
     lastSampleSig = sig
     lastSampleAt = now
     const file = sampleFilePath()
-    try {
-      if (existsSync(file) && statSync(file).size >= SAMPLE_ROTATE_BYTES) {
-        for (let i = SAMPLE_ROTATE_KEEP - 1; i >= 1; i -= 1) {
-          const from = file + '.' + i
-          if (existsSync(from)) renameSync(from, file + '.' + (i + 1))
-        }
-        renameSync(file, file + '.1')
-      }
-    } catch { /* rotation is best effort */ }
+    try { rotateLogBySize(file, SAMPLE_ROTATE_BYTES, SAMPLE_ROTATE_KEEP) } catch { /* rotation is best effort */ }
     appendFileSync(file, JSON.stringify({ t: now, keys: rows }) + '\n', 'utf8')
   } catch { /* never break a snapshot for a telemetry line */ }
 }
@@ -1265,6 +1277,46 @@ export function usable(entry) {
  * inside the burst itself, and the only one that lets fresh allocations spread out.
  */
 const inFlightStreams = new Map()
+const streamStarts = new Map()
+const roundLog = (v) => typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 10000) / 10000 : null
+/** Per-key decision-time evidence embedded in every switch record (schema 2, 2026-12-25). */
+export function switchLogKeyEvidence(key, at = Date.now()) {
+  if (!key || typeof key !== 'object' || typeof key.provider !== 'string') return null
+  const worst = Math.max(0, ...(Array.isArray(key.windows) ? key.windows : []).map((w) => (w && typeof w.ratio === 'number' ? w.ratio : 0)))
+  const health = budgetHealth(key, at)
+  const lease = lastMileLeases.get(key.provider)
+  return {
+    p: key.provider.replace(/^ustc-/, ''), provider: key.provider,
+    ok: key.ok !== false, blocked: key.blocked === true, rl: key.rateLimited === true, stale: key.stale === true,
+    error: key.error || null, fetchedAt: key.fetchedAt || null, scope: key.budgetScope || null,
+    worst: Math.round(worst * 1000) / 1000, worstRatio: roundLog(health.worstRatio),
+    headroom: roundLog(health.headroom), surplus: roundLog(Number.isFinite(health.surplus) ? health.surplus : null),
+    atWall: health.atWall === true, near: health.near === true, measured: health.measured === true, resetting: health.resetting === true,
+    rpmUsed: requestsLastMinute(key.provider, at), rpmLimit: key.rpmLimit === undefined ? null : key.rpmLimit,
+    inflight: inFlightOf(key.provider), maxParallel: key.maxParallelRequests === undefined ? null : key.maxParallelRequests,
+    busy: lastMileBusy(key.provider, at),
+    lease: lease && lease.until > at ? { owner: lease.owner === undefined ? null : lease.owner, until: lease.until } : null,
+    windows: (Array.isArray(key.windows) ? key.windows : []).map((w) => ({
+      id: w.id, used: roundLog(w.used), limit: w.limit, ratio: roundLog(w.ratio), state: w.state, source: w.source || null,
+      resetAt: w.resetAt || null, rawUsed: roundLog(w.rawUsed),
+    })),
+  }
+}
+function streamGateEvidence() {
+  if (lastMileGate === null) return null
+  return { owner: lastMileGate.owner === undefined ? null : lastMileGate.owner, provider: lastMileGate.provider || null, streaming: lastMileGate.streaming === true, streamCount: lastMileGate.streamCount || 0, until: lastMileGate.until || null }
+}
+function logStreamLifecycle(phase, provider, owner, durationMs = null) {
+  if (!provider.startsWith('ustc-')) return
+  try {
+    const at = Date.now()
+    appendSwitchLog({
+      type: 'stream', phase, at, iso: new Date(at).toISOString(), logSchema: 2,
+      provider, sessionId: owner === null ? null : owner, inflight: inFlightOf(provider), gate: streamGateEvidence(),
+      ...(durationMs === null ? {} : { durationMs }),
+    })
+  } catch { /* telemetry must never break a stream */ }
+}
 function noteStreamStart(provider, owner = null) {
   if (typeof provider !== 'string' || provider === '') return
   lastMileLeases.delete(provider)
@@ -1275,6 +1327,10 @@ function noteStreamStart(provider, owner = null) {
     lastMileGate.streamCount = (lastMileGate.streamCount || 0) + 1
     lastMileGate.provider = provider
   }
+  const sk = String(owner === null ? '' : owner) + '|' + provider
+  const stack = streamStarts.get(sk) || []
+  stack.push(Date.now()); streamStarts.set(sk, stack)
+  logStreamLifecycle('start', provider, owner)
 }
 function noteStreamEnd(provider, owner = null) {
   if (typeof provider !== 'string' || provider === '') return
@@ -1283,13 +1339,19 @@ function noteStreamEnd(provider, owner = null) {
   else inFlightStreams.delete(provider)
   // Release the pool-wide last-mile gate only when the owning conversation's last stream ends.
   // An overlapping stream from another owner must never release someone else's gate.
-  if (lastMileGate === null) return
-  if (owner !== null && lastMileGate.owner === owner) {
-    lastMileGate.streamCount = Math.max(0, (lastMileGate.streamCount || 0) - 1)
-    if (lastMileGate.streamCount <= 0) lastMileGate = null
-  } else if (owner === null && lastMileGate.owner === null) {
-    lastMileGate = null
+  if (lastMileGate !== null) {
+    if (owner !== null && lastMileGate.owner === owner) {
+      lastMileGate.streamCount = Math.max(0, (lastMileGate.streamCount || 0) - 1)
+      if (lastMileGate.streamCount <= 0) lastMileGate = null
+    } else if (owner === null && lastMileGate.owner === null) {
+      lastMileGate = null
+    }
   }
+  const sk = String(owner === null ? '' : owner) + '|' + provider
+  const stack = streamStarts.get(sk) || []
+  const startedAt = stack.pop()
+  if (stack.length === 0) streamStarts.delete(sk); else streamStarts.set(sk, stack)
+  logStreamLifecycle('end', provider, owner, typeof startedAt === 'number' ? Math.max(0, Date.now() - startedAt) : null)
 }
 /** In-flight LLM streams for one provider (0 when idle). */
 export function inFlightOf(provider) {
@@ -1767,7 +1829,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.35.3';
+const PLUGIN_VERSION = '3.35.4';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1942,23 +2004,19 @@ export function apply(ctx, config) {
     if (record.changed === true) {
       try {
         const at = typeof record.at === 'number' ? record.at : Date.now()
-        const rows = (poolSnapshot !== null && Array.isArray(poolSnapshot.keys) ? poolSnapshot.keys : []).map((k) => {
-          if (!k || typeof k.provider !== 'string') return null
-          const worst = Math.max(0, ...(Array.isArray(k.windows) ? k.windows : []).map((w) => (w && typeof w.ratio === 'number' ? w.ratio : 0)))
-          return {
-            p: k.provider.replace(/^ustc-/, ''), ok: k.ok !== false, blocked: k.blocked === true, rl: k.rateLimited === true,
-            worst: Math.round(worst * 1000) / 1000,
-            // Log the live local request pressure that the decision actually saw, not only the \n            // stale cached snapshot fields (R48 analyzer must verify zero-pressure targets).
-            rpmUsed: requestsLastMinute(k.provider, at), rpmLimit: k.rpmLimit === undefined ? null : k.rpmLimit,
-            inflight: inFlightOf(k.provider), maxParallel: k.maxParallelRequests === undefined ? null : k.maxParallelRequests,
-          }
-        }).filter(Boolean)
+        const snapshotKeys = poolSnapshot !== null && Array.isArray(poolSnapshot.keys) ? poolSnapshot.keys : []
+        const rows = snapshotKeys.map((k) => switchLogKeyEvidence(k, at)).filter(Boolean)
+        const leases = [...lastMileLeases.entries()].filter(([, l]) => l && l.until > at).map(([provider, l]) => ({ provider, owner: l.owner === undefined ? null : l.owner, until: l.until }))
         appendSwitchLog({
-          type: 'switch', at, iso: new Date(at).toISOString(),
+          type: 'switch', logSchema: 2, pluginVersion: PLUGIN_VERSION,
+          at, iso: new Date(at).toISOString(),
           trigger: record.reason === 'deleted' ? 'cleanup' : (record.failSafe === true ? 'failover' : (record.reroute === true ? 'reroute' : (record.step === 0 ? 'inbox-claim' : 'pre-step'))),
           sessionId: record.sessionId || null, from: record.from || null, to: record.to || null,
           reason: record.reason || null, step: typeof record.step === 'number' ? record.step : null,
-          delegated: record.delegated === true, changed: true, result: 'selected', keys: rows,
+          delegated: record.delegated === true, depth: typeof record.depth === 'number' ? record.depth : null,
+          failSafe: record.failSafe === true, reroute: record.reroute === true, changed: true, result: 'selected',
+          mode: snapshotKeys.length > 0 && poolInLastMile(snapshotKeys, at) ? 'last-mile' : 'normal',
+          gate: streamGateEvidence(), leases, keys: rows,
         })
       } catch { /* logging must never break selection */ }
     }
