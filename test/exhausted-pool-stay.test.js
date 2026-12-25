@@ -103,7 +103,7 @@ test('sync inbox-claim reserve asks for extra margin; default/pre-step keeps $2 
   const keys = [
     { provider: 'ustc-beta', enabled: true, ok: true, windows: [win('24h', 100, 98.0)] },
     { provider: 'ustc-alpha', enabled: true, ok: true, windows: [win('24h', 100, 93.7)] },
-    { provider: 'ustc-epsilon', enabled: true, ok: true, rpmLimit: 20, maxParallelRequests: 20, rpmUsed: 1, inflight: 1, windows: [win('24h', 100, 81.0)] },
+    { provider: 'ustc-epsilon', enabled: true, ok: true, rpmLimit: 20, maxParallelRequests: 20, rpmUsed: 11, inflight: 1, windows: [win('24h', 100, 81.0)] }, // hot (0.55) so default cool-choice prefers alpha
   ]
   const allowed = new Set(keys.map((k) => k.provider))
   const dDefault = nextSelectionFor({ provider: 'ustc-beta', model: 'm' }, keys, 'sess-claim-default', { allowed, now })

@@ -1474,14 +1474,16 @@ function windowsForIdle(entry, now) {
 }
 
 /**
- * Layered idleness of one key; lower pressure in an earlier layer always wins.
- *  0 quota wall     - at the wall (>= WALL_RATIO) or inside any window's reserve: not usable as an
- *                     "idle" key, only as a last resort
- *  1 concurrency    - live requests: streams in flight + assignments still inside their hold
- *  2 absolute headroom - units left in the tightest window (30/70/100 are not comparable in %)
- *  3 quota pressure - worst used/limit ratio across the windows
- *  4 time pressure  - worst projected end-of-window ratio at the current pace (ratio / elapsed
- *                     fraction); a window that resets soon is under less pressure for the same ratio
+ * Layered idleness of one key for fresh allocations and voluntary migrations.
+ *  0 quota wall     - at the wall or inside any window's reserve -> not a comfortable target
+ *  1 high request pressure (>=50% of RPM/parallel limit) is avoided before comparing capacity;
+ *                     between two high-pressure keys lower pressure wins. When both targets are
+ *                     comfortable (<50%), a 1-3 request/min difference is transient noise and must
+ *                     not beat $15+ of absolute headroom (2026-12-26 daily audit NONBLOCK-01)
+ *  2 concurrency    - live requests: streams in flight + assignments still inside their hold
+ *  3 absolute headroom - units left in the tightest window (30/70/100 are not comparable in %)
+ *  4 small rpm difference / quota pressure - lower pressure then lower worst used/limit ratio
+ *  5 time pressure  - worst projected ratio at current pace (a soon-resetting window has less pressure)
  */
 export function idleView(entry, now = Date.now()) {
   const views = windowsForIdle(entry, now)
@@ -1533,11 +1535,18 @@ export function isMoreIdle(a, b) {
   if (a.critical !== b.critical) return !a.critical
   const ap = typeof a.pressure === 'number' ? a.pressure : 0
   const bp = typeof b.pressure === 'number' ? b.pressure : 0
-  if (ap !== bp) return ap < bp
+  // Above the cool-target bar (RPM_RELIEF_TARGET_MAX = 0.5), pressure still outranks capacity:
+  // keep avoiding request-rate/parallel-limit risk. Below it, small rpm differences (0 vs 2-3 of 30)
+  // are transient and must not beat concurrency load or large absolute headroom advantages.
+  const aCool = ap <= RPM_RELIEF_TARGET_MAX
+  const bCool = bp <= RPM_RELIEF_TARGET_MAX
+  if (aCool !== bCool) return aCool
+  if (!aCool && ap !== bp) return ap < bp
   if (a.load !== b.load) return a.load < b.load
   const ah = a.headroom === null ? Number.NEGATIVE_INFINITY : a.headroom
   const bh = b.headroom === null ? Number.NEGATIVE_INFINITY : b.headroom
   if (ah !== bh) return ah > bh
+  if (ap !== bp) return ap < bp
   if (a.worstRatio !== b.worstRatio) return a.worstRatio < b.worstRatio
   if (a.projected !== b.projected) return a.projected < b.projected
   return false
@@ -1829,7 +1838,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.35.4';
+const PLUGIN_VERSION = '3.35.5';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;

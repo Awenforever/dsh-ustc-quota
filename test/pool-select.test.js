@@ -562,3 +562,30 @@ test('a user-level ExceededBudget 422 holds the key until the 24h window resets,
   const msg = '422: {"message":"ExceededBudget: User=e3456984-a538-4470-ab85-fa6a85633496 over budget. Spend=100.0, Budget=100.0","type":"budget_exceeded","param":null,"code":"422"}'
   assert.equal(mod.budgetHoldUntilForMessage(entry, msg, now), Date.parse(reset) + 2_000)
 })
+
+test('NONBLOCK-01: a tiny rpm difference between two cool targets does not outweigh much larger absolute headroom', async () => {
+  const mod = await import('../index.js')
+  const now = Date.now()
+  const win = (id, limit, used) => ({ id, limit, used, ratio: used / limit, state: 'active', source: 'key', resetAt: new Date(now + 3600_000).toISOString() })
+  const mk = (provider, used, rpmUsed) => ({
+    provider, enabled: true, ok: true, blocked: false, rateLimited: false,
+    rpmLimit: 30, maxParallelRequests: 10, rpmUsed, inflight: 0,
+    windows: [win('3h', 30, 2), win('12h', 70, 10), win('24h', 100, used)],
+  })
+  // S09 shape: flh has $7.26 tightest-window headroom at rpmUsed=0; wjh has $23.33 at rpmUsed=3/30.
+  const flh = mk('ustc-flh', 92.74, 0)
+  const wjh = mk('ustc-wjh', 76.67, 3)
+  const vf = mod.idleView(flh, now)
+  const vw = mod.idleView(wjh, now)
+  assert.equal(vf.critical, false)
+  assert.equal(vw.critical, false)
+  assert.ok(mod.isMoreIdle(vw, vf), 'larger headroom wins when both targets are far below the hot threshold')
+  assert.equal(mod.pickPoolKey([flh, wjh], null, null, now).provider, 'ustc-wjh')
+
+  // A genuinely hot target (>=50% rpm/parallel) is still avoided even if it has more headroom.
+  const hot = mk('ustc-wjh', 99.5, 18) // 0.6 pressure, $0.5? use headroom >$3 below: set used 95
+  hot.windows[2].used = 95; hot.windows[2].ratio = 0.95
+  const coolThin = mk('ustc-flh', 93.0, 0) // $7 > $3 reserve, cool
+  assert.ok(mod.isMoreIdle(mod.idleView(coolThin, now), mod.idleView(hot, now)), 'cool target still beats a hot target despite less headroom')
+
+})

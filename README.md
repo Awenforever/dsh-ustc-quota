@@ -9,6 +9,12 @@
 - 卡片里当前会话用的那把 Key 带 `*`，与模型选择器里选中的 provider 一致。
 - 2.0.0 之前由独立的 `dsh-ustc-provider-manager` 插件承担号池；该插件已归档，功能并入本插件。
 
+## 3.35.5 normal reserve 目标排序：非高压时不因 1–3 次/分钟 rpm 差放弃 $15+ 余量（2026-12-26）
+
+- **来源**：每日 Key 切换路径审计 2026-12-26 NONBLOCK-01：normal reserve 19 条中 2 条同一高活跃会话选了更薄目标——flh 余量≈$7.26/rpm0 胜 wjh≈$23.33/rpm3/30，以及 lxy≈$5.93/rpm0 胜 wjh≈$21.80/rpm2/30，随后仅 9m33s / 6m49s 就再次 reserve 迁出。
+- **修改**：`isMoreIdle` 保持 `critical` 优先；把 pressure 分成高压（>`RPM_RELIEF_TARGET_MAX`=0.5）与舒适区（≤0.5）：高压始终避让、两个都高压时压力低者优先；两个都≤0.5 时按 **并发负载（load）→ 绝对余量（headroom）→ 小幅压力差 → worstRatio → projected** 排序。突发新会话仍先避让已分配/在途的 Key（load 在 headroom 前），正常模式储备线 $3/$5、last-mile $1/$5、RPM ≥0.8 relief/60s/5min 阈值均未改。
+- **回归**：新增 `pool-select.test.js` NONBLOCK-01 用例（S09 形态选高余量 wjh；真正高压0.6仍让位给冷 Key）；`exhausted-pool-stay.test.js` 的 margin 用例把 epsilon 设为高压0.55 以保持「默认选冷 alpha、sync margin 排除薄 alpha 后选 epsilon」的测试意图；全量 **250/250 pass**。
+
 ## 3.35.4 每日切换路径审计日志 schema2 + 持久化留存（2026-12-25）
 
 - **目的**：为每日 00:15 的全量 Key 切换路径审计提供决策当时证据，不再依赖最近 sample 猜测。
