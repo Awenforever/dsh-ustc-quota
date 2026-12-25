@@ -848,3 +848,45 @@ test('3.35.2 reset-buffer thrown 422: an exception-style 422 is also transparent
   assert.deepEqual(events, ['text-delta', 'finish:stop'], 'thrown 422 must be rescued too')
   assert.deepEqual(calls, ['ustc-r1'])
 })
+
+test('3.35.3 last-mile gate: a live stream longer than the 15s wait-TTL keeps the gate; a second session waits until it ends', async (t) => {
+  const keys = [{ id: 'g1', credential: 'USTC_POOL_G1_API_KEY' }, { id: 'g2', credential: 'USTC_POOL_G2_API_KEY' }]
+  // Both keys have >$1 and <=$5 headroom -> last-mile mode.
+  const { hooks } = await mount(t, { keys, ratios: { USTC_POOL_G1_API_KEY: 0.955, USTC_POOL_G2_API_KEY: 0.965 } })
+  const agentA = { session: { id: 'gate-A' }, options: { subagentDepth: 0 }, model: { current: () => ({ provider: 'ustc-g1', model: 'deepseek-flash' }), select: () => {} } }
+  const agentB = { session: { id: 'gate-B' }, options: { subagentDepth: 0 }, model: { current: () => ({ provider: 'ustc-g2', model: 'deepseek-flash' }), select: () => {} } }
+  const pre = preStep(hooks)[0]
+  await pre({ agent: agentA, step: 1 }, () => {})
+  const streamHook = (hooks.get('llm/stream') || [])[0]
+  assert.ok(streamHook, 'llm/stream hook exists')
+  let releaseUpstream
+  const hold = new Promise((resolve) => { releaseUpstream = resolve })
+  const streamA = streamHook(
+    { sessionId: 'gate-A', provider: 'ustc-g1', model: 'deepseek-flash' },
+    () => (async function* () { yield { type: 'text-delta', text: 'first' }; await hold; yield { type: 'finish', reason: { kind: 'stop' } } })()
+  )
+  const iterator = streamA[Symbol.asyncIterator]()
+  const realNow = Date.now
+  let finishedA = false
+  let bDone = false
+  let bPromise = null
+  try {
+    const first = await iterator.next()
+    assert.equal(first.value.type, 'text-delta')
+    // Simulate a long stream outliving the 15s pre-dispatch gate TTL.
+    Date.now = () => realNow() + 60_000
+    bPromise = pre({ agent: agentB, step: 1 }, () => {})
+    bPromise.then(() => { bDone = true })
+    await sleep(160)
+    assert.equal(bDone, false, 'second session must stay queued while the first stream is still live past the old TTL')
+    releaseUpstream()
+    for (;;) { const nx = await iterator.next(); if (nx.done) break }
+    finishedA = true
+    await Promise.race([bPromise, sleep(4000).then(() => { throw new Error('second session did not acquire the gate after the first stream ended') })])
+    assert.equal(bDone, true)
+  } finally {
+    Date.now = realNow
+    releaseUpstream()
+    if (!finishedA) { try { await iterator.return() } catch {} }
+  }
+})

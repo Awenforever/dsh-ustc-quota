@@ -9,6 +9,16 @@
 - 卡片里当前会话用的那把 Key 带 `*`，与模型选择器里选中的 provider 一致。
 - 2.0.0 之前由独立的 `dsh-ustc-provider-manager` 插件承担号池；该插件已归档，功能并入本插件。
 
+## 3.35.3 末段并发稳定性：闸门不再 15s 过期 + 未榨干不因 busy 跳 Key（2026-12-25）
+
+- **现象**：2026-12-25 11:23–11:42 生产日志多会话在 `wjh ↔ lxy`（以及 wjh→wmw→wjh）之间每十几秒来回切换（session-97317ef0… 等）。
+- **根因**：① `lastMileGate` 的 15s/30s 等待租约到期就清空，长于 15s 的模型流仍在途时别的会话也能拿到闸门；日志出现 wjh inflight2 + lxy inflight1 并存，切换间隔 16–26s 吻合 TTL 过期。② `nextSelectionFor` last-mile 分支在当前 Key 仍有 >$1 余量、只是被别的流/租约占用（`lastMileBusy`）时，立刻跳到另一个空闲且 >$1 的 Key；并发会话互相占用对方当前 Key 就形成左右横跳。
+- **修复**：
+  1. 闸门新增 `streaming/streamCount`：`noteStreamStart(provider, owner)` 标记流已开始后，等待 TTL 不再使闸门过期；`noteStreamEnd(provider, owner)` 仅在拥有者最后一个流结束时释放，其他 owner 的流结束不得释放别人的闸门。
+  2. 当前 Key 未榨干（headroom > $1）时，last-mile 分支一律 stay（包括临时 busy）；由 pre-step 闸门等待串行化，而不是跳 Key。
+  3. 未改动正常模式（不在 last-mile 时）的 reserve/migrate/RPM 规则。
+- **回归**：新增 `test/last-mile.test.js` 1 条（当前 >$1 且 inflight/lease busy、另一 Key 空闲 >$1 时不得迁走）与 `test/pre-step.test.js` 1 条（模拟流超过 60s 超过 15s TTL，第二会话必须等首流结束才能拿闸门）；全量 **247/247 pass**。
+
 ## 3.35.2 重置缓冲期 422：挂起直到新桶生效并无感重试（2026-12-23）
 
 - **现象**：3h/12h/24h 配额窗口到达重置点后，quota 探测已显示新桶（如 3h 0/30，state=resetting/或 resetAt 已过/新桶 used≈0），但网关仍按旧桶结算并返回 `422 ExceededBudget: Key over 3h budget. Spend=$30.18, Limit=$30.00`；若此时异常未在正文前被重试救下，任务直接失败。

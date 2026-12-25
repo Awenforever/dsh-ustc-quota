@@ -43,3 +43,14 @@ test('last-mile migration drains current down to <$1 and then moves to the large
   assert.equal(d2.reason, 'last-mile')
   assert.ok(budgetHealth(drained[1], NOW).headroom > DRAINED_REMAINING_UNITS)
 })
+
+test('last-mile stability: an undrained current key stays even when another stream/lease briefly makes it busy', () => {
+  lastMileLeases.clear(); forgetStickyMemory(); forgetRequestStarts()
+  const keys = [row('a', 98.4), row('b', 97.9)] // a has $1.60, b $2.10; both > $1, pool in last-mile
+  keys[0].inflight = 2
+  lastMileLeases.set('ustc-a', { until: NOW + 10_000, owner: 'other-session' })
+  const d = nextSelectionFor({ provider: 'ustc-a', model: 'm' }, keys, 'lm-no-pingpong-' + Date.now(), { allowed: allowedOf(keys), now: NOW })
+  assert.equal(d.changed, false, 'current still has >$1 headroom: wait for the gate instead of hopping to the free key: ' + JSON.stringify(d))
+  assert.equal(d.provider, 'ustc-a')
+  lastMileLeases.clear()
+})
