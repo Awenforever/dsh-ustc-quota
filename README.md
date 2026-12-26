@@ -9,6 +9,16 @@
 - 卡片里当前会话用的那把 Key 带 `*`，与模型选择器里选中的 provider 一致。
 - 2.0.0 之前由独立的 `dsh-ustc-provider-manager` 插件承担号池；该插件已归档，功能并入本插件。
 
+## 3.35.6 可审计性补强：enabled / turn / instanceId + stream reset（2026-12-27）
+
+- **来源**：每日切换审计 2026-12-27 LOG-01：schema2 已够逐条判定，但缺三项独立证据。
+- **修复**：
+  1. `switchLogKeyEvidence` 新增 `enabled`；switch 记录每条 Key 附带 `enabledOverride`（本地覆盖值或 null）。
+  2. 本地启停路由在设置 override 时写 `type:"enable", phase:"enable"|"disable", provider, enabled, local:true, instanceId` 事件，可独立证明本地禁用触发的 failover 疏散。
+  3. 从宿主 `agent/pre-step` 的 `turn` 与 `agent/inbox/claimed` 的 `turn` 记录会话当前 turn；switch 与 stream 记录新增 `turn`（旧触发无 turn 时为 null）。
+  4. 新增 `instanceId`（每次 apply 生成）写入 switch/stream/enable 记录；apply 启动时调用 `beginLogInstance()` 清空内存态并写 `type:"stream", phase:"reset", instanceId, previousInstanceId, reason:"plugin-apply", closedInflight`，对上一实例未闭合的流给出代际关闭标记，避免把重启前幽灵流当在途。
+- **回归**：新增/扩展 `test/audit-log.test.js`（enabled、stream/reset 事件）与 `test/pre-step.test.js`（pre-step 写 switch 带 turn/instanceId/enabled）；全量 **252/252 pass**。
+
 ## 3.35.5 normal reserve 目标排序：非高压时不因 1–3 次/分钟 rpm 差放弃 $15+ 余量（2026-12-26）
 
 - **来源**：每日 Key 切换路径审计 2026-12-26 NONBLOCK-01：normal reserve 19 条中 2 条同一高活跃会话选了更薄目标——flh 余量≈$7.26/rpm0 胜 wjh≈$23.33/rpm3/30，以及 lxy≈$5.93/rpm0 胜 wjh≈$21.80/rpm2/30，随后仅 9m33s / 6m49s 就再次 reserve 迁出。

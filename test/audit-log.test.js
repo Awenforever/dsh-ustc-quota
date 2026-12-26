@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { switchLogKeyEvidence, lastMileLeases, rotateLogBySize, appendJsonLineDurable, SWITCH_ROTATE_BYTES, SWITCH_ROTATE_KEEP } from '../index.js'
+import { switchLogKeyEvidence, lastMileLeases, rotateLogBySize, appendJsonLineDurable, beginLogInstance, SWITCH_ROTATE_BYTES, SWITCH_ROTATE_KEEP } from '../index.js'
 
 test('audit log schema2: switch decision evidence includes per-window state, headroom, lease/busy and freshness', () => {
   const now = Date.now()
@@ -34,6 +34,9 @@ test('audit log schema2: switch decision evidence includes per-window state, hea
   assert.equal(row.windows[2].rawUsed, 70.2)
   assert.equal(row.windows[2].source, 'derived')
   assert.equal(row.error, null)
+  assert.equal(row.enabled, true, 'enabled flag must be logged for local-disable forensics')
+  const disabled = switchLogKeyEvidence({ ...key, enabled: false }, now)
+  assert.equal(disabled.enabled, false)
   assert.doesNotThrow(() => JSON.stringify(row))
   lastMileLeases.clear()
 })
@@ -61,4 +64,26 @@ test('audit log durability: oversized switch log rotates with no silent overwrit
     // below threshold no rotation
     assert.equal(rotateLogBySize(file, 1024 * 1024, 3), false)
   } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('LOG-01: plugin instance reset logs a stream/reset epoch closing prior in-flight streams', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-audit-reset-'))
+  const prevHome = process.env.DSH_HOME; const prevCtx = process.env.NODE_TEST_CONTEXT
+  try {
+    process.env.DSH_HOME = dir; delete process.env.NODE_TEST_CONTEXT
+    const instanceId = beginLogInstance('unit-test')
+    assert.ok(typeof instanceId === 'string' && instanceId.length > 0)
+    const file = join(dir, 'dsh-ustc-quota.switches.jsonl')
+    const lines = readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    const reset = lines.find((r) => r.type === 'stream' && r.phase === 'reset')
+    assert.ok(reset, 'reset event logged')
+    assert.equal(reset.instanceId, instanceId)
+    assert.equal(reset.reason, 'unit-test')
+    assert.ok(reset.closedInflight && typeof reset.closedInflight === 'object')
+    assert.equal(reset.logSchema, 2)
+  } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevHome
+    if (prevCtx === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = prevCtx
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

@@ -1278,6 +1278,25 @@ export function usable(entry) {
  */
 const inFlightStreams = new Map()
 const streamStarts = new Map()
+let currentInstanceId = randomUUID()
+const sessionTurn = new Map()
+/** Start a new logged plugin instance: synthesize a stream/reset closing any previous instance's open streams and log the epoch. */
+export function beginLogInstance(reason = 'plugin-apply') {
+  const previousInstanceId = currentInstanceId
+  const prior = Object.fromEntries([...inFlightStreams.entries()].filter(([, n]) => typeof n === 'number' && n > 0))
+  inFlightStreams.clear(); streamStarts.clear(); sessionTurn.clear()
+  lastMileGate = null; lastMileGateQueue.length = 0; lastMileLeases.clear()
+  currentInstanceId = randomUUID()
+  const at = Date.now()
+  try {
+    appendSwitchLog({
+      type: 'stream', phase: 'reset', at, iso: new Date(at).toISOString(), logSchema: 2,
+      pluginVersion: PLUGIN_VERSION, instanceId: currentInstanceId, previousInstanceId, reason,
+      closedInflight: prior, sessionId: null, provider: null, inflight: null, gate: null,
+    })
+  } catch { /* logging must never break activation */ }
+  return currentInstanceId
+}
 const roundLog = (v) => typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 10000) / 10000 : null
 /** Per-key decision-time evidence embedded in every switch record (schema 2, 2026-12-25). */
 export function switchLogKeyEvidence(key, at = Date.now()) {
@@ -1288,6 +1307,7 @@ export function switchLogKeyEvidence(key, at = Date.now()) {
   return {
     p: key.provider.replace(/^ustc-/, ''), provider: key.provider,
     ok: key.ok !== false, blocked: key.blocked === true, rl: key.rateLimited === true, stale: key.stale === true,
+    enabled: key.enabled !== false,
     error: key.error || null, fetchedAt: key.fetchedAt || null, scope: key.budgetScope || null,
     worst: Math.round(worst * 1000) / 1000, worstRatio: roundLog(health.worstRatio),
     headroom: roundLog(health.headroom), surplus: roundLog(Number.isFinite(health.surplus) ? health.surplus : null),
@@ -1312,7 +1332,9 @@ function logStreamLifecycle(phase, provider, owner, durationMs = null) {
     const at = Date.now()
     appendSwitchLog({
       type: 'stream', phase, at, iso: new Date(at).toISOString(), logSchema: 2,
+      pluginVersion: PLUGIN_VERSION, instanceId: currentInstanceId,
       provider, sessionId: owner === null ? null : owner, inflight: inFlightOf(provider), gate: streamGateEvidence(),
+      turn: owner === null ? null : (sessionTurn.get(owner) ?? null),
       ...(durationMs === null ? {} : { durationMs }),
     })
   } catch { /* telemetry must never break a stream */ }
@@ -1838,7 +1860,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.35.5';
+const PLUGIN_VERSION = '3.35.6';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -1854,6 +1876,7 @@ const JSON_HEADERS = Object.freeze({
 export const inject = ['webServer'];
 
 export function apply(ctx, config) {
+  beginLogInstance('plugin-apply')
   const settings = normalizeConfig(config);
   // Only providers whose row was confirmed written may be selected: choosing a key the host
   // does not list as a provider makes the next model call fail.
@@ -2014,11 +2037,17 @@ export function apply(ctx, config) {
       try {
         const at = typeof record.at === 'number' ? record.at : Date.now()
         const snapshotKeys = poolSnapshot !== null && Array.isArray(poolSnapshot.keys) ? poolSnapshot.keys : []
-        const rows = snapshotKeys.map((k) => switchLogKeyEvidence(k, at)).filter(Boolean)
+        const rows = snapshotKeys.map((k) => {
+          const row = switchLogKeyEvidence(k, at)
+          if (row) row.enabledOverride = enabledOverride.has(k.provider) ? enabledOverride.get(k.provider) === true : null
+          return row
+        }).filter(Boolean)
         const leases = [...lastMileLeases.entries()].filter(([, l]) => l && l.until > at).map(([provider, l]) => ({ provider, owner: l.owner === undefined ? null : l.owner, until: l.until }))
+        const sessionId = record.sessionId || null
+        const turn = typeof record.turn === 'number' ? record.turn : (sessionId !== null ? (sessionTurn.get(sessionId) ?? null) : null)
         appendSwitchLog({
-          type: 'switch', logSchema: 2, pluginVersion: PLUGIN_VERSION,
-          at, iso: new Date(at).toISOString(),
+          type: 'switch', logSchema: 2, pluginVersion: PLUGIN_VERSION, instanceId: currentInstanceId,
+          at, iso: new Date(at).toISOString(), turn,
           trigger: record.reason === 'deleted' ? 'cleanup' : (record.failSafe === true ? 'failover' : (record.reroute === true ? 'reroute' : (record.step === 0 ? 'inbox-claim' : 'pre-step'))),
           sessionId: record.sessionId || null, from: record.from || null, to: record.to || null,
           reason: record.reason || null, step: typeof record.step === 'number' ? record.step : null,
@@ -2757,6 +2786,14 @@ const streamRetryDepth = new WeakMap()
       if (kind === 'enable' && detail && typeof detail.id === 'string' && typeof detail.enabled === 'boolean') {
         enabledOverride.set('ustc-' + detail.id, detail.enabled === true)
         const providerId = 'ustc-' + detail.id
+        try {
+          const at = Date.now()
+          appendSwitchLog({
+            type: 'enable', phase: detail.enabled === true ? 'enable' : 'disable', enabled: detail.enabled === true,
+            provider: providerId, local: true, at, iso: new Date(at).toISOString(), logSchema: 2,
+            pluginVersion: PLUGIN_VERSION, instanceId: currentInstanceId, sessionId: null,
+          })
+        } catch { /* telemetry must never break toggle */ }
         if (poolSnapshot && Array.isArray(poolSnapshot.keys)) {
           poolSnapshot = {
             ...poolSnapshot,
@@ -2823,6 +2860,7 @@ const streamRetryDepth = new WeakMap()
       const current = agent.model.current()
       if (!current || typeof current.provider !== 'string' || !current.provider.startsWith('ustc-') || current.provider === PROVIDER) return
       const sessionId = agent.session && typeof agent.session.id === 'string' ? agent.session.id : null
+      if (sessionId !== null && payload && typeof payload.turn === 'number' && Number.isFinite(payload.turn)) sessionTurn.set(sessionId, payload.turn)
       let recorded = null
       try { recorded = typeof agent.model.recordedSelection === 'function' ? agent.model.recordedSelection() : null } catch { recorded = null }
       const firstStep = sessionId === null || (poolSticky.get(sessionId) === undefined && recorded === null)
@@ -2906,7 +2944,7 @@ const streamRetryDepth = new WeakMap()
     poolSnapshot = { ...(poolSnapshot || {}), keys }
   }
 
-  ctx.on('agent/pre-step', async ({ agent, step }, next) => {
+  ctx.on('agent/pre-step', async ({ agent, step, turn }, next) => {
     // Cheap no-op unless the last pass failed; this is what eventually repairs a row the HMR
     // transaction rejected during startup.
     void ensureRows()
@@ -2940,6 +2978,7 @@ const streamRetryDepth = new WeakMap()
           return row.rateLimited === true ? row : { ...row, rateLimited: true }
         })
       const sessionId = agent && agent.session && typeof agent.session.id === 'string' ? agent.session.id : null
+      if (sessionId !== null && typeof turn === 'number' && Number.isFinite(turn)) sessionTurn.set(sessionId, turn)
       // The pool snapshot is polled on a timer, so a key that just crossed the wall still looks
       // fine for up to a minute -- which is how a conversation ended up failing with 422/429
       // before the pool noticed. When the key we are on is close to the wall, poll once more

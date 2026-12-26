@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -95,7 +95,7 @@ async function mount(t, options = {}) {
   mod.apply(ctx, { ...(options.config || {}), keys })
   // The snapshot is filled by an effect-driven refresh; give it a tick before the hook runs.
   await sleep(40)
-  return { hooks, routes, fetchCounts }
+  return { hooks, routes, fetchCounts, home }
 }
 
 const j = (routes, path) => new Promise((resolve) => {
@@ -888,5 +888,26 @@ test('3.35.3 last-mile gate: a live stream longer than the 15s wait-TTL keeps th
     Date.now = realNow
     releaseUpstream()
     if (!finishedA) { try { await iterator.return() } catch {} }
+  }
+})
+
+test('LOG-01: pre-step switch records carry the host turn number, instanceId and enabled flags', async (t) => {
+  const keys = [{ id: 'a', credential: 'USTC_POOL_A_API_KEY' }, { id: 'b', credential: 'USTC_POOL_B_API_KEY' }]
+  const { hooks, home } = await mount(t, { keys, ratios: { USTC_POOL_A_API_KEY: 0.98, USTC_POOL_B_API_KEY: 0.1 } })
+  const { agent } = makeAgent('ustc-a', 'session-log-turn')
+  const prev = process.env.NODE_TEST_CONTEXT
+  delete process.env.NODE_TEST_CONTEXT
+  try {
+    await preStep(hooks)[0]({ agent, step: 6, turn: 42 }, () => {})
+    await sleep(20)
+    const file = join(home, 'dsh-ustc-quota.switches.jsonl')
+    const lines = readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    const sw = lines.find((r) => r.type === 'switch' && r.sessionId === 'session-log-turn')
+    assert.ok(sw, 'switch record written: ' + JSON.stringify(lines))
+    assert.equal(sw.turn, 42, 'host turn number is preserved')
+    assert.ok(typeof sw.instanceId === 'string' && sw.instanceId.length > 0)
+    assert.ok(sw.keys.every((k) => typeof k.enabled === 'boolean'), 'each key row includes enabled')
+  } finally {
+    if (prev === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = prev
   }
 })
