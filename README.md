@@ -9,6 +9,12 @@
 - 卡片里当前会话用的那把 Key 带 `*`，与模型选择器里选中的 provider 一致。
 - 2.0.0 之前由独立的 `dsh-ustc-provider-manager` 插件承担号池；该插件已归档，功能并入本插件。
 
+## 3.36.0 DSH 0.4.0-rc.1 适配（2026-12-27）
+
+- **变更**：`engines.dsh` 扩为 `>=0.2.1-rc.3 <0.2.2-0 || >=0.2.2-rc.1 <0.3.0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0`，纳入 DSH 0.4.0-rc.1（不声称更早的 0.4 alpha 或 0.5）。其余代码无需改动（0.4.0-rc.1 的 `agent/pre-step` / `agent/inbox/claimed` payload 仍含 agent/turn/step；插件不使用 workflow/Ralph、PTC scoped-repl、timer 等已变更接口）。
+- **valentines 实测（2026-12-27）**：valentines DSH 从 0.3.0-rc.5 静默升级到 **0.4.0-rc.1**（CLI `--version` 确认）；在隔离 rc.1 profile 安装 3.36.0，host 启动无错、`/plugins/dsh-ustc-quota/snapshot` HTTP 200 且 `pluginVersion:"3.36.0"`、`pool/last` 200；写入 stream/reset 日志；全量测试 **252/252 pass**；60s 正常模式加速验收 **2849/2849 步 0 失败**。
+- **TokenWorks**：当前 stable 0.3.3 内置 DSH 0.3.0-rc.3（0.4 内核版尚未发布）；3.36.0 适配范围保留 0.3 分支，待 TokenWorks 发布 0.4 内核版本后再走完整四步验证。
+
 ## 3.35.6 可审计性补强：enabled / turn / instanceId + stream reset（2026-12-27）
 
 - **来源**：每日切换审计 2026-12-27 LOG-01：schema2 已够逐条判定，但缺三项独立证据。
@@ -166,10 +172,10 @@ Hovering the window headers, a quota cell, a key row, the card logo or the refre
 
 | 环境 | 版本 | 数据来源 |
 | --- | --- | --- |
-| DeepSeek Harness Web / Desktop | `0.2.1-rc.3` 及以上（见 `package.json` 的 `engines.dsh`） | `llm-pi-ai` provider 配置 + `credentials` + `/key/info`、`/user/info` |
+| DeepSeek Harness Web / Desktop | `0.2.1-rc.3` 及以上（见 `package.json` 的 `engines.dsh`；当前覆盖 0.2.x、0.3.0-rc.1+、0.4.0-rc.1+ 至 <0.5.0-0） | `llm-pi-ai` provider 配置 + `credentials` + `/key/info`、`/user/info` |
 | 中国科大词元工坊 TokenWorks | `0.2.x`、`0.3.3`（内置 DSH `0.3.0-rc.3`） | 内置 `tokenworksUsage` 服务（`@ustc/tokenworks-usage`） |
 
-兼容性：已在 DSH Desktop **0.2.1-rc.5** 和 **0.2.2-rc.1** 上验证卡片、`snapshot`/`update` 路由和 `dsh-plugin-manager` provider；0.2.2+ 使用热更新提示，旧版保留完整重启提示。2026-12-17 在 Windows 11 的 **TokenWorks 0.3.3（DSH 0.3.0-rc.3，Electron 44.11.5）** 上复测 `dsh-ustc-quota`（当时版本 `3.30.0`）：登录后的真实额度卡片、`snapshot`/`pool/last` 路由与全量单测（201 项）通过。 2026-12-18 在隔离 combo profile（valentines，DSH Desktop 0.3.0-rc.4，21 bundles）实测 `dsh-ustc-quota`（当时版本 `3.30.0`）：真桌面 rc.4 加载、卡片可见，web host 首载 + reload×6 每次 `quota:true`、0 错误/0 定义警告（该 profile 无模型厂商配置，未验证真实额度交互；真实额度交互以 2026-12-17 TokenWorks 0.3.3 记录为准）。
+兼容性：已在 DSH Desktop **0.2.1-rc.5** 和 **0.2.2-rc.1** 上验证卡片、`snapshot`/`update` 路由和 `dsh-plugin-manager` provider； 2026-12-27 在 valentines **DSH Desktop 0.4.0-rc.1** 隔离 profile 上验证 `3.36.0`：host 启动、`snapshot`/`pool/last` 路由、stream/reset 日志、全量 252 测试与 60s 加速验收通过；0.2.2+ 使用热更新提示，旧版保留完整重启提示。2026-12-17 在 Windows 11 的 **TokenWorks 0.3.3（DSH 0.3.0-rc.3，Electron 44.11.5）** 上复测 `dsh-ustc-quota`（当时版本 `3.30.0`）：登录后的真实额度卡片、`snapshot`/`pool/last` 路由与全量单测（201 项）通过。 2026-12-18 在隔离 combo profile（valentines，DSH Desktop 0.3.0-rc.4，21 bundles）实测 `dsh-ustc-quota`（当时版本 `3.30.0`）：真桌面 rc.4 加载、卡片可见，web host 首载 + reload×6 每次 `quota:true`、0 错误/0 定义警告（该 profile 无模型厂商配置，未验证真实额度交互；真实额度交互以 2026-12-17 TokenWorks 0.3.3 记录为准）。
 
 插件没有运行时依赖，Host 使用 Node 24 自带的 `fetch`，Client 只用 React 和主题 token。
 

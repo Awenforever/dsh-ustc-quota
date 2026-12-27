@@ -1,6 +1,6 @@
 {
   "name": "dsh-ustc-quota",
-  "version": "3.35.6",
+  "version": "3.36.0",
   "private": false,
   "type": "module",
   "description": "Live 3h/12h/24h USTC token quota card in the DSH sidebar (works with the USTC TokenWorks distribution). Pairs with dsh-panel-dock to dock this card beside the conversation.",
@@ -26,7 +26,7 @@
   },
   "engines": {
     "node": ">=20.0.0",
-    "dsh": ">=0.2.1-rc.3 <0.2.2-0 || >=0.2.2-rc.1 <0.3.0"
+    "dsh": ">=0.2.1-rc.3 <0.2.2-0 || >=0.2.2-rc.1 <0.3.0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0"
   },
   "exports": {
     ".": "./index.js",
