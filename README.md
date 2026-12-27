@@ -9,6 +9,12 @@
 - 卡片里当前会话用的那把 Key 带 `*`，与模型选择器里选中的 provider 一致。
 - 2.0.0 之前由独立的 `dsh-ustc-provider-manager` 插件承担号池；该插件已归档，功能并入本插件。
 
+## 3.36.1 RESET 代际元数据修复（2026-12-28）
+
+- **来源**：每日 Key 切换路径审计 2026-12-28 LOG-01：5 条 `stream/reset` 的 `previousInstanceId` 都是模块导入时未落盘的随机 ID，从未在日志出现；`closedInflight` 全为 `{}`，漏记上一实例实际未闭合的 1 条流。
+- **修复**：用进程级 `globalThis[Symbol.for('dsh-ustc-quota.log-instance.v1')]` 发布当前已注册 `instanceId` 与 `inFlightStreams` 快照闭包；HMR/同进程模块重载时在新 `apply` 读取真实前驱与未闭计数（已知零写 `{}`）。无共享状态（完整进程重启或从旧版本升级）时，`previousInstanceId` 回退读 switch 日志最后一条带 `instanceId` 的事件，`closedInflight` 写 `null` 表示未知，不再伪造 `{}`。
+- **回归**：`test/audit-log.test.js` 更新首次 apply 断言（`previousInstanceId:null`, `closedInflight:null`）并新增跨模块重载/进程重启模拟用例；本地与 valentines 全量 **253/253 pass**；valentines DSH 0.4.0-rc.1 隔离 host 安装 3.36.1 后 `/snapshot` HTTP 200（`pluginVersion:"3.36.1"`），首条 reset 的 `previousInstanceId` 正确指向日志中上一 3.36.0 实例、`closedInflight:null`。
+
 ## 3.36.0 DSH 0.4.0-rc.1 适配（2026-12-27）
 
 - **变更**：`engines.dsh` 扩为 `>=0.2.1-rc.3 <0.2.2-0 || >=0.2.2-rc.1 <0.3.0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0`，纳入 DSH 0.4.0-rc.1（不声称更早的 0.4 alpha 或 0.5）。其余代码无需改动（0.4.0-rc.1 的 `agent/pre-step` / `agent/inbox/claimed` payload 仍含 agent/turn/step；插件不使用 workflow/Ralph、PTC scoped-repl、timer 等已变更接口）。

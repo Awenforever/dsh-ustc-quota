@@ -69,7 +69,10 @@ test('audit log durability: oversized switch log rotates with no silent overwrit
 test('LOG-01: plugin instance reset logs a stream/reset epoch closing prior in-flight streams', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-audit-reset-'))
   const prevHome = process.env.DSH_HOME; const prevCtx = process.env.NODE_TEST_CONTEXT
+  const stateKey = Symbol.for('dsh-ustc-quota.log-instance.v1')
+  const prevState = globalThis[stateKey]
   try {
+    delete globalThis[stateKey]
     process.env.DSH_HOME = dir; delete process.env.NODE_TEST_CONTEXT
     const instanceId = beginLogInstance('unit-test')
     assert.ok(typeof instanceId === 'string' && instanceId.length > 0)
@@ -78,12 +81,52 @@ test('LOG-01: plugin instance reset logs a stream/reset epoch closing prior in-f
     const reset = lines.find((r) => r.type === 'stream' && r.phase === 'reset')
     assert.ok(reset, 'reset event logged')
     assert.equal(reset.instanceId, instanceId)
+    assert.equal(reset.previousInstanceId, null, 'fresh process has no known previous instance')
     assert.equal(reset.reason, 'unit-test')
-    assert.ok(reset.closedInflight && typeof reset.closedInflight === 'object')
+    assert.equal(reset.closedInflight, null, 'unknown prior counts must be null, not a fake empty object')
     assert.equal(reset.logSchema, 2)
   } finally {
     if (prevHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevHome
     if (prevCtx === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = prevCtx
+    if (prevState === undefined) delete globalThis[stateKey]; else globalThis[stateKey] = prevState
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('LOG-01: reset metadata chains across module reload and marks unknown counts null', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-audit-reload-'))
+  const prevHome = process.env.DSH_HOME; const prevCtx = process.env.NODE_TEST_CONTEXT
+  const stateKey = Symbol.for('dsh-ustc-quota.log-instance.v1')
+  const prevState = globalThis[stateKey]
+  try {
+    delete globalThis[stateKey]
+    process.env.DSH_HOME = dir; delete process.env.NODE_TEST_CONTEXT
+    const stamp = Date.now()
+    const modA = await import('../index.js?log-instance=a-' + stamp)
+    const idA = modA.beginLogInstance('first')
+    const published = globalThis[stateKey]
+    assert.ok(published && published.instanceId === idA, 'apply publishes its live instance id')
+    assert.deepEqual(published.snapshotInflight(), {}, 'a fresh instance has known zero open streams')
+    published.snapshotInflight = () => ({ 'ustc-wjh': 2 })
+    const modB = await import('../index.js?log-instance=b-' + stamp)
+    const idB = modB.beginLogInstance('reload')
+    delete globalThis[stateKey]
+    const modC = await import('../index.js?log-instance=c-' + stamp)
+    const idC = modC.beginLogInstance('unknown')
+    assert.ok(idA !== idB && idB !== idC)
+    const file = join(dir, 'dsh-ustc-quota.switches.jsonl')
+    const resets = readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((r) => r.type === 'stream' && r.phase === 'reset')
+    assert.equal(resets.length, 3)
+    assert.equal(resets[0].instanceId, idA)
+    assert.equal(resets[1].previousInstanceId, idA)
+    assert.deepEqual(resets[1].closedInflight, { 'ustc-wjh': 2 }, 'same-process reload sees the prior live counts')
+    assert.equal(resets[2].instanceId, idC)
+    assert.equal(resets[2].previousInstanceId, idB, 'without shared state the log still links the previous id')
+    assert.equal(resets[2].closedInflight, null, 'open counts are unknown after a full process restart')
+  } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevHome
+    if (prevCtx === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = prevCtx
+    if (prevState === undefined) delete globalThis[stateKey]; else globalThis[stateKey] = prevState
     rmSync(dir, { recursive: true, force: true })
   }
 })

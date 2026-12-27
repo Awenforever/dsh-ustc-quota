@@ -1280,19 +1280,63 @@ const inFlightStreams = new Map()
 const streamStarts = new Map()
 let currentInstanceId = randomUUID()
 const sessionTurn = new Map()
+const LOG_INSTANCE_STATE_KEY = Symbol.for('dsh-ustc-quota.log-instance.v1')
+function snapshotInFlightStreams() {
+  const out = {}
+  for (const [provider, count] of inFlightStreams.entries()) {
+    if (typeof count === 'number' && count > 0) out[provider] = count
+  }
+  return out
+}
+function previousInstanceFromLog() {
+  try {
+    const text = readFileSync(switchLogFilePath(), 'utf8')
+    const lines = text.split(/\r?\n/)
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      const line = lines[i].trim()
+      if (!line) continue
+      try {
+        const record = JSON.parse(line)
+        if (record && typeof record.instanceId === 'string' && record.instanceId) return record.instanceId
+      } catch { /* skip a torn or unrelated line */ }
+    }
+  } catch { /* no prior log yet */ }
+  return null
+}
+function previousLogInstanceState() {
+  let state = null
+  try { state = globalThis[LOG_INSTANCE_STATE_KEY] || null } catch { /* unavailable global */ }
+  if (state && typeof state === 'object' && typeof state.instanceId === 'string') {
+    let closedInflight = null
+    if (typeof state.snapshotInflight === 'function') {
+      try {
+        const snapshot = state.snapshotInflight()
+        if (snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot)) closedInflight = snapshot
+      } catch { /* unknown prior counts */ }
+    }
+    return { previousInstanceId: state.instanceId, closedInflight }
+  }
+  // Same-process module state is unavailable (for example after a full host restart or an
+  // upgrade from a build that did not publish the registry). The log still names the last
+  // instance, but its open-stream counts are genuinely unknown: say null, never a fake {}.
+  return { previousInstanceId: previousInstanceFromLog(), closedInflight: null }
+}
 /** Start a new logged plugin instance: synthesize a stream/reset closing any previous instance's open streams and log the epoch. */
 export function beginLogInstance(reason = 'plugin-apply') {
-  const previousInstanceId = currentInstanceId
-  const prior = Object.fromEntries([...inFlightStreams.entries()].filter(([, n]) => typeof n === 'number' && n > 0))
+  const { previousInstanceId, closedInflight } = previousLogInstanceState()
   inFlightStreams.clear(); streamStarts.clear(); sessionTurn.clear()
   lastMileGate = null; lastMileGateQueue.length = 0; lastMileLeases.clear()
   currentInstanceId = randomUUID()
+  try {
+    const state = { instanceId: currentInstanceId, snapshotInflight: snapshotInFlightStreams }
+    Object.defineProperty(globalThis, LOG_INSTANCE_STATE_KEY, { value: state, writable: true, configurable: true, enumerable: false })
+  } catch { /* logging epoch still works without the shared registry */ }
   const at = Date.now()
   try {
     appendSwitchLog({
       type: 'stream', phase: 'reset', at, iso: new Date(at).toISOString(), logSchema: 2,
       pluginVersion: PLUGIN_VERSION, instanceId: currentInstanceId, previousInstanceId, reason,
-      closedInflight: prior, sessionId: null, provider: null, inflight: null, gate: null,
+      closedInflight, sessionId: null, provider: null, inflight: null, gate: null,
     })
   } catch { /* logging must never break activation */ }
   return currentInstanceId
@@ -1860,7 +1904,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.36.0';
+const PLUGIN_VERSION = '3.36.1';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
