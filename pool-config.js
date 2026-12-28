@@ -11,6 +11,32 @@ export const PROVIDER = 'ustc-lb'
 /** Gateway every pool key talks to; a key may override it explicitly. */
 export const DEFAULT_BASE_URL = 'https://api.llm.ustc.edu.cn'
 
+/** Model channel family: a trailing `-<number>` names another channel of the same model. */
+export function modelChannelBase(id) {
+  return typeof id === 'string' ? id.replace(/-[0-9]+$/, '') : ''
+}
+
+/** Ordered channels for one requested model: requested first, base next, numbered siblings ascending. */
+export function modelChannelOrder(ids, requested) {
+  if (typeof requested !== 'string' || requested === '') return []
+  const list = [...new Set((Array.isArray(ids) ? ids : []).filter((id) => typeof id === 'string' && id !== ''))]
+  if (!list.includes(requested)) return [requested]
+  const base = modelChannelBase(requested)
+  const family = list.filter((id) => modelChannelBase(id) === base)
+  if (family.length < 2) return [requested]
+  const suffix = (id) => {
+    const match = /-([0-9]+)$/.exec(id)
+    return match === null ? -1 : Number(match[1])
+  }
+  return family.sort((a, b) => {
+    if (a === requested) return -1
+    if (b === requested) return 1
+    if (a === base) return -1
+    if (b === base) return 1
+    return suffix(a) - suffix(b) || a.localeCompare(b)
+  })
+}
+
 export const CATALOG = [
   {
     id: 'deepseek-v4-flash-ascend',
@@ -106,6 +132,25 @@ export function desiredProviderRow(existing, action) {
   }
   for (const model of CATALOG) {
     if (!declaredById.has(model.id)) declaredById.set(model.id, { id: model.id, name: model.name })
+  }
+  // Discovered gateway models (for example deepseek-flash-3) must be declared too, or DSH
+  // refuses to select them as fallback channels. Inherit metadata from the base channel.
+  for (const rawId of Array.isArray(action.models) ? action.models : []) {
+    if (typeof rawId !== 'string') continue
+    const id = rawId.trim()
+    if (id === '' || declaredById.has(id)) continue
+    const baseId = modelChannelBase(id)
+    const template = declaredById.get(baseId)
+      || CATALOG.find((entry) => entry && entry.id === id)
+      || CATALOG.find((entry) => entry && entry.id === baseId)
+      || null
+    if (template !== null) {
+      const copy = { ...template, id, name: id }
+      delete copy.description
+      declaredById.set(id, copy)
+    } else {
+      declaredById.set(id, { id, name: id })
+    }
   }
   const declared = declaredById.size > 0
     ? [...declaredById.values()]

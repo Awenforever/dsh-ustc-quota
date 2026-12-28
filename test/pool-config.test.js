@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { desiredProviderRow, normalizeLabel, refFor, syncKeyRow, keysFromConfig, PI_AI_PLUGIN, POOL_REF_PREFIX, PROVIDER } from '../pool-config.js'
+import { desiredProviderRow, modelChannelBase, modelChannelOrder, normalizeLabel, refFor, syncKeyRow, keysFromConfig, PI_AI_PLUGIN, POOL_REF_PREFIX, PROVIDER } from '../pool-config.js'
 
 function editorFor(rows) {
   return {
@@ -66,4 +66,29 @@ test('the configured key list is normalized, deduped and never adopts reserved i
   assert.equal(keys[0].credential, POOL_REF_PREFIX + 'WMW_API_KEY')
   assert.equal(keys[1].label, '王 某某')
   assert.ok(keys[1].credential.startsWith(POOL_REF_PREFIX))
+})
+
+test('model channels group by a trailing -<number> suffix and keep the requested model first', () => {
+  assert.equal(modelChannelBase('deepseek-flash-3'), 'deepseek-flash')
+  assert.equal(modelChannelBase('qwen3.8-flash-next-2'), 'qwen3.8-flash-next')
+  assert.equal(modelChannelBase('deepseek-v4-flash-ascend1'), 'deepseek-v4-flash-ascend1', 'a bare digit without a hyphen is not a channel marker')
+  const flash = ['deepseek-flash-2', 'deepseek-flash', 'deepseek-flash-3']
+  assert.deepEqual(modelChannelOrder(flash, 'deepseek-flash'), ['deepseek-flash', 'deepseek-flash-2', 'deepseek-flash-3'])
+  assert.deepEqual(modelChannelOrder(flash, 'deepseek-flash-3'), ['deepseek-flash-3', 'deepseek-flash', 'deepseek-flash-2'])
+  assert.deepEqual(modelChannelOrder(['qwen3.8-flash-next', 'qwen3.8-flash-next-2', 'qwen3.8-chat'], 'qwen3.8-flash-next'), ['qwen3.8-flash-next', 'qwen3.8-flash-next-2'])
+  assert.deepEqual(modelChannelOrder(['smart/default'], 'smart/default'), ['smart/default'])
+})
+
+test('provider row sync merges discovered gateway models with inherited metadata', () => {
+  const ref = POOL_REF_PREFIX + 'WMW_API_KEY'
+  const existing = { apiKeyEnv: ref, models: [{ id: 'deepseek-flash', name: 'deepseek-flash', contextWindow: 1000000, maxTokens: 8192 }] }
+  const out = desiredProviderRow(existing, { id: 'wmw', ref, models: ['deepseek-flash-3', 'qwen3.8-flash-next-2'] })
+  const byId = Object.fromEntries(out.row.models.map((m) => [m.id, m]))
+  assert.ok(byId['deepseek-flash'], 'existing models survive')
+  assert.ok(byId['deepseek-flash-3'], 'discovered sibling is declared')
+  assert.equal(byId['deepseek-flash-3'].name, 'deepseek-flash-3')
+  assert.equal(byId['deepseek-flash-3'].contextWindow, 1000000, 'metadata inherited from the base channel row')
+  assert.equal(byId['deepseek-flash-3'].maxTokens, 8192)
+  assert.ok(byId['qwen3.8-flash-next-2'], 'other discovered families are declared too')
+  assert.ok(typeof byId['qwen3.8-flash-next-2'].contextWindow === 'number')
 })

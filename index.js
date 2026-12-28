@@ -21,11 +21,12 @@ import {
   pickEffectiveConfig,
   mergeQuota,
   normalizeConfig,
+  siteBaseURL,
 } from './quota.js';
 import { UpdateService } from './update.js';
 import { fileURLToPath } from 'node:url';
 import { dirname, join, resolve } from 'node:path';
-import { keysFromConfig, removeProviderRow, syncKeyRow } from './pool-config.js';
+import { keysFromConfig, modelChannelOrder, removeProviderRow, syncKeyRow } from './pool-config.js';
 import { readKeys as readStoredKeys, readOwnedProviders, readRemovedIds, writeOwnedProviders } from './pool-store.js';
 import { persistKeys, registerPoolApi } from './pool-api.js';
 import { profileDirFor, retireManager } from './retire.js';
@@ -930,6 +931,27 @@ export function upstreamStatusOf(failure) {
   const text = typeof failure === 'string' ? failure : String((failure && failure.message) || '')
   const match = /\b(4\d{2}|5\d{2})\b\s*:/.exec(text) || /"code"\s*:\s*"?(4\d{2}|5\d{2})"?/.exec(text)
   return match === null ? null : Number(match[1])
+}
+
+/** How long one key+model channel stays demoted after a channel-specific failure. */
+export const CHANNEL_FAILURE_TTL_MS = 60_000
+
+/** Whether a stream failure is a channel/transport failure that another model channel can rescue. */
+export function isChannelFallbackError(failure, modelId = '') {
+  const text = typeof failure === 'string'
+    ? failure
+    : String(failure && failure.message ? failure.message : failure || '')
+  if (text === '') return false
+  const status = upstreamStatusOf(failure)
+  if (status === 422 || status === 429) return false
+  if (/\bExceededBudget\b|budget_exceeded/i.test(text)) return false
+  if (/APIConnectionError|APITimeoutError|TransferEncodingError|Not enough data to satisfy transfer length header|Response payload is not completed|upstream connect error|connection reset|connection refused|socket hang up|fetch failed|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|premature close|peer closed connection|incomplete chunked read/i.test(text)) return true
+  const mentionsModel = (typeof modelId === 'string' && modelId !== '' && text.includes(modelId))
+    || /model group\s+['"`]?[^'"`\s]+/i.test(text)
+  if (mentionsModel && (status === null || status === 400 || status === 401 || status === 403 || status === 404)) return true
+  if (status === 404) return true
+  if (status !== null && status >= 500) return true
+  return false
 }
 
 /** Whether a failure message is a request-rate rejection. */
@@ -1904,7 +1926,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.36.2';
+const PLUGIN_VERSION = '3.37.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -2411,6 +2433,125 @@ const streamRetryDepth = new WeakMap()
     }
   }
 
+  // 3.37.0 model channel pool: within one key, deepseek-flash / deepseek-flash-2 /
+  // deepseek-flash-3 are channels of the same model. Keep per-instance health per provider+model,
+  // retry pre-content channel/transport failures on the next channel of the same key, and stay
+  // inside the existing key-level quota/rate-limit path for 422/429.
+  const channelFailures = new Map()
+  const channelHealthKey = (provider, model) => provider + '|' + model
+  const logChannelFallback = (phase, provider, sessionId, detail) => {
+    try {
+      const at = Date.now()
+      appendSwitchLog({
+        type: 'channel-fallback', phase, logSchema: 2, pluginVersion: PLUGIN_VERSION,
+        instanceId: currentInstanceId, at, iso: new Date(at).toISOString(),
+        provider, sessionId: typeof sessionId === 'string' ? sessionId : null,
+        turn: typeof sessionId === 'string' ? (sessionTurn.get(sessionId) ?? null) : null,
+        ...detail,
+      })
+    } catch { /* telemetry only */ }
+  }
+  const noteChannelFailure = (provider, model, message) => {
+    const at = Date.now()
+    channelFailures.set(channelHealthKey(provider, model), {
+      until: at + CHANNEL_FAILURE_TTL_MS,
+      at,
+      error: safeLogText(message).slice(0, 180),
+    })
+    if (channelFailures.size > 128) {
+      for (const [key, value] of channelFailures) {
+        if (value && value.until <= at) channelFailures.delete(key)
+      }
+    }
+  }
+  const channelHealthy = (provider, model, now = Date.now()) => {
+    const key = channelHealthKey(provider, model)
+    const entry = channelFailures.get(key)
+    if (entry === undefined) return true
+    if (entry.until <= now) { channelFailures.delete(key); return true }
+    return false
+  }
+  const withModelChannelFallback = (provider, sessionId, options, firstChained) => {
+    const requested = options && typeof options.model === 'string' ? options.model : null
+    const declared = providerModelIds(provider)
+    const order = requested === null || declared === null ? [] : modelChannelOrder([...declared], requested)
+    if (order.length < 2) return firstChained
+    return (async function* channelFallbackStream() {
+      const started = Date.now()
+      const initial = order.find((model) => channelHealthy(provider, model, started)) || order[0]
+      const attempted = new Set()
+      let model = initial
+      let generator = firstChained
+      if (model !== requested) {
+        const llm = ctx.get('llm') || ctx.llm || null
+        if (llm && typeof llm.stream === 'function') {
+          const alternate = { ...options, provider, model }
+          reroutedStreamOptions.add(alternate)
+          streamRetryDepth.set(alternate, (streamRetryDepth.get(options) || 0) + 1)
+          generator = llm.stream(alternate)
+        } else {
+          model = requested
+        }
+      }
+      while (true) {
+        attempted.add(model)
+        let sawContent = false
+        let errorChunk = null
+        let thrown = null
+        let failure = null
+        try {
+          for await (const chunk of generator) {
+            const isContent = chunk && (chunk.type === 'text-delta' || chunk.type === 'block-end')
+            if (isContent) sawContent = true
+            const errorFinish = chunk && chunk.type === 'finish' && chunk.reason && chunk.reason.kind === 'error'
+            if (errorFinish) {
+              const message = String((chunk.reason.failure && chunk.reason.failure.message) || chunk.reason.kind)
+              if (isChannelFallbackError(chunk.reason.failure || message, model)) {
+                noteChannelFailure(provider, model, message)
+                if (!sawContent) { errorChunk = chunk; failure = message; break }
+              }
+            }
+            yield chunk
+            if (chunk && chunk.type === 'finish') return
+          }
+        } catch (error) {
+          const message = String((error && error.message) || error || '')
+          if (isChannelFallbackError(error || message, model)) {
+            noteChannelFailure(provider, model, message)
+            if (!sawContent) { thrown = error; failure = message }
+            else throw error
+          } else {
+            throw error
+          }
+        }
+        if (failure === null) {
+          channelFailures.delete(channelHealthKey(provider, model))
+          return
+        }
+        const retryAt = Date.now()
+        const next = order.find((candidate) => !attempted.has(candidate) && channelHealthy(provider, candidate, retryAt))
+        if (next === undefined) {
+          logChannelFallback('exhausted', provider, sessionId, { model, error: safeLogText(failure).slice(0, 220) })
+          if (errorChunk !== null) yield errorChunk
+          else throw thrown
+          return
+        }
+        logChannelFallback('retry', provider, sessionId, { from: model, to: next, error: safeLogText(failure).slice(0, 220) })
+        model = next
+        const llm = ctx.get('llm') || ctx.llm || null
+        if (!llm || typeof llm.stream !== 'function') {
+          if (errorChunk !== null) yield errorChunk
+          else throw thrown
+          return
+        }
+        const alternate = { ...options, provider, model }
+        reroutedStreamOptions.add(alternate)
+        streamRetryDepth.set(alternate, (streamRetryDepth.get(options) || 0) + 1)
+        generator = llm.stream(alternate)
+      }
+    })()
+  }
+
   ctx.on('llm/stream', (options, next) => {
     // Declared in the handler scope on purpose: the generator returned below is created outside
     // the try block, so a `const` declared inside it would be invisible there (ReferenceError).
@@ -2449,7 +2590,12 @@ const streamRetryDepth = new WeakMap()
         }
       }
     } catch { /* reroute is best effort; fall through to the frozen provider */ }
-    const chained = next()
+    let chained = next()
+    try {
+      if (callProvider !== null && chained && typeof chained[Symbol.asyncIterator] === 'function') {
+        chained = withModelChannelFallback(callProvider, callSession, options, chained)
+      }
+    } catch { /* keep raw stream if channel discovery is unavailable */ }
     // The waterfall hands back a stream; watch it for a terminal failure without consuming it.
     try {
       if (chained && typeof chained[Symbol.asyncIterator] === 'function') {
@@ -2667,6 +2813,51 @@ const streamRetryDepth = new WeakMap()
   let rowsSyncedAt = 0
   let rowsSyncing = false
   const ROW_RETRY_MS = 30_000
+  // 3.37.0: the gateway's /v1/models is the source of truth for channel variants such as
+  // deepseek-flash-3. Keep discovery best-effort and cached; provider rows merge what it finds.
+  const MODEL_CATALOG_TTL_MS = 10 * 60_000
+  const MODEL_CATALOG_RETRY_MS = 60_000
+  let upstreamModelIds = []
+  let upstreamModelIdsAt = 0
+  let upstreamModelIdsAttemptAt = 0
+  const discoverUpstreamModelIds = async (force = false) => {
+    if (process.env.NODE_TEST_CONTEXT) return upstreamModelIds
+    const now = Date.now()
+    if (!force && now - upstreamModelIdsAttemptAt < MODEL_CATALOG_RETRY_MS) return upstreamModelIds
+    if (!force && upstreamModelIdsAt !== 0 && now - upstreamModelIdsAt < MODEL_CATALOG_TTL_MS) return upstreamModelIds
+    upstreamModelIdsAttemptAt = now
+    try {
+      const store = ctx.get('credentials')
+      if (!store || typeof store.resolve !== 'function') return upstreamModelIds
+      const rawBase = Array.isArray(settings.baseURLs) && settings.baseURLs.length > 0
+        ? settings.baseURLs[0] : 'https://api.llm.ustc.edu.cn'
+      const base = siteBaseURL(rawBase)
+      if (base === null) return upstreamModelIds
+      const timeout = Number.isFinite(settings.requestTimeoutMs) && settings.requestTimeoutMs > 0
+        ? settings.requestTimeoutMs : 15_000
+      for (const key of keysFromConfig({ keys: ownKeys() })) {
+        if (key.enabled === false) continue
+        let secret = ''
+        try {
+          const resolved = await store.resolve(key.credential)
+          secret = resolved && typeof resolved.value === 'string' ? resolved.value.trim() : ''
+        } catch { secret = '' }
+        if (secret === '') continue
+        try {
+          const body = await fetchJson(buildEndpoint(base, 'v1/models'), secret, timeout)
+          const ids = Array.isArray(body && body.data)
+            ? body.data.map((item) => (item && typeof item.id === 'string' ? item.id.trim() : '')).filter((id) => id !== '')
+            : []
+          if (ids.length > 0) {
+            upstreamModelIds = [...new Set(ids)]
+            upstreamModelIdsAt = Date.now()
+            return upstreamModelIds
+          }
+        } catch { /* try the next key; discovery is optional */ }
+      }
+    } catch { /* discovery must never break row sync */ }
+    return upstreamModelIds
+  }
   /**
    * Adopt the USTC provider rows a profile already has.
    *
@@ -2726,16 +2917,23 @@ const streamRetryDepth = new WeakMap()
 
   const ensureRows = async (force = false) => {
     if (rowsSyncing) return
-    if (force !== true && rowsSyncedAt !== 0 && Date.now() - rowsSyncedAt < ROW_RETRY_MS) return
+    const nowRows = Date.now()
+    const catalogDue = force === true || (upstreamModelIdsAt === 0
+      ? nowRows - upstreamModelIdsAttemptAt >= MODEL_CATALOG_RETRY_MS
+      : nowRows - upstreamModelIdsAt >= MODEL_CATALOG_TTL_MS)
+    if (force !== true && rowsSyncedAt !== 0 && nowRows - rowsSyncedAt < ROW_RETRY_MS && !catalogDue) return
     rowsSyncing = true
     const startedAt = keyGeneration
     try { await autoAdoptRows() } catch { /* adoption is best effort */ }
+    if (catalogDue || upstreamModelIds.length === 0) {
+      try { await discoverUpstreamModelIds(catalogDue) } catch { /* kept previous catalog */ }
+    }
     let allOk = true
     try {
       for (const key of keysFromConfig({ keys: ownKeys() })) {
         let result
         try {
-          result = await syncKeyRow(ctx, { id: key.id, label: key.label, ref: key.credential })
+          result = await syncKeyRow(ctx, { id: key.id, label: key.label, ref: key.credential, models: upstreamModelIds })
         } catch (error) {
           result = { ok: false, reason: String(error && (error.message || error)).slice(0, 120) }
         }

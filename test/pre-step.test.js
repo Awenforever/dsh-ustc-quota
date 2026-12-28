@@ -27,11 +27,16 @@ async function mount(t, options = {}) {
 
   const keys = options.keys || []
   const ratios = options.ratios || {}
-  const providers = Object.fromEntries(keys.map((k) => ['ustc-' + k.id, {
-    apiKeyEnv: k.credential,
-    baseURL: 'https://api.llm.ustc.edu.cn/',
-    models: [{ id: 'deepseek-flash' }],
-  }]))
+  const providers = Object.fromEntries(keys.map((k) => {
+    const rawModels = Array.isArray(k.models) ? k.models : options.models
+    const models = (Array.isArray(rawModels) ? rawModels : ['deepseek-flash'])
+      .map((id) => (typeof id === 'string' ? { id } : id))
+    return ['ustc-' + k.id, {
+      apiKeyEnv: k.credential,
+      baseURL: 'https://api.llm.ustc.edu.cn/',
+      models,
+    }]
+  }))
 
   const hooks = new Map()
   const routes = new Map()
@@ -95,7 +100,7 @@ async function mount(t, options = {}) {
   mod.apply(ctx, { ...(options.config || {}), keys })
   // The snapshot is filled by an effect-driven refresh; give it a tick before the hook runs.
   await sleep(40)
-  return { hooks, routes, fetchCounts, home }
+  return { hooks, routes, fetchCounts, home, providers }
 }
 
 const j = (routes, path) => new Promise((resolve) => {
@@ -974,6 +979,132 @@ test('LOG-02: external provider changes are logged as provider-change events, no
     assert.equal(inboxEvent.from, 'ustc-a')
     assert.equal(inboxEvent.to, 'ustc-b')
     assert.equal(lines.filter((r) => r.type === 'switch').length, 0, 'external observations are not policy switches')
+  } finally {
+    if (prev === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = prev
+  }
+})
+
+test('3.37.0 channel pool: APIConnectionError falls back to a sibling model on the same key', async (t) => {
+  const keys = [{ id: 'm1', credential: 'USTC_POOL_M1_API_KEY', models: ['deepseek-flash', 'deepseek-flash-2', 'deepseek-flash-3'] }]
+  const errorMessage = "litellm.APIConnectionError: APIConnectionError: OpenAIException - Response payload is not completed: <TransferEncodingError: 400, message='Not enough data to satisfy transfer length header.'> INVALID_REQUEST"
+  const calls = []
+  const errorGen = () => (async function* () { yield { type: 'finish', reason: { kind: 'error', failure: { message: errorMessage } } } })()
+  const okGen = () => (async function* () { yield { type: 'text-delta', text: 'ok' }; yield { type: 'finish', reason: { kind: 'stop' } } })()
+  const llm = { stream: (opts) => { calls.push({ provider: opts.provider, model: opts.model }); return opts.model === 'deepseek-flash-2' ? okGen() : errorGen() } }
+  const { hooks, home } = await mount(t, { keys, ratios: { USTC_POOL_M1_API_KEY: 0.1 }, llm })
+  const hook = (hooks.get('llm/stream') || [])[0]
+  assert.ok(hook, 'llm/stream hook exists')
+  const prev = process.env.NODE_TEST_CONTEXT
+  delete process.env.NODE_TEST_CONTEXT
+  try {
+    const events = []
+    for await (const chunk of hook({ sessionId: 'session-channel-1', provider: 'ustc-m1', model: 'deepseek-flash' }, errorGen)) {
+      events.push(chunk.type === 'finish' ? 'finish:' + chunk.reason.kind : chunk.type)
+    }
+    assert.deepEqual(events, ['text-delta', 'finish:stop'])
+    assert.equal(calls.length, 1, 'one fallback request')
+    assert.equal(calls[0].provider, 'ustc-m1', 'fallback stays on the same key')
+    assert.equal(calls[0].model, 'deepseek-flash-2')
+    const lines = readFileSync(join(home, 'dsh-ustc-quota.switches.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    const fallback = lines.filter((r) => r.type === 'channel-fallback')
+    assert.equal(fallback.length, 1)
+    assert.equal(fallback[0].phase, 'retry')
+    assert.equal(fallback[0].from, 'deepseek-flash')
+    assert.equal(fallback[0].to, 'deepseek-flash-2')
+    assert.equal(fallback[0].provider, 'ustc-m1')
+    assert.equal(fallback[0].sessionId, 'session-channel-1')
+    assert.match(fallback[0].error, /APIConnectionError/)
+    assert.ok(typeof fallback[0].instanceId === 'string' && fallback[0].instanceId.length > 0)
+
+    const second = []
+    for await (const chunk of hook({ sessionId: 'session-channel-1', provider: 'ustc-m1', model: 'deepseek-flash' }, errorGen)) {
+      second.push(chunk.type === 'finish' ? 'finish:' + chunk.reason.kind : chunk.type)
+    }
+    assert.deepEqual(second, ['text-delta', 'finish:stop'])
+    assert.equal(calls.length, 2)
+    assert.equal(calls[1].model, 'deepseek-flash-2', 'a failed channel is skipped before dispatch during cooldown')
+  } finally {
+    if (prev === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = prev
+  }
+})
+
+test('3.37.0 channel pool: tries every sibling once then surfaces the original failure', async (t) => {
+  const keys = [{ id: 'm1', credential: 'USTC_POOL_M1_API_KEY', models: ['deepseek-flash', 'deepseek-flash-2', 'deepseek-flash-3'] }]
+  const errorMessage = 'litellm.APIConnectionError: APIConnectionError: OpenAIException - Response payload is not completed'
+  const calls = []
+  const errorGen = () => (async function* () { yield { type: 'finish', reason: { kind: 'error', failure: { message: errorMessage } } } })()
+  const llm = { stream: (opts) => { calls.push(opts.model); return errorGen() } }
+  const { hooks, home } = await mount(t, { keys, ratios: { USTC_POOL_M1_API_KEY: 0.1 }, llm })
+  const hook = (hooks.get('llm/stream') || [])[0]
+  const prev = process.env.NODE_TEST_CONTEXT
+  delete process.env.NODE_TEST_CONTEXT
+  try {
+    const chunks = []
+    for await (const chunk of hook({ sessionId: 'session-channel-exhaust', provider: 'ustc-m1', model: 'deepseek-flash' }, errorGen)) chunks.push(chunk)
+    assert.equal(chunks.length, 1)
+    assert.equal(chunks[0].type, 'finish')
+    assert.equal(chunks[0].reason.kind, 'error')
+    assert.deepEqual(calls, ['deepseek-flash-2', 'deepseek-flash-3'], 'every other sibling is tried once')
+    const lines = readFileSync(join(home, 'dsh-ustc-quota.switches.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    const fb = lines.filter((r) => r.type === 'channel-fallback')
+    assert.equal(fb.filter((r) => r.phase === 'retry').length, 2)
+    assert.equal(fb.filter((r) => r.phase === 'exhausted').length, 1)
+    assert.equal(fb[fb.length - 1].model, 'deepseek-flash-3')
+    assert.equal(lines.filter((r) => r.type === 'switch').length, 0, 'channel fallback is not a key switch')
+  } finally {
+    if (prev === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = prev
+  }
+})
+
+test('3.37.0 channel classifier keeps quota/rate errors key-level and catches transport/model-group failures', async () => {
+  const { isChannelFallbackError } = await import('../index.js')
+  assert.equal(isChannelFallbackError("litellm.AuthenticationError: AuthenticationError: OpenAIException - Unauthorized\n\nLiteLLM: model group 'deepseek-flash-3' failed", 'deepseek-flash-3'), true)
+  assert.equal(isChannelFallbackError("<TransferEncodingError: 400, message='Not enough data to satisfy transfer length header.'>", 'deepseek-flash'), true)
+  assert.equal(isChannelFallbackError('422: {"message":"ExceededBudget: Key over 3h budget.","code":"422"}', 'deepseek-flash'), false)
+  assert.equal(isChannelFallbackError('429: rate limit exceeded', 'deepseek-flash'), false)
+  assert.equal(isChannelFallbackError('400: invalid messages field', 'deepseek-flash'), false)
+})
+
+test('3.37.0 model discovery merges /v1/models ids into provider rows', async (t) => {
+  const fetched = []
+  const fetchImpl = async (url, init) => {
+    const href = String(url)
+    fetched.push(href)
+    if (href.endsWith('/v1/models')) {
+      return new Response(JSON.stringify({ data: [
+        { id: 'deepseek-flash' }, { id: 'deepseek-flash-2' }, { id: 'deepseek-flash-3' },
+        { id: 'qwen3.8-flash-next' }, { id: 'qwen3.8-flash-next-2' },
+      ] }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    return new Response(JSON.stringify({ info: { spend: 10, max_budget: 100, budget_duration: '3h', budget_reset_at: new Date(Date.now() + 3600_000).toISOString() } }), { status: 200, headers: { 'content-type': 'application/json' } })
+  }
+  const { routes, providers } = await mount(t, {
+    keys: [{ id: 'a', credential: 'USTC_POOL_A_API_KEY' }],
+    ratios: { USTC_POOL_A_API_KEY: 0.1 }, fetchImpl,
+  })
+  const sync = routes.get('/plugins/dsh-ustc-quota/pool/sync')
+  assert.ok(sync, 'pool sync route exists')
+  const prev = process.env.NODE_TEST_CONTEXT
+  delete process.env.NODE_TEST_CONTEXT
+  try {
+    const reply = await new Promise((resolve) => {
+      const response = {
+        statusCode: 200, headersSent: false, writableEnded: false, destroyed: false,
+        writeHead(code) { this.statusCode = code; return this },
+        end(body) { this.writableEnded = true; resolve({ status: this.statusCode, body: body ? String(body) : '' }) },
+        on() {},
+      }
+      sync.handler({
+        method: 'POST', url: '/plugins/dsh-ustc-quota/pool/sync',
+        headers: { host: '127.0.0.1:1', 'content-type': 'application/json', origin: 'http://127.0.0.1:1' },
+        socket: { remoteAddress: '127.0.0.1' }, on() {},
+      }, response)
+    })
+    assert.equal(reply.status, 200, reply.body)
+    assert.ok(fetched.some((url) => url.includes('/v1/models')), 'model discovery hit /v1/models')
+    const ids = providers['ustc-a'].models.map((m) => m.id)
+    assert.ok(ids.includes('deepseek-flash-3'), 'discovered flash sibling is declared: ' + JSON.stringify(ids))
+    assert.ok(ids.includes('qwen3.8-flash-next-2'), 'discovered qwen sibling is declared: ' + JSON.stringify(ids))
   } finally {
     if (prev === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = prev
   }

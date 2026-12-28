@@ -9,6 +9,16 @@
 - 卡片里当前会话用的那把 Key 带 `*`，与模型选择器里选中的 provider 一致。
 - 2.0.0 之前由独立的 `dsh-ustc-provider-manager` 插件承担号池；该插件已归档，功能并入本插件。
 
+## 3.37.0 Key 内模型通道池与自动 fallback（2026-12-29）
+
+- **来源**：用户报告 USTC 偶发 `litellm.APIConnectionError: ... Response payload is not completed: <TransferEncodingError: 400, message='Not enough data to satisfy transfer length header.'> INVALID_REQUEST`，并要求在 Key 池之上增加「同一 Key 内模型通道池」的自动 fallback；通道名规则按尾部 `-<数字>` 自动归类。
+- **调研事实（2026-12-29）**：USTC `/v1/models` 当前列出 12 个模型：`deepseek-flash`、`deepseek-flash-2`、`deepseek-flash-3`、`qwen3.8-flash-next`、`qwen3.8-flash-next-2`、`qwen-flash`、`glm-5.3-flash`、`unlimited-ocr`、`decision`、`smart/reasoning`、`smart/default`、`qwen-image-2.1`。按尾部 `-<数字>` 可自动得到 `deepseek-flash` 三通道与 `qwen3.8-flash-next` 两通道；`deepseek-v4-flash-ascend1` 无连字符，不归组。对 5 把 Key 做极小请求（非流式与流式）：`deepseek-flash` 与 `deepseek-flash-2` 均 200 且流式完整 `[DONE]`；`deepseek-flash-3` 对 5 把 Key 均返回 401 `AuthenticationError ... model group 'deepseek-flash-3' failed`（与用户观察的「flash 与 flash-3 可用」当前不一致，故实现不硬编码可用通道，按实时健康/故障切换处理，待上游开放后自动生效）。
+- **实现**：
+  1. `pool-config.js` 新增 `modelChannelBase` / `modelChannelOrder`：按尾部 `-<数字>` 自动归组，顺序为请求模型 → 基准模型 → 数字后缀升序；`desiredProviderRow` 合并网关发现的模型 id 并从基通道继承 contextWindow/maxTokens/reasoningEfforts/input 等元数据。
+  2. `index.js` 在行同步时用第一把可解析 Key 查询网关 `/v1/models`（缓存 10 分钟、失败 60 秒重试、单测环境跳过），把新发现的通道 id 合并进每个 Key 的 provider 行 `models`（如 `deepseek-flash-3`、`qwen3.8-flash-next-2`）。
+  3. `llm/stream` 新增同 Key 通道 fallback：每个 provider+model 维护 60s 通道冷却；请求前若主通道在冷却中则直接选下一个健康通道；在未输出任何正文前遇到通道/连接类错误（`APIConnectionError`/`TransferEncodingError`/`Response payload is not completed` 等传输错误、含 model group/模型名的 401/403/404、5xx 等）按顺序尝试同 Key 其他通道，每个通道一次，全部失败才把原错误交给宿主；422/429 保持原有 Key 级 quota/rate-limit 重试，不混入通道 fallback。通道切换写入 `type:"channel-fallback"`（phase `retry`/`exhausted`，含 provider/from/to/sessionId/error/instanceId；不是 `type:"switch"`，不计策略切换）。
+- **验证**：本地与 valentines 全量 **260/260 pass**（新增 channel fallback 成功/全失败、classifier 422/429 与传输/模型组错误区分、`/v1/models` 发现入库、通道分组与 provider 行合并测试）；valentines DSH 0.4.0-rc.1 隔离 host 安装 3.37.0 后 `/snapshot` HTTP 200（`pluginVersion:"3.37.0"`），reset 正确链接上一 3.36.2 实例。真实 USTC Key 集成探测：请求当前 401 的 `deepseek-flash-3` 被自动同 Key 回退到 `deepseek-flash` 并成功 `finish:stop`，日志写出 `channel-fallback retry`（from `deepseek-flash-3` to `deepseek-flash`，错误摘录为 model group AuthenticationError）。
+
 ## 3.36.2 LOG-02 外部 provider 变更观测事件（2026-12-29）
 
 - **来源**：每日 Key 切换路径审计 2026-12-29 LOG-02：某会话 provider 从 flh 变为 lja 期间 switch=0，属插件外（手动/宿主/亲和丢失）变更；审计只看 switch 会误判起点。上期 LOG-01 reset 修复已在该审计实证通过。
