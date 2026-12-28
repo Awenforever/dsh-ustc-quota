@@ -1904,7 +1904,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.36.1';
+const PLUGIN_VERSION = '3.36.2';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -2102,6 +2102,44 @@ export function apply(ctx, config) {
         })
       } catch { /* logging must never break selection */ }
     }
+  }
+  // LOG-02: provider selection can move outside the pool (user picker, host restore/default, lost
+  // affinity). Detect it when start hooks next observe a pool provider different from the stored
+  // affinity and write a separate audit event. This is observation only: moveCounts, the policy
+  // switch ring and all routing decisions stay untouched.
+  const observeExternalProvider = (sessionId, provider, meta = {}) => {
+    try {
+      if (typeof sessionId !== 'string' || sessionId === '') return
+      if (typeof provider !== 'string' || !provider.startsWith('ustc-') || provider === PROVIDER) return
+      const previous = poolSticky.get(sessionId)
+      if (typeof previous !== 'string' || previous === provider || !previous.startsWith('ustc-') || previous === PROVIDER) return
+      setSticky(sessionId, provider)
+      const at = Date.now()
+      let recorded = null
+      try {
+        recorded = meta.agent && meta.agent.model && typeof meta.agent.model.recordedSelection === 'function'
+          ? meta.agent.model.recordedSelection() : null
+      } catch { /* context only */ }
+      let defaultProvider = null
+      try {
+        const defaults = ctx.get('agentDefaultModel')
+        const chosen = defaults && typeof defaults.currentSelection === 'function' ? defaults.currentSelection() : null
+        if (chosen && typeof chosen.provider === 'string') defaultProvider = chosen.provider
+      } catch { /* context only */ }
+      const snapshotKeys = poolSnapshot !== null && Array.isArray(poolSnapshot.keys) ? poolSnapshot.keys : []
+      const turn = typeof meta.turn === 'number' && Number.isFinite(meta.turn) ? meta.turn : (sessionTurn.get(sessionId) ?? null)
+      appendSwitchLog({
+        type: 'provider-change', logSchema: 2, pluginVersion: PLUGIN_VERSION, instanceId: currentInstanceId,
+        at, iso: new Date(at).toISOString(), turn,
+        sessionId, from: previous, to: provider, source: 'unknown',
+        trigger: 'external', reason: 'external-provider-change', result: 'observed',
+        step: typeof meta.step === 'number' && Number.isFinite(meta.step) ? meta.step : null,
+        recordedProvider: recorded && typeof recorded.provider === 'string' ? recorded.provider : null,
+        defaultProvider,
+        mode: snapshotKeys.length > 0 && poolInLastMile(snapshotKeys, at) ? 'last-mile' : 'normal',
+        gate: streamGateEvidence(),
+      })
+    } catch { /* observation must never break a step */ }
   }
   // Observation only: the waterfall hands us the frozen options and the next() chain, so we
   // record and pass through. Rewriting here is impossible (the host's fallback keeps the
@@ -2905,6 +2943,7 @@ const streamRetryDepth = new WeakMap()
       if (!current || typeof current.provider !== 'string' || !current.provider.startsWith('ustc-') || current.provider === PROVIDER) return
       const sessionId = agent.session && typeof agent.session.id === 'string' ? agent.session.id : null
       if (sessionId !== null && payload && typeof payload.turn === 'number' && Number.isFinite(payload.turn)) sessionTurn.set(sessionId, payload.turn)
+      observeExternalProvider(sessionId, current.provider, { agent, turn: payload && payload.turn, step: 0 })
       let recorded = null
       try { recorded = typeof agent.model.recordedSelection === 'function' ? agent.model.recordedSelection() : null } catch { recorded = null }
       const firstStep = sessionId === null || (poolSticky.get(sessionId) === undefined && recorded === null)
@@ -3028,6 +3067,7 @@ const streamRetryDepth = new WeakMap()
       // before the pool noticed. When the key we are on is close to the wall, poll once more
       // (at most every 10s) and decide on the fresh numbers.
       const currentId = current && typeof current.provider === 'string' ? current.provider : null
+      observeExternalProvider(sessionId, currentId, { agent, step, turn })
       // Pool-wide last-mile gate: acquire BEFORE any refresh/await/decision and hold it until
       // this step's stream ends (noteStreamEnd). Strict single-flight eliminates concurrent holds
       // on the last dollars, including 8-conversation bursts over 5 near-empty keys.
@@ -3135,6 +3175,7 @@ const streamRetryDepth = new WeakMap()
         const latest = agent.model.current()
         if (latest && typeof latest.provider === 'string') current = latest
       }
+      observeExternalProvider(sessionId, current && current.provider, { agent, step, turn })
       // Rebuild the decision view from the (possibly just refreshed) snapshot: the first mapping
       // above was taken before the resume/near-wall polls and must not decide on stale numbers.
       snapshotKeys = (poolSnapshot === null ? [] : (poolSnapshot.keys || []))

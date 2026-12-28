@@ -9,6 +9,12 @@
 - 卡片里当前会话用的那把 Key 带 `*`，与模型选择器里选中的 provider 一致。
 - 2.0.0 之前由独立的 `dsh-ustc-provider-manager` 插件承担号池；该插件已归档，功能并入本插件。
 
+## 3.36.2 LOG-02 外部 provider 变更观测事件（2026-12-29）
+
+- **来源**：每日 Key 切换路径审计 2026-12-29 LOG-02：某会话 provider 从 flh 变为 lja 期间 switch=0，属插件外（手动/宿主/亲和丢失）变更；审计只看 switch 会误判起点。上期 LOG-01 reset 修复已在该审计实证通过。
+- **变更**：`agent/pre-step` 与 `agent/inbox/claimed` 在策略决定前比较当前池 provider 与已持久化 `poolSticky` 亲和；不一致时写独立事件 `type:"provider-change"`（`logSchema:2`，字段 `from`/`to`/`source:"unknown"`/`trigger:"external"`/`reason:"external-provider-change"`/`result:"observed"`/`sessionId`/`turn`/`step`/`instanceId`/`pluginVersion`/`recordedProvider`/`defaultProvider`/`mode`/`gate`）。不写 `type:"switch"`、不计 `moveCounts`、不参与任何策略或阈值判定；同步更新 sticky，避免重复记录。`source` 暂固定 `unknown`（宿主未暴露手动/宿主来源信号，附 recorded/default provider 上下文）。
+- **验证**：新增 `test/pre-step.test.js` LOG-02 用例（pre-step 与 inbox-claim 两路、无 switch 混入、无重复）；本地与 valentines 全量 **254/254 pass**；valentines DSH 0.4.0-rc.1 隔离 host 安装 3.36.2 后 `/snapshot` HTTP 200（`pluginVersion:"3.36.2"`），reset 正确链接上一 3.36.1 实例、`closedInflight:null`。
+
 ## 3.36.1 RESET 代际元数据修复（2026-12-28）
 
 - **来源**：每日 Key 切换路径审计 2026-12-28 LOG-01：5 条 `stream/reset` 的 `previousInstanceId` 都是模块导入时未落盘的随机 ID，从未在日志出现；`closedInflight` 全为 `{}`，漏记上一实例实际未闭合的 1 条流。

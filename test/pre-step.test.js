@@ -911,3 +911,70 @@ test('LOG-01: pre-step switch records carry the host turn number, instanceId and
     if (prev === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = prev
   }
 })
+
+test('LOG-02: external provider changes are logged as provider-change events, not policy switches', async (t) => {
+  const { hooks, home } = await mount(t, { keys: twoKeys, ratios: { USTC_POOL_A_API_KEY: 0.2, USTC_POOL_B_API_KEY: 0.1 } })
+  const prev = process.env.NODE_TEST_CONTEXT
+  delete process.env.NODE_TEST_CONTEXT
+  try {
+    let provider = 'ustc-a'
+    let recorded = { provider: 'ustc-a', model: 'deepseek-flash' }
+    const selects = []
+    const agent = {
+      session: { id: 'session-log02-pre' }, options: { subagentDepth: 0 },
+      model: {
+        current: () => ({ provider, model: 'deepseek-flash' }),
+        recordedSelection: () => recorded,
+        select: (choice) => selects.push(choice),
+      },
+    }
+    await preStep(hooks)[0]({ agent, step: 1, turn: 11 }, () => {})
+    assert.equal(selects.length, 0)
+    provider = 'ustc-b'; recorded = { provider: 'ustc-b', model: 'deepseek-flash' }
+    await preStep(hooks)[0]({ agent, step: 2, turn: 77 }, () => {})
+    assert.equal(selects.length, 0, 'a healthy externally chosen provider must be kept')
+    await preStep(hooks)[0]({ agent, step: 3, turn: 78 }, () => {})
+
+    let provider2 = 'ustc-a'
+    let recorded2 = { provider: 'ustc-a', model: 'deepseek-flash' }
+    const selects2 = []
+    const agent2 = {
+      session: { id: 'session-log02-inbox' }, options: { subagentDepth: 0 },
+      model: {
+        current: () => ({ provider: provider2, model: 'deepseek-flash' }),
+        recordedSelection: () => recorded2,
+        select: (choice) => selects2.push(choice),
+      },
+    }
+    await preStep(hooks)[0]({ agent: agent2, step: 1, turn: 20 }, () => {})
+    provider2 = 'ustc-b'; recorded2 = { provider: 'ustc-b', model: 'deepseek-flash' }
+    const inbox = (hooks.get('agent/inbox/claimed') || [])[0]
+    assert.ok(inbox, 'agent/inbox/claimed hook must be registered')
+    inbox({ agent: agent2, turn: 88 })
+    await sleep(20)
+
+    const lines = readFileSync(join(home, 'dsh-ustc-quota.switches.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    const events = lines.filter((r) => r.type === 'provider-change')
+    assert.equal(events.length, 2, 'one event per external change, no duplicate from pre-step retries')
+    const pre = events.filter((r) => r.sessionId === 'session-log02-pre')
+    assert.equal(pre.length, 1)
+    assert.equal(pre[0].from, 'ustc-a')
+    assert.equal(pre[0].to, 'ustc-b')
+    assert.equal(pre[0].source, 'unknown')
+    assert.equal(pre[0].trigger, 'external')
+    assert.equal(pre[0].turn, 77)
+    assert.equal(pre[0].step, 2)
+    assert.equal(pre[0].recordedProvider, 'ustc-b')
+    assert.equal(pre[0].defaultProvider, 'ustc-a')
+    assert.ok(typeof pre[0].instanceId === 'string' && pre[0].instanceId.length > 0)
+    const inboxEvent = events.find((r) => r.sessionId === 'session-log02-inbox')
+    assert.ok(inboxEvent, 'inbox claim also detects the manual provider change: ' + JSON.stringify(lines))
+    assert.equal(inboxEvent.step, 0)
+    assert.equal(inboxEvent.turn, 88)
+    assert.equal(inboxEvent.from, 'ustc-a')
+    assert.equal(inboxEvent.to, 'ustc-b')
+    assert.equal(lines.filter((r) => r.type === 'switch').length, 0, 'external observations are not policy switches')
+  } finally {
+    if (prev === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = prev
+  }
+})
