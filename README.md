@@ -19,7 +19,7 @@
 
 - **变更**：`engines.dsh` 扩为 `>=0.2.1-rc.3 <0.2.2-0 || >=0.2.2-rc.1 <0.3.0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-rc.1 <0.5.0-0`，纳入 DSH 0.4.0-rc.1（不声称更早的 0.4 alpha 或 0.5）。其余代码无需改动（0.4.0-rc.1 的 `agent/pre-step` / `agent/inbox/claimed` payload 仍含 agent/turn/step；插件不使用 workflow/Ralph、PTC scoped-repl、timer 等已变更接口）。
 - **valentines 实测（2026-12-27）**：valentines DSH 从 0.3.0-rc.5 静默升级到 **0.4.0-rc.1**（CLI `--version` 确认）；在隔离 rc.1 profile 安装 3.36.0，host 启动无错、`/plugins/dsh-ustc-quota/snapshot` HTTP 200 且 `pluginVersion:"3.36.0"`、`pool/last` 200；写入 stream/reset 日志；全量测试 **252/252 pass**；60s 正常模式加速验收 **2849/2849 步 0 失败**。
-- **TokenWorks**：当前 stable 0.3.3 内置 DSH 0.3.0-rc.3（0.4 内核版尚未发布）；3.36.0 适配范围保留 0.3 分支，待 TokenWorks 发布 0.4 内核版本后再走完整四步验证。
+- **TokenWorks**：3.36.0 发布时 stable 0.3.3 内置 DSH 0.3.0-rc.3（0.4 内核版尚未发布）；3.36.0/3.36.1 适配范围保留 0.3 分支，待 TokenWorks 发布 0.4 内核版本后再走完整四步验证。2026-12-28 TokenWorks 已发布 0.3.4（内置 DSH 0.3.0-rc.5），3.36.1 四步复测记录见「支持的环境」与下方兼容性说明。
 
 ## 3.35.6 可审计性补强：enabled / turn / instanceId + stream reset（2026-12-27）
 
@@ -179,9 +179,9 @@ Hovering the window headers, a quota cell, a key row, the card logo or the refre
 | 环境 | 版本 | 数据来源 |
 | --- | --- | --- |
 | DeepSeek Harness Web / Desktop | `0.2.1-rc.3` 及以上（见 `package.json` 的 `engines.dsh`；当前覆盖 0.2.x、0.3.0-rc.1+、0.4.0-rc.1+ 至 <0.5.0-0） | `llm-pi-ai` provider 配置 + `credentials` + `/key/info`、`/user/info` |
-| 中国科大词元工坊 TokenWorks | `0.2.x`、`0.3.3`（内置 DSH `0.3.0-rc.3`） | 内置 `tokenworksUsage` 服务（`@ustc/tokenworks-usage`） |
+| 中国科大词元工坊 TokenWorks | `0.2.x`、`0.3.3`（内置 DSH `0.3.0-rc.3`）、`0.3.4`（内置 DSH `0.3.0-rc.5`，当前实测） | 内置 `tokenworksUsage` 服务（`@ustc/tokenworks-usage`） |
 
-兼容性：已在 DSH Desktop **0.2.1-rc.5** 和 **0.2.2-rc.1** 上验证卡片、`snapshot`/`update` 路由和 `dsh-plugin-manager` provider； 2026-12-27 在 valentines **DSH Desktop 0.4.0-rc.1** 隔离 profile 上验证 `3.36.0`：host 启动、`snapshot`/`pool/last` 路由、stream/reset 日志、全量 252 测试与 60s 加速验收通过；0.2.2+ 使用热更新提示，旧版保留完整重启提示。2026-12-17 在 Windows 11 的 **TokenWorks 0.3.3（DSH 0.3.0-rc.3，Electron 44.11.5）** 上复测 `dsh-ustc-quota`（当时版本 `3.30.0`）：登录后的真实额度卡片、`snapshot`/`pool/last` 路由与全量单测（201 项）通过。 2026-12-18 在隔离 combo profile（valentines，DSH Desktop 0.3.0-rc.4，21 bundles）实测 `dsh-ustc-quota`（当时版本 `3.30.0`）：真桌面 rc.4 加载、卡片可见，web host 首载 + reload×6 每次 `quota:true`、0 错误/0 定义警告（该 profile 无模型厂商配置，未验证真实额度交互；真实额度交互以 2026-12-17 TokenWorks 0.3.3 记录为准）。
+兼容性：已在 DSH Desktop **0.2.1-rc.5** 和 **0.2.2-rc.1** 上验证卡片、`snapshot`/`update` 路由和 `dsh-plugin-manager` provider； 2026-12-27 在 valentines **DSH Desktop 0.4.0-rc.1** 隔离 profile 上验证 `3.36.0`：host 启动、`snapshot`/`pool/last` 路由、stream/reset 日志、全量 252 测试与 60s 加速验收通过；0.2.2+ 使用热更新提示，旧版保留完整重启提示。2026-12-28 在 E4 `ustc-wjh` 按四步复测 **TokenWorks 0.3.4（内置 DSH 0.3.0-rc.5，Electron 44.11.5；安装包 SHA-256 与官方 stable manifest 一致）**：先在 0.3.3 上安装 `dsh-ustc-quota` 3.36.1 → 静默升级 TokenWorks 0.3.4（CLI `--version` 确认 DSH 0.3.0-rc.5）→ 启动后 CDP DOM 确认 `data-ustc-quota-root` 卡片显示「USTC 词元额度 v3.36.1 … 词元工坊未登录…」、switches 写出 `pluginVersion:3.36.1` reset 且 `previousInstanceId` 指向上一 3.36.0 实例、`closedInflight:null` → 全量单测 **253/253 pass**。该机复测时为未登录状态，未读取/使用凭据，仅验证未登录卡片与插件加载/单测；已登录真实额度交互以 2026-12-17 TokenWorks 0.3.3 记录为准。 2026-12-17 在 Windows 11 的 **TokenWorks 0.3.3（DSH 0.3.0-rc.3，Electron 44.11.5）** 上复测 `dsh-ustc-quota`（当时版本 `3.30.0`）：登录后的真实额度卡片、`snapshot`/`pool/last` 路由与全量单测（201 项）通过。 2026-12-18 在隔离 combo profile（valentines，DSH Desktop 0.3.0-rc.4，21 bundles）实测 `dsh-ustc-quota`（当时版本 `3.30.0`）：真桌面 rc.4 加载、卡片可见，web host 首载 + reload×6 每次 `quota:true`、0 错误/0 定义警告（该 profile 无模型厂商配置，未验证真实额度交互；真实额度交互以 2026-12-17 TokenWorks 0.3.3 记录为准）。
 
 插件没有运行时依赖，Host 使用 Node 24 自带的 `fetch`，Client 只用 React 和主题 token。
 
