@@ -1187,6 +1187,23 @@ test('3.38.0 midstream recovery: a post-content channel error steers a short nat
   }
 })
 
+test('3.38.4 channel pool: thrown channel errors across siblings are aggregated too', async (t) => {
+  const keys = [{ id: 'm1', credential: 'USTC_POOL_M1_API_KEY', models: ['deepseek-flash', 'deepseek-flash-2'] }]
+  const calls = []
+  const llm = { stream: (opts) => { calls.push(opts.model); return (async function* () { throw new Error(opts.model === 'deepseek-flash' ? '503 upstream connect error' : '401 model group deepseek-flash-2 unauthorized') })() } }
+  const { hooks } = await mount(t, { keys, ratios: { USTC_POOL_M1_API_KEY: 0.1 }, llm })
+  const hook = (hooks.get('llm/stream') || [])[0]
+  let caught = null
+  try {
+    for await (const chunk of hook({ sessionId: 'session-channel-thrown-aggregate', provider: 'ustc-m1', model: 'deepseek-flash' }, () => (async function* () { throw new Error('503 upstream connect error') })())) { void chunk }
+  } catch (error) { caught = error }
+  assert.ok(caught, 'exhaustion throws when the upstream pre-content errors were thrown')
+  assert.match(caught.message, /all model channels failed on ustc-m1:/)
+  assert.match(caught.message, /- deepseek-flash: 503 upstream connect error/)
+  assert.match(caught.message, /- deepseek-flash-2: 401 model group deepseek-flash-2 unauthorized/)
+  assert.deepEqual(calls, ['deepseek-flash-2'])
+})
+
 test('3.38.0 midstream recovery is bounded and then surfaces the original error', async (t) => {
   const keys = [{ id: 'm1', credential: 'USTC_POOL_M1_API_KEY', models: ['deepseek-flash', 'deepseek-flash-2', 'deepseek-flash-3'] }]
   const errorMessage = 'litellm.APIConnectionError: APIConnectionError: Response payload is not completed'

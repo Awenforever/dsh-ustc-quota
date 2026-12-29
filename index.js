@@ -1939,7 +1939,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.38.3';
+const PLUGIN_VERSION = '3.38.4';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -2446,7 +2446,7 @@ const streamRetryDepth = new WeakMap()
     }
   }
 
-  // 3.38.3 model channel pool: within one key, deepseek-flash / deepseek-flash-2 /
+  // 3.38.4 model channel pool: within one key, deepseek-flash / deepseek-flash-2 /
   // deepseek-flash-3 are channels of the same model. Keep per-instance health per provider+model,
   // retry pre-content channel/transport failures on the next channel of the same key, and stay
   // inside the existing key-level quota/rate-limit path for 422/429.
@@ -2565,7 +2565,7 @@ const streamRetryDepth = new WeakMap()
           model = requested
         }
       }
-      const exhaustedOutcome = () => {
+      const exhaustedOutcome = (errorChunk, thrown) => {
         if (failures.length === 0) return { chunk: errorChunk, error: thrown }
         if (failures.length === 1) {
           const one = failures[0]
@@ -2652,7 +2652,7 @@ const streamRetryDepth = new WeakMap()
         if (next === undefined) {
           const attempts = failures.map((entry) => ({ model: entry.model, error: safeLogText(entry.message).slice(0, 500) }))
           logChannelFallback('exhausted', provider, sessionId, { model, error: safeLogText(failure).slice(0, 220), attempts })
-          const outcome = exhaustedOutcome()
+          const outcome = exhaustedOutcome(errorChunk, thrown)
           if (outcome.chunk !== null) yield outcome.chunk
           else throw outcome.error
           return
@@ -2661,7 +2661,7 @@ const streamRetryDepth = new WeakMap()
         model = next
         const llm = ctx.get('llm') || ctx.llm || null
         if (!llm || typeof llm.stream !== 'function') {
-          const outcome = exhaustedOutcome()
+          const outcome = exhaustedOutcome(errorChunk, thrown)
           logChannelFallback('exhausted', provider, sessionId, {
             model, error: safeLogText(failure).slice(0, 220),
             attempts: failures.map((entry) => ({ model: entry.model, error: safeLogText(entry.message).slice(0, 500) })),
@@ -2939,7 +2939,7 @@ const streamRetryDepth = new WeakMap()
   let rowsSyncedAt = 0
   let rowsSyncing = false
   const ROW_RETRY_MS = 30_000
-  // 3.38.3: the gateway's /v1/models is the source of truth for channel variants such as
+  // 3.38.4: the gateway's /v1/models is the source of truth for channel variants such as
   // deepseek-flash-3. Keep discovery best-effort and cached; provider rows merge what it finds.
   const MODEL_CATALOG_TTL_MS = 10 * 60_000
   const MODEL_CATALOG_RETRY_MS = 60_000
