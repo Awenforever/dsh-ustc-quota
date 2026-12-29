@@ -1926,7 +1926,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.38.1';
+const PLUGIN_VERSION = '3.38.2';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -2433,7 +2433,7 @@ const streamRetryDepth = new WeakMap()
     }
   }
 
-  // 3.38.1 model channel pool: within one key, deepseek-flash / deepseek-flash-2 /
+  // 3.38.2 model channel pool: within one key, deepseek-flash / deepseek-flash-2 /
   // deepseek-flash-3 are channels of the same model. Keep per-instance health per provider+model,
   // retry pre-content channel/transport failures on the next channel of the same key, and stay
   // inside the existing key-level quota/rate-limit path for 422/429.
@@ -2538,6 +2538,7 @@ const streamRetryDepth = new WeakMap()
       const started = Date.now()
       const initial = order.find((model) => channelHealthy(provider, model, started)) || order[0]
       const attempted = new Set()
+      let firstFailure = null
       let model = initial
       let generator = firstChained
       if (model !== requested) {
@@ -2566,7 +2567,11 @@ const streamRetryDepth = new WeakMap()
               const message = String((chunk.reason.failure && chunk.reason.failure.message) || chunk.reason.kind)
               if (isChannelFallbackError(chunk.reason.failure || message, model)) {
                 noteChannelFailure(provider, model, message)
-                if (!sawContent) { errorChunk = chunk; failure = message; break }
+                if (!sawContent) {
+                  errorChunk = chunk; failure = message
+                  if (firstFailure === null) firstFailure = { chunk, error: null }
+                  break
+                }
                 if (injectChannelRecovery(sessionId, provider, model, message, Date.now(), options && options.signal)) {
                   yield { type: 'finish', reason: { kind: 'stop' } }
                   return
@@ -2587,7 +2592,10 @@ const streamRetryDepth = new WeakMap()
           const message = String((error && error.message) || error || '')
           if (isChannelFallbackError(error || message, model)) {
             noteChannelFailure(provider, model, message)
-            if (!sawContent) { thrown = error; failure = message }
+            if (!sawContent) {
+              thrown = error; failure = message
+              if (firstFailure === null) firstFailure = { chunk: null, error }
+            }
             else if (injectChannelRecovery(sessionId, provider, model, message, Date.now(), options && options.signal)) {
               yield { type: 'finish', reason: { kind: 'stop' } }
               return
@@ -2605,7 +2613,9 @@ const streamRetryDepth = new WeakMap()
         const next = order.find((candidate) => !attempted.has(candidate) && channelHealthy(provider, candidate, retryAt))
         if (next === undefined) {
           logChannelFallback('exhausted', provider, sessionId, { model, error: safeLogText(failure).slice(0, 220) })
-          if (errorChunk !== null) yield errorChunk
+          if (firstFailure !== null && firstFailure.chunk !== null) yield firstFailure.chunk
+          else if (firstFailure !== null && firstFailure.error !== null) throw firstFailure.error
+          else if (errorChunk !== null) yield errorChunk
           else throw thrown
           return
         }
@@ -2613,7 +2623,9 @@ const streamRetryDepth = new WeakMap()
         model = next
         const llm = ctx.get('llm') || ctx.llm || null
         if (!llm || typeof llm.stream !== 'function') {
-          if (errorChunk !== null) yield errorChunk
+          if (firstFailure !== null && firstFailure.chunk !== null) yield firstFailure.chunk
+          else if (firstFailure !== null && firstFailure.error !== null) throw firstFailure.error
+          else if (errorChunk !== null) yield errorChunk
           else throw thrown
           return
         }
@@ -2665,7 +2677,7 @@ const streamRetryDepth = new WeakMap()
     } catch { /* reroute is best effort; fall through to the frozen provider */ }
     let chained = next()
     try {
-      if (callProvider !== null && chained && typeof chained[Symbol.asyncIterator] === 'function') {
+      if (callProvider !== null && chained && typeof chained[Symbol.asyncIterator] === 'function' && !reroutedStreamOptions.has(options)) {
         chained = withModelChannelFallback(callProvider, callSession, options, chained)
       }
     } catch { /* keep raw stream if channel discovery is unavailable */ }
@@ -2886,7 +2898,7 @@ const streamRetryDepth = new WeakMap()
   let rowsSyncedAt = 0
   let rowsSyncing = false
   const ROW_RETRY_MS = 30_000
-  // 3.38.1: the gateway's /v1/models is the source of truth for channel variants such as
+  // 3.38.2: the gateway's /v1/models is the source of truth for channel variants such as
   // deepseek-flash-3. Keep discovery best-effort and cached; provider rows merge what it finds.
   const MODEL_CATALOG_TTL_MS = 10 * 60_000
   const MODEL_CATALOG_RETRY_MS = 60_000

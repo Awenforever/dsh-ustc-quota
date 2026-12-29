@@ -1056,6 +1056,23 @@ test('3.37.0 channel pool: tries every sibling once then surfaces the original f
   }
 })
 
+test('3.38.2 channel pool: exhaustion surfaces the first channel error, not a later model-group 401', async (t) => {
+  const keys = [{ id: 'm1', credential: 'USTC_POOL_M1_API_KEY', models: ['deepseek-flash', 'deepseek-flash-2', 'deepseek-flash-3'] }]
+  const firstError = '503 upstream connect error or disconnect/reset before headers'
+  const lastError = "401: {\"message\":\"litellm.AuthenticationError: model group 'deepseek-flash-3' failed\"}"
+  const calls = []
+  const gen = (message) => (async function* () { yield { type: 'finish', reason: { kind: 'error', failure: { message } } } })()
+  const llm = { stream: (opts) => { calls.push(opts.model); return gen(opts.model === 'deepseek-flash-3' ? lastError : firstError) } }
+  const { hooks } = await mount(t, { keys, ratios: { USTC_POOL_M1_API_KEY: 0.1 }, llm })
+  const hook = (hooks.get('llm/stream') || [])[0]
+  const chunks = []
+  for await (const chunk of hook({ sessionId: 'session-channel-first-error', provider: 'ustc-m1', model: 'deepseek-flash' }, () => gen(firstError))) chunks.push(chunk)
+  assert.deepEqual(calls, ['deepseek-flash-2', 'deepseek-flash-3'])
+  assert.equal(chunks.length, 1)
+  assert.equal(chunks[0].reason.kind, 'error')
+  assert.equal(chunks[0].reason.failure.message, firstError, 'the host must see the original 503, not the misleading flash-3 auth 401')
+})
+
 test('3.37.0 channel classifier keeps quota/rate errors key-level and catches transport/model-group failures', async () => {
   const { isChannelFallbackError } = await import('../index.js')
   assert.equal(isChannelFallbackError("litellm.AuthenticationError: AuthenticationError: OpenAIException - Unauthorized\n\nLiteLLM: model group 'deepseek-flash-3' failed", 'deepseek-flash-3'), true)

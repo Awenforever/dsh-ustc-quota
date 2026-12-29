@@ -9,6 +9,11 @@
 - 卡片里当前会话用的那把 Key 带 `*`，与模型选择器里选中的 provider 一致。
 - 2.0.0 之前由独立的 `dsh-ustc-provider-manager` 插件承担号池；该插件已归档，功能并入本插件。
 
+## 3.38.2 通道 fallback 错误归因与嵌套重试修复（2026-12-29）
+
+- **来源**：用户截图 [Agent-0020] dsh-loci（turn 337）报错「API 密钥无效」。只读日志确认：19:47:08 `ustc-wjh` 的 `deepseek-flash` 先遇 503 `upstream connect error ... connection termination`，3.38.0 fallback 再试 `deepseek-flash-2` 仍 503，最后试当前不可用的 `deepseek-flash-3` 得到 401 model group AuthenticationError；旧逻辑把最后一个 401 交给宿主，DSH 显示为「API 密钥无效」，但 Key 本身有效。
+- **修复**：通道 fallback 保留第一个通道错误，所有候选耗尽（或无 llm 可重试）时回传**最初错误**而非最后一次尝试的 401；`reroutedStreamOptions` 标记的重试调用不再被 `withModelChannelFallback` 嵌套包装，避免 `llm.stream` 重入造成重复重试/重复日志事件。新增测试覆盖第一个 503 与后续 flash-3 401 不同错误时的最终回传。`source.kind` 仍为 `ustc-channel-auto-fallback`，恢复与 fallback 其他行为不变。
+
 ## 3.38.1 上下文注入 source.kind 更名（2026-12-29）
 
 - 应用户要求，正文中断续写上下文消息的 `source.kind` 由 `channel-recovery` 改为 `ustc-channel-auto-fallback`；DSH 客户端会显示为 `上下文注入 · ustc-channel-auto-fallback · <摘要>`。内部日志 type 仍为 `channel-recovery`，行为与恢复上限不变；测试与 README 同步更新。
