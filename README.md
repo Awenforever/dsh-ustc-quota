@@ -9,6 +9,12 @@
 - 卡片里当前会话用的那把 Key 带 `*`，与模型选择器里选中的 provider 一致。
 - 2.0.0 之前由独立的 `dsh-ustc-provider-manager` 插件承担号池；该插件已归档，功能并入本插件。
 
+## 3.38.0 正文中断改为原生上下文注入续写（2026-12-29）
+
+- **来源**：用户要求不从头重试，而是把报错时机与报错内容作为尽可能短的上下文发回模型，要求模型不要排查错误、继续原任务；并尽量接轨 DSH 原生「上下文注入」展示（如图中的 `上下文注入 · runtime-context`）。
+- **实现**：`llm/stream` 在正文已输出后遇到通道/传输类中断且无法透明切换时，不再把错误直接交给宿主；改为通过 `ctx.get('agents').get(sessionId)` 取得 Agent 并调用原生 `agent.steer(message)`，在当前步骤结束后自动续下一步。消息为已冻结的 user-role 原生上下文消息：`source.kind = "channel-recovery"`、`form: "notice"`（折叠摘要 ≤120 字符）、`content` 仅含一行 ISO 报错时机 + 截断（≤140 字符）的报错内容 + 「不要排查该错误，直接继续原任务；不要重复已输出内容」。UI 按 DSH `ContextInjectionRow` 原生渲染为 `上下文注入 · channel-recovery · 输出中断 HH:MM:SSZ，继续原任务（勿排查错误）`，不是用户气泡。当前流以合成 `finish:stop` 正常收尾以提交已输出前缀；恢复次数上限 2（5 分钟窗口），成功完成下一步后重置；超过上限仍按原错误失败。切换/恢复记录为独立 `type:"channel-recovery"` 日志，不计策略 switch。
+- **验证**：新增 `test/pre-step.test.js` 中断恢复测试（post-content error → 一次 `agent.steer`、消息 source/form/摘要长度/内容/冻结、无 switch 混入；两次恢复后第三次原错误上抛）；本地与 valentines 全量 **262/262 pass**；valentines DSH 0.4.0-rc.1 隔离 host 安装 3.38.0 后 `/snapshot` HTTP 200（`pluginVersion:"3.38.0"`），reset 正确链接上一 3.37.0 实例。按 DSH 0.4.0-rc.1 源码核对：`agent/steer` 原生入队 next-step 并唤醒，任意 `source.kind !== "user"` 的 user-role 消息在客户端投影为 `context` 节点，`ContextInjectionRow` 以 `上下文注入 · <kind>` 展示，`form:"notice"` 使用折叠摘要；本版未在真实 GUI 中做截图复验（本地隔离 host 已启动验证，但因 Edge 无法并行绑定调试端口未完成自动点击）。
+
 ## 3.37.0 Key 内模型通道池与自动 fallback（2026-12-29）
 
 - **来源**：用户报告 USTC 偶发 `litellm.APIConnectionError: ... Response payload is not completed: <TransferEncodingError: 400, message='Not enough data to satisfy transfer length header.'> INVALID_REQUEST`，并要求在 Key 池之上增加「同一 Key 内模型通道池」的自动 fallback；通道名规则按尾部 `-<数字>` 自动归类。

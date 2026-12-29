@@ -1109,3 +1109,97 @@ test('3.37.0 model discovery merges /v1/models ids into provider rows', async (t
     if (prev === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = prev
   }
 })
+
+test('3.38.0 midstream recovery: a post-content channel error steers a short native context injection', async (t) => {
+  const keys = [{ id: 'm1', credential: 'USTC_POOL_M1_API_KEY', models: ['deepseek-flash', 'deepseek-flash-2', 'deepseek-flash-3'] }]
+  const errorMessage = "litellm.APIConnectionError: APIConnectionError: OpenAIException - Response payload is not completed: <TransferEncodingError: 400, message='Not enough data to satisfy transfer length header.'> INVALID_REQUEST"
+  const steered = []
+  const fakeAgent = {
+    session: { id: 'session-midstream' }, options: { subagentDepth: 0 },
+    model: { current: () => ({ provider: 'ustc-m1', model: 'deepseek-flash' }), recordedSelection: () => null, select: () => {} },
+    steer: (message) => steered.push(message),
+  }
+  const source = () => (async function* () {
+    yield { type: 'text-delta', text: '前一分句，' }
+    yield { type: 'finish', reason: { kind: 'error', failure: { message: errorMessage } } }
+  })()
+  const llm = { stream: () => source() }
+  const { hooks, home } = await mount(t, {
+    keys, ratios: { USTC_POOL_M1_API_KEY: 0.1 }, llm,
+    agents: { get: (id) => id === 'session-midstream' ? fakeAgent : null, list: () => [fakeAgent] },
+  })
+  const hook = (hooks.get('llm/stream') || [])[0]
+  const prev = process.env.NODE_TEST_CONTEXT
+  delete process.env.NODE_TEST_CONTEXT
+  try {
+    const events = []
+    for await (const chunk of hook({ sessionId: 'session-midstream', provider: 'ustc-m1', model: 'deepseek-flash' }, source)) {
+      events.push(chunk.type === 'finish' ? 'finish:' + chunk.reason.kind : chunk.type)
+    }
+    assert.deepEqual(events, ['text-delta', 'finish:stop'], 'the host receives a clean end instead of a failed turn')
+    assert.equal(steered.length, 1, 'the native agent inbox gets one steering context')
+    const msg = steered[0]
+    assert.equal(msg.role, 'user')
+    assert.ok(typeof msg.id === 'string' && msg.id.length > 0)
+    assert.equal(Object.isFrozen(msg), true)
+    assert.equal(msg.source.kind, 'channel-recovery')
+    assert.equal(msg.source.form, 'notice')
+    assert.ok(msg.source.summary.length <= 120, 'collapsed notice summary is short: ' + msg.source.summary)
+    const text = msg.content[0].text
+    assert.match(text, /APIConnectionError/)
+    assert.match(text, /不要排查该错误，直接继续原任务/)
+    assert.match(text, /T\d{2}:\d{2}:\d{2}\.\d{3}Z/)
+    const lines = readFileSync(join(home, 'dsh-ustc-quota.switches.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    const rec = lines.filter((r) => r.type === 'channel-recovery')
+    assert.equal(rec.length, 1)
+    assert.equal(rec[0].action, 'steer')
+    assert.equal(rec[0].provider, 'ustc-m1')
+    assert.equal(rec[0].model, 'deepseek-flash')
+    assert.equal(rec[0].sessionId, 'session-midstream')
+    assert.equal(rec[0].messageId, msg.id)
+    assert.equal(rec[0].source, 'channel-recovery')
+    assert.match(rec[0].error, /APIConnectionError/)
+    assert.equal(lines.filter((r) => r.type === 'switch').length, 0, 'recovery is not a key switch')
+  } finally {
+    if (prev === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = prev
+  }
+})
+
+test('3.38.0 midstream recovery is bounded and then surfaces the original error', async (t) => {
+  const keys = [{ id: 'm1', credential: 'USTC_POOL_M1_API_KEY', models: ['deepseek-flash', 'deepseek-flash-2', 'deepseek-flash-3'] }]
+  const errorMessage = 'litellm.APIConnectionError: APIConnectionError: Response payload is not completed'
+  const steered = []
+  const fakeAgent = {
+    session: { id: 'session-midlimit' }, options: { subagentDepth: 0 },
+    model: { current: () => ({ provider: 'ustc-m1', model: 'deepseek-flash' }), recordedSelection: () => null, select: () => {} },
+    steer: (message) => steered.push(message),
+  }
+  const source = () => (async function* () {
+    yield { type: 'text-delta', text: '部分输出' }
+    yield { type: 'finish', reason: { kind: 'error', failure: { message: errorMessage } } }
+  })()
+  const llm = { stream: () => source() }
+  const { hooks } = await mount(t, {
+    keys, ratios: { USTC_POOL_M1_API_KEY: 0.1 }, llm,
+    agents: { get: (id) => id === 'session-midlimit' ? fakeAgent : null, list: () => [fakeAgent] },
+  })
+  const hook = (hooks.get('llm/stream') || [])[0]
+  const prev = process.env.NODE_TEST_CONTEXT
+  delete process.env.NODE_TEST_CONTEXT
+  try {
+    const results = []
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const events = []
+      for await (const chunk of hook({ sessionId: 'session-midlimit', provider: 'ustc-m1', model: 'deepseek-flash' }, source)) {
+        events.push(chunk.type === 'finish' ? 'finish:' + chunk.reason.kind : chunk.type)
+      }
+      results.push(events)
+    }
+    assert.deepEqual(results[0], ['text-delta', 'finish:stop'])
+    assert.deepEqual(results[1], ['text-delta', 'finish:stop'])
+    assert.deepEqual(results[2], ['text-delta', 'finish:error'], 'third failure is surfaced after two automatic continuations')
+    assert.equal(steered.length, 2)
+  } finally {
+    if (prev === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = prev
+  }
+})

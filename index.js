@@ -945,7 +945,7 @@ export function isChannelFallbackError(failure, modelId = '') {
   const status = upstreamStatusOf(failure)
   if (status === 422 || status === 429) return false
   if (/\bExceededBudget\b|budget_exceeded/i.test(text)) return false
-  if (/APIConnectionError|APITimeoutError|TransferEncodingError|Not enough data to satisfy transfer length header|Response payload is not completed|upstream connect error|connection reset|connection refused|socket hang up|fetch failed|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|premature close|peer closed connection|incomplete chunked read/i.test(text)) return true
+  if (/APIConnectionError|APITimeoutError|TransferEncodingError|Not enough data to satisfy transfer length header|Response payload is not completed|upstream connect error|connection error|connection reset|connection refused|socket hang up|fetch failed|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|premature close|peer closed connection|incomplete chunked read|\bterminated\b/i.test(text)) return true
   const mentionsModel = (typeof modelId === 'string' && modelId !== '' && text.includes(modelId))
     || /model group\s+['"`]?[^'"`\s]+/i.test(text)
   if (mentionsModel && (status === null || status === 400 || status === 401 || status === 403 || status === 404)) return true
@@ -1926,7 +1926,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.37.0';
+const PLUGIN_VERSION = '3.38.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -2433,11 +2433,14 @@ const streamRetryDepth = new WeakMap()
     }
   }
 
-  // 3.37.0 model channel pool: within one key, deepseek-flash / deepseek-flash-2 /
+  // 3.38.0 model channel pool: within one key, deepseek-flash / deepseek-flash-2 /
   // deepseek-flash-3 are channels of the same model. Keep per-instance health per provider+model,
   // retry pre-content channel/transport failures on the next channel of the same key, and stay
   // inside the existing key-level quota/rate-limit path for 422/429.
   const channelFailures = new Map()
+  const channelRecoveries = new Map()
+  const MAX_CHANNEL_RECOVERIES = 2
+  const CHANNEL_RECOVERY_WINDOW_MS = 5 * 60_000
   const channelHealthKey = (provider, model) => provider + '|' + model
   const logChannelFallback = (phase, provider, sessionId, detail) => {
     try {
@@ -2471,11 +2474,66 @@ const streamRetryDepth = new WeakMap()
     if (entry.until <= now) { channelFailures.delete(key); return true }
     return false
   }
+  const deepFreezeValue = (value) => {
+    if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+      Object.freeze(value)
+      for (const child of Object.values(value)) deepFreezeValue(child)
+    }
+    return value
+  }
+  const logChannelRecovery = (action, provider, sessionId, detail) => {
+    try {
+      const at = Date.now()
+      appendSwitchLog({
+        type: 'channel-recovery', action, logSchema: 2, pluginVersion: PLUGIN_VERSION,
+        instanceId: currentInstanceId, at, iso: new Date(at).toISOString(),
+        provider, sessionId: typeof sessionId === 'string' ? sessionId : null,
+        turn: typeof sessionId === 'string' ? (sessionTurn.get(sessionId) ?? null) : null,
+        ...detail,
+      })
+    } catch { /* telemetry only */ }
+  }
+  // DSH native continuation: steer() queues a source-attributed context message at the next
+  // step boundary and wakes the driver. The UI renders non-user sources through the ordinary
+  // ContextInjectionRow (form: notice gives the short collapsed line).
+  const injectChannelRecovery = (sessionId, provider, model, failure, at, signal) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return false
+    if (signal && signal.aborted === true) return false
+    const agent = streamAgentFor(sessionId)
+    if (!agent || typeof agent.steer !== 'function') return false
+    const previous = channelRecoveries.get(sessionId)
+    const count = previous && at - previous.lastAt <= CHANNEL_RECOVERY_WINDOW_MS ? previous.count : 0
+    if (count >= MAX_CHANNEL_RECOVERIES) {
+      logChannelRecovery('exhausted', provider, sessionId, {
+        model, count, error: safeLogText(failure).slice(0, 220),
+      })
+      return false
+    }
+    const iso = new Date(at).toISOString()
+    const errorText = safeLogText(String(failure || '').replace(/\s+/g, ' ')).slice(0, 140)
+    const summaryRaw = `输出中断 ${iso.slice(11, 19)}Z，继续原任务（勿排查错误）`
+    const summary = summaryRaw.length <= 120 ? summaryRaw : `${summaryRaw.slice(0, 119)}…`
+    const text = `<system-reminder>\n请求于 ${iso} 输出中途中断（${provider}/${model}）：${errorText}\n不要排查该错误，直接继续原任务；不要重复已输出内容。\n</system-reminder>`
+    const message = deepFreezeValue({
+      id: randomUUID(), role: 'user',
+      content: [{ type: 'text', text }],
+      source: { kind: 'channel-recovery', form: 'notice', summary },
+    })
+    try {
+      agent.steer(message)
+    } catch { return false }
+    channelRecoveries.set(sessionId, { count: count + 1, lastAt: at })
+    logChannelRecovery('steer', provider, sessionId, {
+      model, count: count + 1, messageId: message.id, source: message.source.kind,
+      summary, error: errorText,
+    })
+    return true
+  }
   const withModelChannelFallback = (provider, sessionId, options, firstChained) => {
     const requested = options && typeof options.model === 'string' ? options.model : null
     const declared = providerModelIds(provider)
     const order = requested === null || declared === null ? [] : modelChannelOrder([...declared], requested)
-    if (order.length < 2) return firstChained
+    if (order.length === 0) return firstChained
     return (async function* channelFallbackStream() {
       const started = Date.now()
       const initial = order.find((model) => channelHealthy(provider, model, started)) || order[0]
@@ -2509,23 +2567,38 @@ const streamRetryDepth = new WeakMap()
               if (isChannelFallbackError(chunk.reason.failure || message, model)) {
                 noteChannelFailure(provider, model, message)
                 if (!sawContent) { errorChunk = chunk; failure = message; break }
+                if (injectChannelRecovery(sessionId, provider, model, message, Date.now(), options && options.signal)) {
+                  yield { type: 'finish', reason: { kind: 'stop' } }
+                  return
+                }
               }
             }
+            if (chunk && chunk.type === 'finish') {
+              if (!chunk.reason || chunk.reason.kind !== 'error') {
+                channelFailures.delete(channelHealthKey(provider, model))
+                if (typeof sessionId === 'string') channelRecoveries.delete(sessionId)
+              }
+              yield chunk
+              return
+            }
             yield chunk
-            if (chunk && chunk.type === 'finish') return
           }
         } catch (error) {
           const message = String((error && error.message) || error || '')
           if (isChannelFallbackError(error || message, model)) {
             noteChannelFailure(provider, model, message)
             if (!sawContent) { thrown = error; failure = message }
-            else throw error
+            else if (injectChannelRecovery(sessionId, provider, model, message, Date.now(), options && options.signal)) {
+              yield { type: 'finish', reason: { kind: 'stop' } }
+              return
+            } else throw error
           } else {
             throw error
           }
         }
         if (failure === null) {
           channelFailures.delete(channelHealthKey(provider, model))
+          if (typeof sessionId === 'string') channelRecoveries.delete(sessionId)
           return
         }
         const retryAt = Date.now()
@@ -2813,7 +2886,7 @@ const streamRetryDepth = new WeakMap()
   let rowsSyncedAt = 0
   let rowsSyncing = false
   const ROW_RETRY_MS = 30_000
-  // 3.37.0: the gateway's /v1/models is the source of truth for channel variants such as
+  // 3.38.0: the gateway's /v1/models is the source of truth for channel variants such as
   // deepseek-flash-3. Keep discovery best-effort and cached; provider rows merge what it finds.
   const MODEL_CATALOG_TTL_MS = 10 * 60_000
   const MODEL_CATALOG_RETRY_MS = 60_000
