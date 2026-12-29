@@ -602,6 +602,14 @@ export function normalizeConfig(raw) {
     cacheTtlMs: clampInt(source.cacheTtlMs, 8000, 1000, 60000),
     errorCacheTtlMs: clampInt(source.errorCacheTtlMs, 20000, 5000, 120000),
     maxProviders: clampInt(source.maxProviders, 12, 1, 20),
+    // 3.39.0 channel-level suspend/retry: a transient channel failure is retried inside the
+    // plugin with exponential backoff (jittered) instead of being surfaced alone; a model-group
+    // auth/unavailable channel is parked much longer because retrying it cannot help.
+    channelFailureTtlMs: clampInt(source.channelFailureTtlMs, 60000, 100, 600000),
+    channelUnavailableTtlMs: clampInt(source.channelUnavailableTtlMs, 600000, 1000, 3600000),
+    channelRetryBudgetMs: clampInt(source.channelRetryBudgetMs, 180000, 0, 600000),
+    channelRetryBaseMs: clampInt(source.channelRetryBaseMs, 1000, 10, 60000),
+    channelRetryMaxDelayMs: clampInt(source.channelRetryMaxDelayMs, 15000, 100, 60000),
   };
 }
 

@@ -1034,7 +1034,7 @@ test('3.37.0 channel pool: tries every sibling once then surfaces the original f
   const calls = []
   const errorGen = () => (async function* () { yield { type: 'finish', reason: { kind: 'error', failure: { message: errorMessage } } } })()
   const llm = { stream: (opts) => { calls.push(opts.model); return errorGen() } }
-  const { hooks, home } = await mount(t, { keys, ratios: { USTC_POOL_M1_API_KEY: 0.1 }, llm })
+  const { hooks, home } = await mount(t, { keys, ratios: { USTC_POOL_M1_API_KEY: 0.1 }, llm, config: { channelRetryBudgetMs: 0 } })
   const hook = (hooks.get('llm/stream') || [])[0]
   const prev = process.env.NODE_TEST_CONTEXT
   delete process.env.NODE_TEST_CONTEXT
@@ -1063,7 +1063,7 @@ test('3.38.3 channel pool: exhaustion returns every attempted channel error in a
   const calls = []
   const gen = (message) => (async function* () { yield { type: 'finish', reason: { kind: 'error', failure: { message } } } })()
   const llm = { stream: (opts) => { calls.push(opts.model); return gen(opts.model === 'deepseek-flash-3' ? lastError : firstError) } }
-  const { hooks } = await mount(t, { keys, ratios: { USTC_POOL_M1_API_KEY: 0.1 }, llm })
+  const { hooks } = await mount(t, { keys, ratios: { USTC_POOL_M1_API_KEY: 0.1 }, llm, config: { channelRetryBudgetMs: 0 } })
   const hook = (hooks.get('llm/stream') || [])[0]
   const chunks = []
   for await (const chunk of hook({ sessionId: 'session-channel-first-error', provider: 'ustc-m1', model: 'deepseek-flash' }, () => gen(firstError))) chunks.push(chunk)
@@ -1191,7 +1191,7 @@ test('3.38.4 channel pool: thrown channel errors across siblings are aggregated 
   const keys = [{ id: 'm1', credential: 'USTC_POOL_M1_API_KEY', models: ['deepseek-flash', 'deepseek-flash-2'] }]
   const calls = []
   const llm = { stream: (opts) => { calls.push(opts.model); return (async function* () { throw new Error(opts.model === 'deepseek-flash' ? '503 upstream connect error' : '401 model group deepseek-flash-2 unauthorized') })() } }
-  const { hooks } = await mount(t, { keys, ratios: { USTC_POOL_M1_API_KEY: 0.1 }, llm })
+  const { hooks } = await mount(t, { keys, ratios: { USTC_POOL_M1_API_KEY: 0.1 }, llm, config: { channelRetryBudgetMs: 0 } })
   const hook = (hooks.get('llm/stream') || [])[0]
   let caught = null
   try {
@@ -1238,6 +1238,134 @@ test('3.38.0 midstream recovery is bounded and then surfaces the original error'
     assert.deepEqual(results[1], ['text-delta', 'finish:stop'])
     assert.deepEqual(results[2], ['text-delta', 'finish:error'], 'third failure is surfaced after two automatic continuations')
     assert.equal(steered.length, 2)
+  } finally {
+    if (prev === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = prev
+  }
+})
+
+
+test('3.39.0 channel suspend: transient failures back off and retry until a recovery inside the same call', async (t) => {
+  const keys = [{ id: 'm1', credential: 'USTC_POOL_M1_API_KEY', models: ['deepseek-flash', 'deepseek-flash-2', 'deepseek-flash-3'] }]
+  const err = '503 upstream connect error or disconnect/reset before headers. reset reason: connection termination'
+  const calls = []
+  let recovered = false
+  const okGen = () => (async function* () { yield { type: 'text-delta', text: 'recovered' }; yield { type: 'finish', reason: { kind: 'stop' } } })()
+  const errGen = () => (async function* () { yield { type: 'finish', reason: { kind: 'error', failure: { message: err, code: 'SERVER', status: 503 } } } })()
+  const llm = { stream: (opts) => { calls.push(opts.model); return recovered ? okGen() : errGen() } }
+  const { hooks, home } = await mount(t, {
+    keys, ratios: { USTC_POOL_M1_API_KEY: 0.1 }, llm,
+    config: { channelRetryBudgetMs: 5000, channelRetryBaseMs: 20, channelRetryMaxDelayMs: 100 },
+  })
+  const hook = (hooks.get('llm/stream') || [])[0]
+  const prev = process.env.NODE_TEST_CONTEXT
+  delete process.env.NODE_TEST_CONTEXT
+  try {
+    setTimeout(() => { recovered = true }, 150)
+    const events = []
+    for await (const chunk of hook({ sessionId: 'session-channel-suspend', provider: 'ustc-m1', model: 'deepseek-flash' }, errGen)) {
+      events.push(chunk.type === 'finish' ? 'finish:' + chunk.reason.kind : chunk.type)
+    }
+    assert.deepEqual(events, ['text-delta', 'finish:stop'], 'the host sees only the eventual success')
+    assert.ok(calls.length >= 3, 'the plugin retried instead of surfacing the first 503: ' + JSON.stringify(calls))
+    const lines = readFileSync(join(home, 'dsh-ustc-quota.switches.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    const fb = lines.filter((r) => r.type === 'channel-fallback')
+    assert.ok(fb.some((r) => r.phase === 'suspend'), 'a suspend/backoff record is logged')
+    assert.equal(fb.filter((r) => r.phase === 'exhausted').length, 0, 'it recovered before being exhausted')
+    assert.equal(lines.filter((r) => r.type === 'switch').length, 0, 'channel retry is not a key switch')
+  } finally {
+    if (prev === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = prev
+  }
+})
+
+test('3.39.0 channel suspend: a model-group 401 channel is parked and transient siblings are still retried', async (t) => {
+  const keys = [{ id: 'm1', credential: 'USTC_POOL_M1_API_KEY', models: ['deepseek-flash', 'deepseek-flash-2', 'deepseek-flash-3'] }]
+  const transient = '503 upstream connect error or disconnect/reset before headers'
+  const unavailable = "401: {\"message\":\"litellm.AuthenticationError: AuthenticationError: OpenAIException - Unauthorized\\n\\nLiteLLM: model group 'deepseek-flash-3' failed with the error above and no fallback model group was found\"}"
+  const calls = []
+  const gen = (message, extra) => (async function* () { yield { type: 'finish', reason: { kind: 'error', failure: { message, ...(extra || {}) } } } })()
+  const llm = { stream: (opts) => { calls.push(opts.model); return opts.model === 'deepseek-flash-3' ? gen(unavailable, { code: 'AUTH', status: 401 }) : gen(transient, { code: 'SERVER', status: 503 }) } }
+  const { hooks, home } = await mount(t, {
+    keys, ratios: { USTC_POOL_M1_API_KEY: 0.1 }, llm,
+    config: { channelRetryBudgetMs: 500, channelRetryBaseMs: 20, channelRetryMaxDelayMs: 60 },
+  })
+  const hook = (hooks.get('llm/stream') || [])[0]
+  const prev = process.env.NODE_TEST_CONTEXT
+  delete process.env.NODE_TEST_CONTEXT
+  try {
+    const chunks = []
+    for await (const chunk of hook({ sessionId: 'session-channel-unavailable', provider: 'ustc-m1', model: 'deepseek-flash' }, () => gen(transient, { code: 'SERVER', status: 503 }))) chunks.push(chunk)
+    assert.equal(calls.filter((m) => m === 'deepseek-flash-3').length, 1, 'the unavailable model group is tried once, not on every retry')
+    assert.ok(calls.filter((m) => m === 'deepseek-flash-2').length >= 2, 'transient siblings are retried with backoff: ' + JSON.stringify(calls))
+    assert.equal(chunks.length, 1)
+    assert.equal(chunks[0].reason.kind, 'error')
+    const failure = chunks[0].reason.failure
+    assert.equal(failure.code, 'CHANNEL_RETRY_EXHAUSTED', 'after our own retry budget the host must not retry again or mislabel it AUTH')
+    assert.match(failure.message, /all model channels failed on ustc-m1:/)
+    assert.match(failure.message, /- deepseek-flash: 503 upstream connect error/)
+    assert.match(failure.message, /- deepseek-flash-2: 503 upstream connect error/)
+    assert.ok(failure.message.includes('- deepseek-flash-3: 401: {'), failure.message)
+    const lines = readFileSync(join(home, 'dsh-ustc-quota.switches.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    const fb = lines.filter((r) => r.type === 'channel-fallback')
+    assert.ok(fb.some((r) => r.phase === 'suspend'), 'suspends before retrying')
+    assert.equal(fb.filter((r) => r.phase === 'exhausted').length, 1)
+  } finally {
+    if (prev === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = prev
+  }
+})
+
+test('3.39.0 channel suspend: all-unavailable model groups exhaust immediately without waiting', async (t) => {
+  const keys = [{ id: 'm1', credential: 'USTC_POOL_M1_API_KEY', models: ['deepseek-flash', 'deepseek-flash-2'] }]
+  const gen = (model) => (async function* () {
+    yield { type: 'finish', reason: { kind: 'error', failure: { message: "401: {\"message\":\"litellm.AuthenticationError: model group '" + model + "' failed\"}", code: 'AUTH', status: 401 } } }
+  })()
+  const calls = []
+  const llm = { stream: (opts) => { calls.push(opts.model); return gen(opts.model) } }
+  const { hooks, home } = await mount(t, {
+    keys, ratios: { USTC_POOL_M1_API_KEY: 0.1 }, llm,
+    config: { channelRetryBudgetMs: 5000, channelRetryBaseMs: 1000, channelRetryMaxDelayMs: 1000 },
+  })
+  const hook = (hooks.get('llm/stream') || [])[0]
+  const prev = process.env.NODE_TEST_CONTEXT
+  delete process.env.NODE_TEST_CONTEXT
+  try {
+    const t0 = Date.now()
+    const chunks = []
+    for await (const chunk of hook({ sessionId: 'session-channel-all-unavailable', provider: 'ustc-m1', model: 'deepseek-flash' }, () => gen('deepseek-flash'))) chunks.push(chunk)
+    assert.ok(Date.now() - t0 < 2000, 'no pointless suspend when every channel is a model-group auth failure')
+    assert.deepEqual(calls, ['deepseek-flash-2'], 'each sibling is tried once')
+    assert.equal(chunks.length, 1)
+    assert.equal(chunks[0].reason.failure.code, 'CHANNEL_RETRY_EXHAUSTED')
+    assert.match(chunks[0].reason.failure.message, /model group 'deepseek-flash' failed/)
+    assert.match(chunks[0].reason.failure.message, /model group 'deepseek-flash-2' failed/)
+    const lines = readFileSync(join(home, 'dsh-ustc-quota.switches.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    assert.equal(lines.filter((r) => r.type === 'channel-fallback' && r.phase === 'suspend').length, 0)
+  } finally {
+    if (prev === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = prev
+  }
+})
+
+test('3.39.0 channel suspend: an aborted request stops waiting promptly', async (t) => {
+  const keys = [{ id: 'm1', credential: 'USTC_POOL_M1_API_KEY', models: ['deepseek-flash', 'deepseek-flash-2'] }]
+  const err = '503 upstream connect error or disconnect/reset before headers'
+  const gen = () => (async function* () { yield { type: 'finish', reason: { kind: 'error', failure: { message: err, code: 'SERVER', status: 503 } } } })()
+  const llm = { stream: () => gen() }
+  const { hooks } = await mount(t, {
+    keys, ratios: { USTC_POOL_M1_API_KEY: 0.1 }, llm,
+    config: { channelRetryBudgetMs: 10000, channelRetryBaseMs: 1000, channelRetryMaxDelayMs: 1000 },
+  })
+  const hook = (hooks.get('llm/stream') || [])[0]
+  const prev = process.env.NODE_TEST_CONTEXT
+  delete process.env.NODE_TEST_CONTEXT
+  try {
+    const ac = new AbortController()
+    setTimeout(() => ac.abort(), 120)
+    const t0 = Date.now()
+    const chunks = []
+    for await (const chunk of hook({ sessionId: 'session-channel-abort', provider: 'ustc-m1', model: 'deepseek-flash', signal: ac.signal }, gen)) chunks.push(chunk)
+    const elapsed = Date.now() - t0
+    assert.ok(elapsed < 1500, 'abort must stop the suspend wait; elapsed=' + elapsed)
+    assert.equal(chunks.length, 1)
+    assert.equal(chunks[0].reason.kind, 'error')
   } finally {
     if (prev === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = prev
   }

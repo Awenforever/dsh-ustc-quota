@@ -955,6 +955,19 @@ export function isChannelFallbackError(failure, modelId = '') {
 }
 
 /** Format every attempted channel's error instead of hiding any behind one selected message. */
+/** Whether a channel failure means this model group is unavailable for the key (not a transient blip). */
+export function isChannelUnavailableError(failure, modelId = '') {
+  const text = typeof failure === 'string'
+    ? failure
+    : String(failure && failure.message ? failure.message : failure || '');
+  if (text === '') return false;
+  const status = upstreamStatusOf(failure);
+  if (/model group\s+['"`]?[^'"`\s]+['"`]?\s+(?:failed|not found)/i.test(text)) return true;
+  const mentionsModel = (typeof modelId === 'string' && modelId !== '' && text.includes(modelId));
+  if (status === 401 || status === 403 || status === 404) return mentionsModel;
+  return false;
+}
+
 export function formatChannelFailures(provider, failures) {
   const lines = [`all model channels failed on ${provider}:`]
   for (const entry of Array.isArray(failures) ? failures : []) {
@@ -1939,7 +1952,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.38.4';
+const PLUGIN_VERSION = '3.39.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -2467,11 +2480,15 @@ const streamRetryDepth = new WeakMap()
       })
     } catch { /* telemetry only */ }
   }
-  const noteChannelFailure = (provider, model, message) => {
+  const noteChannelFailure = (provider, model, failure) => {
     const at = Date.now()
+    const message = String(failure && typeof failure === 'object' && failure.message !== undefined ? failure.message : failure || '')
+    const unavailable = isChannelUnavailableError(failure || message, model)
+    const ttl = unavailable ? settings.channelUnavailableTtlMs : settings.channelFailureTtlMs
     channelFailures.set(channelHealthKey(provider, model), {
-      until: at + CHANNEL_FAILURE_TTL_MS,
+      until: at + ttl,
       at,
+      kind: unavailable ? 'unavailable' : 'transient',
       error: safeLogText(message).slice(0, 180),
     })
     if (channelFailures.size > 128) {
@@ -2479,13 +2496,6 @@ const streamRetryDepth = new WeakMap()
         if (value && value.until <= at) channelFailures.delete(key)
       }
     }
-  }
-  const channelHealthy = (provider, model, now = Date.now()) => {
-    const key = channelHealthKey(provider, model)
-    const entry = channelFailures.get(key)
-    if (entry === undefined) return true
-    if (entry.until <= now) { channelFailures.delete(key); return true }
-    return false
   }
   const deepFreezeValue = (value) => {
     if (value && typeof value === 'object' && !Object.isFrozen(value)) {
@@ -2549,30 +2559,68 @@ const streamRetryDepth = new WeakMap()
     if (order.length === 0) return firstChained
     return (async function* channelFallbackStream() {
       const started = Date.now()
-      const initial = order.find((model) => channelHealthy(provider, model, started)) || order[0]
-      const attempted = new Set()
+      const budgetMs = settings.channelRetryBudgetMs
+      const deadline = started + budgetMs
+      const signal = options && options.signal ? options.signal : null
       const failures = []
-      let model = initial
-      let generator = firstChained
-      if (model !== requested) {
-        const llm = ctx.get('llm') || ctx.llm || null
-        if (llm && typeof llm.stream === 'function') {
-          const alternate = { ...options, provider, model }
-          reroutedStreamOptions.add(alternate)
-          streamRetryDepth.set(alternate, (streamRetryDepth.get(options) || 0) + 1)
-          generator = llm.stream(alternate)
-        } else {
-          model = requested
-        }
+      let round = 0
+      let attempted = new Set()
+      let lastModel = null
+      let previousModel = null
+      let lastError = ''
+      let firstChainedUsed = false
+      const recordFailure = (model, message, chunk, error) => {
+        const entry = { model, message, chunk, error }
+        const at = failures.findIndex((f) => f.model === model)
+        if (at >= 0) failures[at] = entry
+        else failures.push(entry)
       }
-      const exhaustedOutcome = (errorChunk, thrown) => {
-        if (failures.length === 0) return { chunk: errorChunk, error: thrown }
-        if (failures.length === 1) {
-          const one = failures[0]
-          return { chunk: one.chunk !== null ? one.chunk : errorChunk, error: one.error !== null ? one.error : thrown }
+      const channelEntryOf = (candidate, now) => {
+        const key = channelHealthKey(provider, candidate)
+        const entry = channelFailures.get(key)
+        if (entry === undefined) return null
+        if (entry.until <= now) { channelFailures.delete(key); return null }
+        return entry
+      }
+      const unavailableCooling = (candidate, now) => {
+        const entry = channelEntryOf(candidate, now)
+        return entry !== null && entry.kind === 'unavailable'
+      }
+      const earliestTransientRecovery = (now) => {
+        let earliest = null
+        for (const candidate of order) {
+          const entry = channelFailures.get(channelHealthKey(provider, candidate))
+          if (entry === undefined || entry.until <= now || entry.kind === 'unavailable') continue
+          if (earliest === null || entry.until < earliest) earliest = entry.until
         }
-        const message = formatChannelFailures(provider, failures)
-        const first = failures[0]
+        return earliest
+      }
+      const sleepAbortable = (ms) => new Promise((resolve) => {
+        if (signal && signal.aborted === true) { resolve(false); return }
+        let settled = false
+        let timer = null
+        const onAbort = () => finish(false)
+        const finish = (ok) => {
+          if (settled) return
+          settled = true
+          if (timer !== null) clearTimeout(timer)
+          if (signal && typeof signal.removeEventListener === 'function') signal.removeEventListener('abort', onAbort)
+          resolve(ok)
+        }
+        timer = setTimeout(() => finish(true), ms)
+        if (signal && typeof signal.addEventListener === 'function') signal.addEventListener('abort', onAbort, { once: true })
+      })
+      const outcomeFrom = (list, fallbackChunk, fallbackError) => {
+        if (list.length === 0) return { chunk: fallbackChunk, error: fallbackError }
+        if (list.length === 1) {
+          const one = list[0]
+          return {
+            chunk: one.chunk !== null ? one.chunk : fallbackChunk,
+            error: one.error !== null ? one.error : fallbackError,
+          }
+        }
+        const message = formatChannelFailures(provider, list)
+        const first = list[0]
         if (first.chunk !== null) {
           const reason = first.chunk.reason || {}
           const failureObject = reason.failure && typeof reason.failure === 'object' ? reason.failure : null
@@ -2590,11 +2638,76 @@ const streamRetryDepth = new WeakMap()
         }
         return { chunk: null, error }
       }
+      const markRetryExhausted = (outcome) => {
+        if (budgetMs <= 0) return outcome
+        if (outcome.chunk !== null && outcome.chunk.reason && outcome.chunk.reason.failure && typeof outcome.chunk.reason.failure === 'object') {
+          return { ...outcome, chunk: { ...outcome.chunk, reason: { ...outcome.chunk.reason, failure: { ...outcome.chunk.reason.failure, code: 'CHANNEL_RETRY_EXHAUSTED' } } } }
+        }
+        if (outcome.error && typeof outcome.error === 'object') {
+          try { outcome.error.code = 'CHANNEL_RETRY_EXHAUSTED' } catch { /* metadata only */ }
+        }
+        return outcome
+      }
+      const startGenerator = (model) => {
+        if (model === requested && !firstChainedUsed) {
+          firstChainedUsed = true
+          return firstChained
+        }
+        const llm = ctx.get('llm') || ctx.llm || null
+        if (!llm || typeof llm.stream !== 'function') return null
+        const alternate = { ...options, provider, model }
+        reroutedStreamOptions.add(alternate)
+        streamRetryDepth.set(alternate, (streamRetryDepth.get(options) || 0) + 1)
+        return llm.stream(alternate)
+      }
       while (true) {
+        if (signal && signal.aborted === true) break
+        const now = Date.now()
+        const model = order.find((candidate) => {
+          if (attempted.has(candidate)) return false
+          const entry = channelEntryOf(candidate, now)
+          if (entry === null) return true
+          if (entry.kind === 'unavailable') return false
+          return round > 0
+        })
+        if (model === undefined) {
+          const hadAttemptInRound = attempted.size > 0
+          const anyCandidate = order.some((candidate) => !unavailableCooling(candidate, now))
+          const recoveryAt = earliestTransientRecovery(now)
+          if (budgetMs > 0 && anyCandidate) {
+            const exponential = Math.min(settings.channelRetryMaxDelayMs, settings.channelRetryBaseMs * 2 ** Math.min(round, 10))
+            const backoff = Math.max(0, Math.round(exponential * (1 + (Math.random() - 0.5) * 0.2)))
+            let waitMs = backoff
+            if (round === 0 && !hadAttemptInRound && recoveryAt !== null) waitMs = Math.max(waitMs, recoveryAt - now + 50)
+            const remaining = deadline - now
+            if (remaining <= 0) break
+            if (round === 0 && !hadAttemptInRound && recoveryAt !== null && recoveryAt > deadline) break
+            waitMs = Math.min(waitMs, remaining)
+            logChannelFallback('suspend', provider, sessionId, {
+              round: round + 1, waitMs, until: new Date(now + waitMs).toISOString(),
+              from: lastModel, error: safeLogText(lastError).slice(0, 220),
+            })
+            const slept = await sleepAbortable(waitMs)
+            if (!slept) break
+            round += 1
+            attempted = new Set()
+            continue
+          }
+          break
+        }
         attempted.add(model)
+        lastModel = model
+        const generator = startGenerator(model)
+        if (generator === null || typeof generator[Symbol.asyncIterator] !== 'function') {
+          recordFailure(model, 'channel stream unavailable', null, new Error('channel stream unavailable'))
+          lastError = 'channel stream unavailable'
+          previousModel = model
+          break
+        }
+        if (lastError !== '') {
+          logChannelFallback('retry', provider, sessionId, { from: previousModel, to: model, error: safeLogText(lastError).slice(0, 220) })
+        }
         let sawContent = false
-        let errorChunk = null
-        let thrown = null
         let failure = null
         try {
           for await (const chunk of generator) {
@@ -2604,10 +2717,12 @@ const streamRetryDepth = new WeakMap()
             if (errorFinish) {
               const message = String((chunk.reason.failure && chunk.reason.failure.message) || chunk.reason.kind)
               if (isChannelFallbackError(chunk.reason.failure || message, model)) {
-                noteChannelFailure(provider, model, message)
+                noteChannelFailure(provider, model, chunk.reason.failure || message)
                 if (!sawContent) {
-                  errorChunk = chunk; failure = message
-                  failures.push({ model, message, chunk, error: null })
+                  failure = message
+                  recordFailure(model, message, chunk, null)
+                  lastError = message
+                  previousModel = model
                   break
                 }
                 if (injectChannelRecovery(sessionId, provider, model, message, Date.now(), options && options.signal)) {
@@ -2629,15 +2744,18 @@ const streamRetryDepth = new WeakMap()
         } catch (error) {
           const message = String((error && error.message) || error || '')
           if (isChannelFallbackError(error || message, model)) {
-            noteChannelFailure(provider, model, message)
+            noteChannelFailure(provider, model, error || message)
             if (!sawContent) {
-              thrown = error; failure = message
-              failures.push({ model, message, chunk: null, error })
-            }
-            else if (injectChannelRecovery(sessionId, provider, model, message, Date.now(), options && options.signal)) {
+              failure = message
+              recordFailure(model, message, null, error)
+              lastError = message
+              previousModel = model
+            } else if (injectChannelRecovery(sessionId, provider, model, message, Date.now(), options && options.signal)) {
               yield { type: 'finish', reason: { kind: 'stop' } }
               return
-            } else throw error
+            } else {
+              throw error
+            }
           } else {
             throw error
           }
@@ -2647,34 +2765,27 @@ const streamRetryDepth = new WeakMap()
           if (typeof sessionId === 'string') channelRecoveries.delete(sessionId)
           return
         }
-        const retryAt = Date.now()
-        const next = order.find((candidate) => !attempted.has(candidate) && channelHealthy(provider, candidate, retryAt))
-        if (next === undefined) {
-          const attempts = failures.map((entry) => ({ model: entry.model, error: safeLogText(entry.message).slice(0, 500) }))
-          logChannelFallback('exhausted', provider, sessionId, { model, error: safeLogText(failure).slice(0, 220), attempts })
-          const outcome = exhaustedOutcome(errorChunk, thrown)
-          if (outcome.chunk !== null) yield outcome.chunk
-          else throw outcome.error
-          return
-        }
-        logChannelFallback('retry', provider, sessionId, { from: model, to: next, error: safeLogText(failure).slice(0, 220) })
-        model = next
-        const llm = ctx.get('llm') || ctx.llm || null
-        if (!llm || typeof llm.stream !== 'function') {
-          const outcome = exhaustedOutcome(errorChunk, thrown)
-          logChannelFallback('exhausted', provider, sessionId, {
-            model, error: safeLogText(failure).slice(0, 220),
-            attempts: failures.map((entry) => ({ model: entry.model, error: safeLogText(entry.message).slice(0, 500) })),
-          })
-          if (outcome.chunk !== null) yield outcome.chunk
-          else throw outcome.error
-          return
-        }
-        const alternate = { ...options, provider, model }
-        reroutedStreamOptions.add(alternate)
-        streamRetryDepth.set(alternate, (streamRetryDepth.get(options) || 0) + 1)
-        generator = llm.stream(alternate)
       }
+      let finalFailures = failures
+      if (finalFailures.length === 0) {
+        const cached = []
+        for (const candidate of order) {
+          const entry = channelFailures.get(channelHealthKey(provider, candidate))
+          if (entry === undefined) continue
+          const message = String(entry.error || 'channel unavailable')
+          cached.push({ model: candidate, message, chunk: null, error: new Error(message) })
+        }
+        finalFailures = cached
+      }
+      if (finalFailures.length === 0) {
+        const message = 'all model channels failed on ' + provider + ': no channel attempt was possible'
+        finalFailures = [{ model: requested || 'unknown', message, chunk: null, error: new Error(message) }]
+      }
+      const attempts = finalFailures.map((entry) => ({ model: entry.model, error: safeLogText(entry.message).slice(0, 500) }))
+      logChannelFallback('exhausted', provider, sessionId, { model: lastModel, error: safeLogText(lastError).slice(0, 220), attempts, rounds: round + 1 })
+      const outcome = markRetryExhausted(outcomeFrom(finalFailures, null, null))
+      if (outcome.chunk !== null) yield outcome.chunk
+      else if (outcome.error !== null) throw outcome.error
     })()
   }
 
