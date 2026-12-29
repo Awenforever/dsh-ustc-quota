@@ -9,10 +9,14 @@
 - 卡片里当前会话用的那把 Key 带 `*`，与模型选择器里选中的 provider 一致。
 - 2.0.0 之前由独立的 `dsh-ustc-provider-manager` 插件承担号池；该插件已归档，功能并入本插件。
 
+## 3.39.1 挂起预算默认 15 分钟（2026-12-30）
+
+- 按用户 2026-12-30 05:28 指示，`channelRetryBudgetMs` 默认值由 180000ms（3 分钟）调整为 **900000ms（15 分钟）**，配置上限放宽到 3600000ms；设 0 仍可关闭挂起重试。其余 3.39.0 行为不变（指数退避 1s→15s、模型组 401/403/404 长期冷却 10min、预算耗尽聚合返回通道错误并标 `CHANNEL_RETRY_EXHAUSTED`）。
+
 ## 3.39.0 通道错误内部挂起与退避重试（2026-12-30）
 
 - **来源**：用户反馈 [Agent-0020] dsh-loci 再次出现「本轮运行失败 API 密钥无效」。日志显示上游 USTC 网关在 2026-12-30 01:53:52–01:56:04（Asia/Shanghai）对多把 Key（wmw/wjh/lja）返回 `ECONNRESET` / `503`；插件通道冷却期间宿主重试每次只试一个刚解冻的通道，最后一次落在长期 401 的 `deepseek-flash-3` 上，401 被宿主按 AUTH 显示为「API 密钥无效」。
-- **修复**：`withModelChannelFallback` 在未输出正文前对通道/传输类失败改为**插件内部挂起（suspend）并退避重试**：按指数退避（`channelRetryBaseMs` 默认 1000ms，`channelRetryMaxDelayMs` 默认 15000ms，±10% 抖动）重试全部可用通道；单个请求的挂起预算 `channelRetryBudgetMs` 默认 180000ms（3 分钟，设 0 关闭），等待可被请求抽象 signal 立即取消。重试轮不受 60s 瞬时冷却阻止（退避已负责间隔）。模型组 401/403/404 / `model group '<id>' failed` 视为**通道长期不可用**，冷却 `channelUnavailableTtlMs` 默认 600000ms（10 分钟），不再与瞬时 5xx/连接错误同列 60s 冷却；全部通道均为长期不可用时立即汇总失败、不空等。挂起预算耗尽时聚合返回每个已尝试通道的错误（`all model channels failed on <provider>:` 逐行列出），失败 code 记为 `CHANNEL_RETRY_EXHAUSTED`，避免宿主再乘一层重试或误标为 AUTH「API 密钥无效」。瞬时通道冷却 `channelFailureTtlMs` 默认 60000ms；`channel-fallback` 日志新增 `suspend` 阶段（轮次/等待毫秒/上次错误）。
+- **修复**：`withModelChannelFallback` 在未输出正文前对通道/传输类失败改为**插件内部挂起（suspend）并退避重试**：按指数退避（`channelRetryBaseMs` 默认 1000ms，`channelRetryMaxDelayMs` 默认 15000ms，±10% 抖动）重试全部可用通道；单个请求的挂起预算 `channelRetryBudgetMs` 默认 900000ms（15 分钟，设 0 关闭），等待可被请求抽象 signal 立即取消。重试轮不受 60s 瞬时冷却阻止（退避已负责间隔）。模型组 401/403/404 / `model group '<id>' failed` 视为**通道长期不可用**，冷却 `channelUnavailableTtlMs` 默认 600000ms（10 分钟），不再与瞬时 5xx/连接错误同列 60s 冷却；全部通道均为长期不可用时立即汇总失败、不空等。挂起预算耗尽时聚合返回每个已尝试通道的错误（`all model channels failed on <provider>:` 逐行列出），失败 code 记为 `CHANNEL_RETRY_EXHAUSTED`，避免宿主再乘一层重试或误标为 AUTH「API 密钥无效」。瞬时通道冷却 `channelFailureTtlMs` 默认 60000ms；`channel-fallback` 日志新增 `suspend` 阶段（轮次/等待毫秒/上次错误）。
 - **验证**：本地全量 `node --test` **268/268 pass**（新增 4 条：瞬时失败退避后同一步恢复、通道 401 长期冷却且瞬时兄弟继续重试、全不可用不空等、AbortSignal 及时取消）；valentines 全量 **268/268 pass**；Invictus 已安装 3.39.0 并 active。
 
 ## 3.38.4 修复聚合错误函数的闭包作用域（2026-12-29）

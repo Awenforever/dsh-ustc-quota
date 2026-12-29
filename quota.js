@@ -607,7 +607,7 @@ export function normalizeConfig(raw) {
     // auth/unavailable channel is parked much longer because retrying it cannot help.
     channelFailureTtlMs: clampInt(source.channelFailureTtlMs, 60000, 100, 600000),
     channelUnavailableTtlMs: clampInt(source.channelUnavailableTtlMs, 600000, 1000, 3600000),
-    channelRetryBudgetMs: clampInt(source.channelRetryBudgetMs, 180000, 0, 600000),
+    channelRetryBudgetMs: clampInt(source.channelRetryBudgetMs, 900000, 0, 3600000),
     channelRetryBaseMs: clampInt(source.channelRetryBaseMs, 1000, 10, 60000),
     channelRetryMaxDelayMs: clampInt(source.channelRetryMaxDelayMs, 15000, 100, 60000),
   };
