@@ -1142,7 +1142,7 @@ test('3.38.0 midstream recovery: a post-content channel error steers a short nat
     assert.equal(msg.role, 'user')
     assert.ok(typeof msg.id === 'string' && msg.id.length > 0)
     assert.equal(Object.isFrozen(msg), true)
-    assert.equal(msg.source.kind, 'channel-recovery')
+    assert.equal(msg.source.kind, 'ustc-channel-auto-fallback')
     assert.equal(msg.source.form, 'notice')
     assert.ok(msg.source.summary.length <= 120, 'collapsed notice summary is short: ' + msg.source.summary)
     const text = msg.content[0].text
@@ -1157,7 +1157,7 @@ test('3.38.0 midstream recovery: a post-content channel error steers a short nat
     assert.equal(rec[0].model, 'deepseek-flash')
     assert.equal(rec[0].sessionId, 'session-midstream')
     assert.equal(rec[0].messageId, msg.id)
-    assert.equal(rec[0].source, 'channel-recovery')
+    assert.equal(rec[0].source, 'ustc-channel-auto-fallback')
     assert.match(rec[0].error, /APIConnectionError/)
     assert.equal(lines.filter((r) => r.type === 'switch').length, 0, 'recovery is not a key switch')
   } finally {

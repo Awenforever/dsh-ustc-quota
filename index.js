@@ -1926,7 +1926,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.38.0';
+const PLUGIN_VERSION = '3.38.1';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -2433,7 +2433,7 @@ const streamRetryDepth = new WeakMap()
     }
   }
 
-  // 3.38.0 model channel pool: within one key, deepseek-flash / deepseek-flash-2 /
+  // 3.38.1 model channel pool: within one key, deepseek-flash / deepseek-flash-2 /
   // deepseek-flash-3 are channels of the same model. Keep per-instance health per provider+model,
   // retry pre-content channel/transport failures on the next channel of the same key, and stay
   // inside the existing key-level quota/rate-limit path for 422/429.
@@ -2517,7 +2517,7 @@ const streamRetryDepth = new WeakMap()
     const message = deepFreezeValue({
       id: randomUUID(), role: 'user',
       content: [{ type: 'text', text }],
-      source: { kind: 'channel-recovery', form: 'notice', summary },
+      source: { kind: 'ustc-channel-auto-fallback', form: 'notice', summary },
     })
     try {
       agent.steer(message)
@@ -2886,7 +2886,7 @@ const streamRetryDepth = new WeakMap()
   let rowsSyncedAt = 0
   let rowsSyncing = false
   const ROW_RETRY_MS = 30_000
-  // 3.38.0: the gateway's /v1/models is the source of truth for channel variants such as
+  // 3.38.1: the gateway's /v1/models is the source of truth for channel variants such as
   // deepseek-flash-3. Keep discovery best-effort and cached; provider rows merge what it finds.
   const MODEL_CATALOG_TTL_MS = 10 * 60_000
   const MODEL_CATALOG_RETRY_MS = 60_000
