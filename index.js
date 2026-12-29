@@ -954,6 +954,19 @@ export function isChannelFallbackError(failure, modelId = '') {
   return false
 }
 
+/** Format every attempted channel's error instead of hiding any behind one selected message. */
+export function formatChannelFailures(provider, failures) {
+  const lines = [`all model channels failed on ${provider}:`]
+  for (const entry of Array.isArray(failures) ? failures : []) {
+    const message = String(entry && entry.message !== undefined ? entry.message : '')
+      .replace(/api_key:\s*[A-Za-z0-9_-]+/gi, 'api_key:[redacted]')
+      .replace(/\s+/g, ' ')
+      .trim()
+    lines.push(`- ${entry && entry.model ? entry.model : 'unknown'}: ${message}`)
+  }
+  return lines.join('\n')
+}
+
 /** Whether a failure message is a request-rate rejection. */
 export function isRateLimitMessage(message) {
   // 429 = rate limit, 422 = budget exhausted: both take the key out of service for a while,
@@ -1926,7 +1939,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.38.2';
+const PLUGIN_VERSION = '3.38.3';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -2433,7 +2446,7 @@ const streamRetryDepth = new WeakMap()
     }
   }
 
-  // 3.38.2 model channel pool: within one key, deepseek-flash / deepseek-flash-2 /
+  // 3.38.3 model channel pool: within one key, deepseek-flash / deepseek-flash-2 /
   // deepseek-flash-3 are channels of the same model. Keep per-instance health per provider+model,
   // retry pre-content channel/transport failures on the next channel of the same key, and stay
   // inside the existing key-level quota/rate-limit path for 422/429.
@@ -2538,7 +2551,7 @@ const streamRetryDepth = new WeakMap()
       const started = Date.now()
       const initial = order.find((model) => channelHealthy(provider, model, started)) || order[0]
       const attempted = new Set()
-      let firstFailure = null
+      const failures = []
       let model = initial
       let generator = firstChained
       if (model !== requested) {
@@ -2551,6 +2564,31 @@ const streamRetryDepth = new WeakMap()
         } else {
           model = requested
         }
+      }
+      const exhaustedOutcome = () => {
+        if (failures.length === 0) return { chunk: errorChunk, error: thrown }
+        if (failures.length === 1) {
+          const one = failures[0]
+          return { chunk: one.chunk !== null ? one.chunk : errorChunk, error: one.error !== null ? one.error : thrown }
+        }
+        const message = formatChannelFailures(provider, failures)
+        const first = failures[0]
+        if (first.chunk !== null) {
+          const reason = first.chunk.reason || {}
+          const failureObject = reason.failure && typeof reason.failure === 'object' ? reason.failure : null
+          return {
+            chunk: { ...first.chunk, reason: { ...reason, failure: failureObject ? { ...failureObject, message } : { message } } },
+            error: null,
+          }
+        }
+        const error = new Error(message)
+        if (first.error && typeof first.error === 'object') {
+          for (const field of ['name', 'code', 'status', 'statusCode']) {
+            if (first.error[field] === undefined) continue
+            try { error[field] = field === 'name' ? String(first.error.name) : first.error[field] } catch { /* metadata only */ }
+          }
+        }
+        return { chunk: null, error }
       }
       while (true) {
         attempted.add(model)
@@ -2569,7 +2607,7 @@ const streamRetryDepth = new WeakMap()
                 noteChannelFailure(provider, model, message)
                 if (!sawContent) {
                   errorChunk = chunk; failure = message
-                  if (firstFailure === null) firstFailure = { chunk, error: null }
+                  failures.push({ model, message, chunk, error: null })
                   break
                 }
                 if (injectChannelRecovery(sessionId, provider, model, message, Date.now(), options && options.signal)) {
@@ -2594,7 +2632,7 @@ const streamRetryDepth = new WeakMap()
             noteChannelFailure(provider, model, message)
             if (!sawContent) {
               thrown = error; failure = message
-              if (firstFailure === null) firstFailure = { chunk: null, error }
+              failures.push({ model, message, chunk: null, error })
             }
             else if (injectChannelRecovery(sessionId, provider, model, message, Date.now(), options && options.signal)) {
               yield { type: 'finish', reason: { kind: 'stop' } }
@@ -2612,21 +2650,24 @@ const streamRetryDepth = new WeakMap()
         const retryAt = Date.now()
         const next = order.find((candidate) => !attempted.has(candidate) && channelHealthy(provider, candidate, retryAt))
         if (next === undefined) {
-          logChannelFallback('exhausted', provider, sessionId, { model, error: safeLogText(failure).slice(0, 220) })
-          if (firstFailure !== null && firstFailure.chunk !== null) yield firstFailure.chunk
-          else if (firstFailure !== null && firstFailure.error !== null) throw firstFailure.error
-          else if (errorChunk !== null) yield errorChunk
-          else throw thrown
+          const attempts = failures.map((entry) => ({ model: entry.model, error: safeLogText(entry.message).slice(0, 500) }))
+          logChannelFallback('exhausted', provider, sessionId, { model, error: safeLogText(failure).slice(0, 220), attempts })
+          const outcome = exhaustedOutcome()
+          if (outcome.chunk !== null) yield outcome.chunk
+          else throw outcome.error
           return
         }
         logChannelFallback('retry', provider, sessionId, { from: model, to: next, error: safeLogText(failure).slice(0, 220) })
         model = next
         const llm = ctx.get('llm') || ctx.llm || null
         if (!llm || typeof llm.stream !== 'function') {
-          if (firstFailure !== null && firstFailure.chunk !== null) yield firstFailure.chunk
-          else if (firstFailure !== null && firstFailure.error !== null) throw firstFailure.error
-          else if (errorChunk !== null) yield errorChunk
-          else throw thrown
+          const outcome = exhaustedOutcome()
+          logChannelFallback('exhausted', provider, sessionId, {
+            model, error: safeLogText(failure).slice(0, 220),
+            attempts: failures.map((entry) => ({ model: entry.model, error: safeLogText(entry.message).slice(0, 500) })),
+          })
+          if (outcome.chunk !== null) yield outcome.chunk
+          else throw outcome.error
           return
         }
         const alternate = { ...options, provider, model }
@@ -2898,7 +2939,7 @@ const streamRetryDepth = new WeakMap()
   let rowsSyncedAt = 0
   let rowsSyncing = false
   const ROW_RETRY_MS = 30_000
-  // 3.38.2: the gateway's /v1/models is the source of truth for channel variants such as
+  // 3.38.3: the gateway's /v1/models is the source of truth for channel variants such as
   // deepseek-flash-3. Keep discovery best-effort and cached; provider rows merge what it finds.
   const MODEL_CATALOG_TTL_MS = 10 * 60_000
   const MODEL_CATALOG_RETRY_MS = 60_000

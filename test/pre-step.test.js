@@ -1056,7 +1056,7 @@ test('3.37.0 channel pool: tries every sibling once then surfaces the original f
   }
 })
 
-test('3.38.2 channel pool: exhaustion surfaces the first channel error, not a later model-group 401', async (t) => {
+test('3.38.3 channel pool: exhaustion returns every attempted channel error in a readable report', async (t) => {
   const keys = [{ id: 'm1', credential: 'USTC_POOL_M1_API_KEY', models: ['deepseek-flash', 'deepseek-flash-2', 'deepseek-flash-3'] }]
   const firstError = '503 upstream connect error or disconnect/reset before headers'
   const lastError = "401: {\"message\":\"litellm.AuthenticationError: model group 'deepseek-flash-3' failed\"}"
@@ -1070,7 +1070,12 @@ test('3.38.2 channel pool: exhaustion surfaces the first channel error, not a la
   assert.deepEqual(calls, ['deepseek-flash-2', 'deepseek-flash-3'])
   assert.equal(chunks.length, 1)
   assert.equal(chunks[0].reason.kind, 'error')
-  assert.equal(chunks[0].reason.failure.message, firstError, 'the host must see the original 503, not the misleading flash-3 auth 401')
+  const report = chunks[0].reason.failure.message
+  assert.match(report, /all model channels failed on ustc-m1:/)
+  assert.match(report, /- deepseek-flash: 503 upstream connect error or disconnect\/reset before headers/)
+  assert.ok(report.includes(`- deepseek-flash-3: 401: {"message":"litellm.AuthenticationError: model group 'deepseek-flash-3' failed"}`), report)
+  assert.equal(report.split('\n').length, 4, 'header plus one line per attempted channel')
+  assert.equal(chunks[0].reason.failure.status, undefined, 'no single channel metadata is presented as the whole failure')
 })
 
 test('3.37.0 channel classifier keeps quota/rate errors key-level and catches transport/model-group failures', async () => {

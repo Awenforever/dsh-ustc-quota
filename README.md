@@ -9,6 +9,12 @@
 - 卡片里当前会话用的那把 Key 带 `*`，与模型选择器里选中的 provider 一致。
 - 2.0.0 之前由独立的 `dsh-ustc-provider-manager` 插件承担号池；该插件已归档，功能并入本插件。
 
+## 3.38.3 全部通道失败时回传所有通道错误（2026-12-29）
+
+- 用户要求：全通道失败时不得选择其中一个报错掩盖其他错误，必须按合理格式传回所有报错。
+- 变更：`withModelChannelFallback` 收集每个已尝试模型通道的错误，耗尽时组装统一报告：`all model channels failed on <provider>:` 后逐行 `- <model>: <error>`（错误文本做空白归一与 api_key 脱敏，不截断内容）；首个错误的结构化元数据保留但不呈现单一通道为全部失败。单通道场景保持原错误不变；日志 `channel-fallback exhausted` 附 `attempts` 全部通道摘要。
+- 回归：新增/更新 `test/pre-step.test.js` 全通道耗尽报告测试（3 个模型各自错误均出现、4 行报告、无单通道元数据误用）；本地与 valentines 全量 **263/263 pass**。
+
 ## 3.38.2 通道 fallback 错误归因与嵌套重试修复（2026-12-29）
 
 - **来源**：用户截图 [Agent-0020] dsh-loci（turn 337）报错「API 密钥无效」。只读日志确认：19:47:08 `ustc-wjh` 的 `deepseek-flash` 先遇 503 `upstream connect error ... connection termination`，3.38.0 fallback 再试 `deepseek-flash-2` 仍 503，最后试当前不可用的 `deepseek-flash-3` 得到 401 model group AuthenticationError；旧逻辑把最后一个 401 交给宿主，DSH 显示为「API 密钥无效」，但 Key 本身有效。
