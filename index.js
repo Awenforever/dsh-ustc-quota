@@ -41,15 +41,83 @@ const lastNearWallRefreshAt = new Map()
 let lastLastMileRefreshAt = 0
 /** Pool-wide single-flight gate for last-mile dispatch. Only one last-mile stream is dispatched/streaming at a time. */
 let lastMileGate = null
+/** Monotonic gate generation: an owner that lost its gate (e.g. after a long await) can never renew or dispatch with a stale claim. */
+let lastMileGateSeq = 0
+/** How long a non-streaming gate survives without being renewed by its active pre-step owner. */
+const LAST_MILE_GATE_PENDING_TTL_MS = 60_000
+/** A queued waiter that stops looping (crashed/stuck) is dropped after this age; live waiters refresh their entry each loop. */
+const LAST_MILE_GATE_QUEUE_STALE_MS = 120_000
 /** FIFO waiters for the last-mile gate, so 8 conversations over 5 keys cannot starve one indefinitely. */
 const lastMileGateQueue = []
+function expireLastMileGate(now = Date.now()) {
+  if (lastMileGate !== null && !lastMileGate.streaming && lastMileGate.until <= now) {
+    lastMileGate = null
+    return true
+  }
+  return false
+}
 function lastMileGateHeldByOther(sessionId, now = Date.now()) {
-  if (lastMileGate === null) return false
   // Once a last-mile stream has started, the gate is owned until that stream ends (noteStreamEnd).
-  // The waiting TTL only recovers a pre-step that never reached dispatch; it must never expire a
-  // live long stream and let another conversation overlap on the last dollars.
-  if (!lastMileGate.streaming && lastMileGate.until <= now) { lastMileGate = null; return false }
+  // The waiting TTL only recovers an abandoned pre-step; it must never expire a live long stream
+  // and let another conversation overlap on the last dollars.
+  expireLastMileGate(now)
+  if (lastMileGate === null) return false
   return lastMileGate.owner !== sessionId
+}
+function ownsLastMileGate(sessionId) {
+  return lastMileGate !== null && lastMileGate.owner === sessionId
+}
+/** Extend an owned, non-streaming gate across an await. Returns false once ownership was lost. */
+function renewLastMileGate(sessionId, now = Date.now(), ttlMs = LAST_MILE_GATE_PENDING_TTL_MS) {
+  if (lastMileGate === null || lastMileGate.owner !== sessionId || lastMileGate.streaming) return false
+  const until = now + ttlMs
+  if (!(lastMileGate.until >= until)) lastMileGate.until = until
+  return true
+}
+function assignLastMileGate(sessionId, provider, now = Date.now(), ttlMs = LAST_MILE_GATE_PENDING_TTL_MS) {
+  if (lastMileGate === null || lastMileGate.owner !== sessionId) {
+    lastMileGate = {
+      owner: sessionId, provider: provider || null, until: now + ttlMs,
+      streaming: false, streamCount: 0, generation: ++lastMileGateSeq,
+    }
+  } else if (!lastMileGate.streaming) {
+    if (typeof provider === 'string' && provider !== '') lastMileGate.provider = provider
+    const until = now + ttlMs
+    if (!(lastMileGate.until >= until)) lastMileGate.until = until
+  }
+  return lastMileGate
+}
+/**
+ * Acquire the pool-wide last-mile gate as a FIFO waiter. The gate is only taken when it is free
+ * (or already owned by this session); a streaming owner keeps it until noteStreamEnd. Active
+ * waiters refresh their queue timestamp so a stream longer than the stale-waiter window cannot
+ * cause the next waiter's entry to be discarded.
+ */
+async function waitForLastMileGate(sessionId, provider, isLastMile, waiterId = String(sessionId || ('anonymous-' + provider))) {
+  if (!lastMileGateQueue.some((q) => q.sessionId === waiterId)) lastMileGateQueue.push({ sessionId: waiterId, at: Date.now() })
+  for (;;) {
+    const now = Date.now()
+    expireLastMileGate(now)
+    const mine = lastMileGateQueue.find((q) => q.sessionId === waiterId)
+    if (mine) mine.at = now
+    while (lastMileGateQueue.length > 0 && now - lastMileGateQueue[0].at > LAST_MILE_GATE_QUEUE_STALE_MS) lastMileGateQueue.shift()
+    if (typeof isLastMile === 'function' && !isLastMile()) {
+      const ix = lastMileGateQueue.findIndex((q) => q.sessionId === waiterId)
+      if (ix >= 0) lastMileGateQueue.splice(ix, 1)
+      return 'not-last-mile'
+    }
+    const front = lastMileGateQueue[0]
+    if (front && front.sessionId === waiterId && (lastMileGate === null || lastMileGate.owner === sessionId)) {
+      lastMileGateQueue.shift()
+      assignLastMileGate(sessionId, provider, now)
+      // Drop other waiters' spreading leases once the gate holder starts its serialized decision.
+      for (const [prov, lease] of lastMileLeases) {
+        if (!lease || lease.owner !== sessionId) lastMileLeases.delete(prov)
+      }
+      return 'owned'
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
 }
 const STICKY_LIMIT = 512
 // Affinity must survive a plugin reload. The plugin is reloaded whenever it is updated or toggled
@@ -79,13 +147,17 @@ function ensureStickyLoaded() {
 }
 function persistStickySoon() {
   if (stickyPersistTimer !== null) return
+  // Capture the target now: DSH_HOME can change (or a temporary test profile can be removed)
+  // before the debounce fires. Recomputing the path inside the timer wrote test affinity into the
+  // user's real sticky file when a transient DSH_HOME had already been cleared.
+  const targetFile = stickyFilePath()
+  if (process.env.NODE_TEST_CONTEXT && !process.env.DSH_HOME) return
   stickyPersistTimer = setTimeout(() => {
     stickyPersistTimer = null
     try {
-      const file = stickyFilePath()
       const payload = JSON.stringify({ version: 1, sticky: Object.fromEntries(poolSticky) })
-      writeFileSync(file + '.tmp', payload, 'utf8')
-      renameSync(file + '.tmp', file)
+      writeFileSync(targetFile + '.tmp', payload, 'utf8')
+      renameSync(targetFile + '.tmp', targetFile)
     } catch { /* affinity is advisory; losing it must never break a step */ }
   }, 1500)
   if (typeof stickyPersistTimer.unref === 'function') stickyPersistTimer.unref()
@@ -116,7 +188,8 @@ function rememberOwned(providers) {
 }
 
 /** Remember a conversation's key without letting the map grow forever. */
-export function setSticky(sessionId, provider) {
+export function setSticky(sessionId, provider, options = {}) {
+  const at = options && typeof options.at === 'number' && Number.isFinite(options.at) ? options.at : Date.now()
   const previous = poolSticky.get(sessionId)
   const unchanged = previous === provider
   poolSticky.delete(sessionId)
@@ -131,7 +204,7 @@ export function setSticky(sessionId, provider) {
       from: typeof evictedProvider === 'string' ? evictedProvider : null,
       to: null,
       limit: STICKY_LIMIT,
-    })
+    }, at)
   }
   if (!unchanged) {
     persistStickySoon()
@@ -139,7 +212,7 @@ export function setSticky(sessionId, provider) {
       sessionId: typeof sessionId === 'string' ? sessionId : null,
       from: typeof previous === 'string' ? previous : null,
       to: typeof provider === 'string' ? provider : null,
-    })
+    }, at)
   }
 }
 let poolLastCall = null
@@ -149,6 +222,9 @@ let poolLastCall = null
  *
  * Returns the selection to apply, or null when the agent must stay where it is. Only pool
  * providers are managed: a conversation the user pointed at a non-pool provider is left alone.
+ * Pure decision: it reads the current sticky affinity but never writes it; the caller commits
+ * the final selection once with setSticky() (STICKY-01: intermediate flips corrupted the audit
+ * log and produced spurious provider-change observations).
  */
 /** Sessions whose user pinned a key by hand; the pool must not move them until the wall. */
 const pinnedByUser = new Set()
@@ -229,7 +305,6 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
   if (!delegated && !fresh && healthy) {
     // Respect the key this conversation is already on: a manual choice must survive, and a
     // healthy key must not be abandoned just because another one is quieter.
-    if (typeof sessionId === 'string') setSticky(sessionId, current.provider)
     // 3.32.0: absolute-unit wall when the row has numeric limits/used; ratio only for legacy rows.
     const heldHealth = budgetHealth(held, now)
     const atWall = heldHealth.atWall
@@ -281,7 +356,6 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
       const target = chooseLastMileTarget(others, current.provider, allowed, now, false)
       migrateWatch.delete(sessionId)
       if (target === null) return stay()
-      if (typeof sessionId === 'string') setSticky(sessionId, target.provider)
       return { provider: target.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'last-mile' }
     }
     const heldNow = (Array.isArray(keys) ? keys : []).find((k) => k && k.provider === current.provider) || null
@@ -312,7 +386,6 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
           const target = mostIdle(relief)
           migrateWatch.delete(sessionId)
           if (typeof sessionId === 'string') {
-            setSticky(sessionId, target.provider)
             rpmReliefAt.set(sessionId, reliefNow)
             rpmLeftFrom.set(sessionId, { provider: current.provider, at: reliefNow })
             while (rpmReliefAt.size > 512) rpmReliefAt.delete(rpmReliefAt.keys().next().value)
@@ -348,7 +421,6 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
           const emergency = emergencyPick()
           if (emergency !== null) {
             migrateWatch.delete(sessionId)
-            if (typeof sessionId === 'string') setSticky(sessionId, emergency.provider)
             return { provider: emergency.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'wall' }
           }
         }
@@ -367,7 +439,6 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
       const comfortable = roomPool.filter((entry) => idleView(entry, now).critical === false)
       const target = mostIdle(comfortable.length > 0 ? comfortable : roomPool)
       migrateWatch.delete(sessionId)
-      if (typeof sessionId === 'string') setSticky(sessionId, target.provider)
       noteVoluntaryLeave(sessionId, current.provider, now)
       return { provider: target.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'reserve' }
     }
@@ -393,7 +464,6 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
     }
     const target = mostIdle(comfortable)
     migrateWatch.delete(sessionId)
-    if (typeof sessionId === 'string') setSticky(sessionId, target.provider)
     return { provider: target.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'migrate' }
   }
   // Outside the healthy-current branch (a fresh allocation, a delegated child, or a current key
@@ -410,7 +480,6 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
       if (pickEntry !== null && pickLastMileHeadroom !== null && pickLastMileHeadroom > DRAINED_REMAINING_UNITS) target = pickEntry
       if (target === null) target = chooseLastMileTarget(keys, current.provider, allowed, now, false)
       if (target === null) return null
-      if (typeof sessionId === 'string') setSticky(sessionId, target.provider)
       if (target.provider === current.provider) {
         // Same provider as the inherited default is still a fresh allocation: the caller must
         // record the allocation lease so a burst cannot pile every new conversation onto it.
@@ -420,12 +489,10 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
     }
     const target = chooseLastMileTarget(keys, current.provider, allowed, now, false)
     if (target !== null) {
-      if (typeof sessionId === 'string') setSticky(sessionId, target.provider)
       return { provider: target.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'last-mile' }
     }
     const emergency = emergencyPick()
     if (emergency !== null) {
-      if (typeof sessionId === 'string') setSticky(sessionId, emergency.provider)
       return { provider: emergency.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'wall' }
     }
     return stay()
@@ -440,7 +507,6 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
     // failure an existing conversation may move to a zero-pressure target with positive raw room.
     const emergency = emergencyPick()
     if (emergency !== null) {
-      if (typeof sessionId === 'string') setSticky(sessionId, emergency.provider)
       return { provider: emergency.provider, model: current.model, ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }), changed: true, reason: 'wall' }
     }
     return stay()
@@ -515,9 +581,8 @@ export function appendSwitchLog(record) {
   } catch { /* never break a turn for telemetry */ }
 }
 /** LOG-GAP-01: lightweight affinity audit (load/set/evict) in the same durable log as switches. */
-function logStickyAudit(action, detail = {}) {
+function logStickyAudit(action, detail = {}, at = Date.now()) {
   try {
-    const at = Date.now()
     appendSwitchLog({
       type: 'sticky', action, logSchema: 2, pluginVersion: PLUGIN_VERSION,
       instanceId: currentInstanceId, at, iso: new Date(at).toISOString(),
@@ -1455,9 +1520,9 @@ export function switchLogKeyEvidence(key, at = Date.now()) {
 }
 function streamGateEvidence() {
   if (lastMileGate === null) return null
-  return { owner: lastMileGate.owner === undefined ? null : lastMileGate.owner, provider: lastMileGate.provider || null, streaming: lastMileGate.streaming === true, streamCount: lastMileGate.streamCount || 0, until: lastMileGate.until || null }
+  return { owner: lastMileGate.owner === undefined ? null : lastMileGate.owner, provider: lastMileGate.provider || null, streaming: lastMileGate.streaming === true, streamCount: lastMileGate.streamCount || 0, until: lastMileGate.until || null, generation: lastMileGate.generation || null }
 }
-function logStreamLifecycle(phase, provider, owner, durationMs = null) {
+function logStreamLifecycle(phase, provider, owner, durationMs = null, gateOwned = undefined) {
   if (!provider.startsWith('ustc-')) return
   try {
     const at = Date.now()
@@ -1467,6 +1532,7 @@ function logStreamLifecycle(phase, provider, owner, durationMs = null) {
       provider, sessionId: owner === null ? null : owner, inflight: inFlightOf(provider), gate: streamGateEvidence(),
       turn: owner === null ? null : (sessionTurn.get(owner) ?? null),
       ...(durationMs === null ? {} : { durationMs }),
+      ...(gateOwned === undefined ? {} : { gateOwned }),
     })
   } catch { /* telemetry must never break a stream */ }
 }
@@ -1475,7 +1541,8 @@ function noteStreamStart(provider, owner = null) {
   lastMileLeases.delete(provider)
   inFlightStreams.set(provider, (inFlightStreams.get(provider) || 0) + 1)
   // A live stream owns the last-mile gate for its full duration, regardless of wall-clock time.
-  if (lastMileGate !== null && owner !== null && lastMileGate.owner === owner) {
+  const ownsGate = lastMileGate !== null && owner !== null && lastMileGate.owner === owner
+  if (ownsGate) {
     lastMileGate.streaming = true
     lastMileGate.streamCount = (lastMileGate.streamCount || 0) + 1
     lastMileGate.provider = provider
@@ -1483,7 +1550,9 @@ function noteStreamStart(provider, owner = null) {
   const sk = String(owner === null ? '' : owner) + '|' + provider
   const stack = streamStarts.get(sk) || []
   stack.push(Date.now()); streamStarts.set(sk, stack)
-  logStreamLifecycle('start', provider, owner)
+  // LM-01 audit: record whether this stream started while owning the pool-wide gate. In normal
+  // mode gate is null so this is false; in last-mile it must be true for every started stream.
+  logStreamLifecycle('start', provider, owner, null, ownsGate)
 }
 function noteStreamEnd(provider, owner = null) {
   if (typeof provider !== 'string' || provider === '') return
@@ -1818,7 +1887,10 @@ function returnCooling(sessionId, provider, now) {
   return true
 }
 
-/** Pick the key for one model call: sticky first, then the least-loaded healthy one. */
+/**
+ * Pick the key for one model call: sticky first, then the least-loaded healthy one.
+ * Pure read of the sticky map (STICKY-01): callers persist the chosen provider once at commit.
+ */
 export function pickPoolKey(keys, sessionId, allowed = null, now = Date.now()) {
   // Only providers the pool owns take part: a user-declared ustc-<name> row is theirs, and
   // the retired 'ustc-lb' must never be chosen again.
@@ -1861,7 +1933,6 @@ export function pickPoolKey(keys, sessionId, allowed = null, now = Date.now()) {
     // conversations use the remaining dollars instead of inheriting an exhausted default key.
     const picked = chooseLastMileTarget(entries, stickyProvider, null, now, false)
     if (picked === null) return null
-    if (typeof sessionId === 'string') setSticky(sessionId, picked.provider)
     return { provider: picked.provider, reason: stickyProvider === undefined ? 'new' : 'migrate' }
   }
   // Fresh allocations (a new conversation, a subagent's first step, or a conversation that must
@@ -1880,7 +1951,6 @@ export function pickPoolKey(keys, sessionId, allowed = null, now = Date.now()) {
   }
   let best = pool[0]
   for (const view of pool) if (isMoreIdle(view, best)) best = view
-  if (typeof sessionId === 'string') setSticky(sessionId, best.provider)
   return { provider: best.provider, reason: stickyProvider === undefined ? 'new' : 'migrate' }
 };
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
@@ -1991,7 +2061,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.39.2';
+const PLUGIN_VERSION = '3.39.3';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -2201,8 +2271,8 @@ export function apply(ctx, config) {
       if (typeof provider !== 'string' || !provider.startsWith('ustc-') || provider === PROVIDER) return
       const previous = poolSticky.get(sessionId)
       if (typeof previous !== 'string' || previous === provider || !previous.startsWith('ustc-') || previous === PROVIDER) return
-      setSticky(sessionId, provider)
       const at = Date.now()
+      setSticky(sessionId, provider, { at })
       let recorded = null
       try {
         recorded = meta.agent && meta.agent.model && typeof meta.agent.model.recordedSelection === 'function'
@@ -2303,7 +2373,7 @@ export function apply(ctx, config) {
             model: current.model,
             ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }),
           })
-          if (sessionId !== null) setSticky(sessionId, pick.provider)
+          if (sessionId !== null) setSticky(sessionId, pick.provider, { at: now })
           noteAllocation(pick.provider, sessionId)
           const depth = agent.options && Number.isFinite(agent.options.subagentDepth) ? agent.options.subagentDepth : 0
           const moveReason = comfortable.length > 0 ? reason : (lastMileRow !== null ? 'last-mile' : 'wall')
@@ -2441,7 +2511,7 @@ const streamRetryDepth = new WeakMap()
       // re-select it or log a bogus "lxy -> lxy migrate" move.
       if (toProvider !== fromProvider) {
         agent.model.select({ provider: toProvider, model, ...(reasoningEffort === undefined ? {} : { reasoningEffort }) })
-        setSticky(sessionId, toProvider)
+        setSticky(sessionId, toProvider, { at: now })
         appliedByPool.set(sessionId, toProvider)
         releaseLastMileLease(fromProvider, sessionId)
         noteAllocation(toProvider, sessionId)
@@ -2926,6 +2996,19 @@ const streamRetryDepth = new WeakMap()
             }
             await waitForResetReady(trackedProvider, null, options && options.signal ? options.signal : null)
           }
+          // LM-01: strict single-flight at dispatch as well as in pre-step. If last-mile mode is
+          // active and this conversation does not own the gate (for example the gate expired
+          // during a slow pre-step refresh), wait to acquire it before starting the stream.
+          if (trackedProvider !== null && trackedProvider.startsWith('ustc-') && trackedProvider !== PROVIDER && poolSnapshot !== null && Array.isArray(poolSnapshot.keys) && poolInLastMile(poolSnapshot.keys, Date.now())) {
+            const lastMileNowAtDispatch = () => poolSnapshot !== null && Array.isArray(poolSnapshot.keys) && poolInLastMile(poolSnapshot.keys, Date.now())
+            if (!ownsLastMileGate(session)) {
+              await waitForLastMileGate(session, trackedProvider, lastMileNowAtDispatch)
+            }
+            if (ownsLastMileGate(session) && lastMileGate !== null && !lastMileGate.streaming) {
+              lastMileGate.provider = trackedProvider
+              renewLastMileGate(session, Date.now())
+            }
+          }
           if (trackedProvider !== null) {
             noteStreamStart(trackedProvider, session)
             noteRequestStart(trackedProvider)
@@ -3328,8 +3411,9 @@ const streamRetryDepth = new WeakMap()
                   model: current.model,
                   ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }),
                 })
-                if (sessionId !== null) setSticky(sessionId, pick.provider)
-                lastPoolMove = { sessionId, from: deletedProvider, to: pick.provider, reason: 'deleted', changed: true, delegated: false, depth: 0, step: 0, at: Date.now() }
+                const moveAt = Date.now()
+                if (sessionId !== null) setSticky(sessionId, pick.provider, { at: moveAt })
+                lastPoolMove = { sessionId, from: deletedProvider, to: pick.provider, reason: 'deleted', changed: true, delegated: false, depth: 0, step: 0, at: moveAt }
                 noteMove(lastPoolMove)
               } catch { /* one bad agent must not stop the delete */ }
             }
@@ -3464,6 +3548,10 @@ const streamRetryDepth = new WeakMap()
         reserveTargetMargin: MIGRATE_TARGET_MARGIN_UNITS + 2,
       })
       if (decision === null) return
+      // STICKY-01: commit the final affinity exactly once, with the same timestamp as the switch
+      // record (a fresh allocation that happens to inherit its best key is a stay but still needs
+      // its affinity persisted for subsequent steps).
+      if (sessionId !== null) setSticky(sessionId, decision.provider, { at: now })
       if (decision.changed !== true) {
         // In last-mile, even staying on the inherited/current key takes the single-flight lease.
         if (decision.reason === 'last-mile' || inLastMileNow) {
@@ -3546,30 +3634,11 @@ const streamRetryDepth = new WeakMap()
       // Pool-wide last-mile gate: acquire BEFORE any refresh/await/decision and hold it until
       // this step's stream ends (noteStreamEnd). Strict single-flight eliminates concurrent holds
       // on the last dollars, including 8-conversation bursts over 5 near-empty keys.
-      if (currentId !== null && poolSnapshot !== null && poolInLastMile(poolSnapshot.keys, Date.now())) {
-        const waiter = String(sessionId || ('anonymous-' + currentId))
-        if (!lastMileGateQueue.some((q) => q.sessionId === waiter)) lastMileGateQueue.push({ sessionId: waiter, at: Date.now() })
-        while (true) {
-          const nowGate = Date.now()
-          if (lastMileGate !== null && !lastMileGate.streaming && lastMileGate.until <= nowGate) lastMileGate = null
-          while (lastMileGateQueue.length > 0 && nowGate - lastMileGateQueue[0].at > 120_000) lastMileGateQueue.shift()
-          if (poolSnapshot !== null && !poolInLastMile(poolSnapshot.keys, Date.now())) {
-            const ix = lastMileGateQueue.findIndex((q) => q.sessionId === waiter)
-            if (ix >= 0) lastMileGateQueue.splice(ix, 1)
-            break
-          }
-          const front = lastMileGateQueue[0]
-          if (front && front.sessionId === waiter && (lastMileGate === null || lastMileGate.owner === sessionId)) {
-            lastMileGateQueue.shift()
-            lastMileGate = { owner: sessionId, provider: currentId, until: Date.now() + 30_000, streaming: false, streamCount: 0 }
-            // Drop other waiters' spreading leases once the gate holder starts its serialized decision.
-            for (const [prov, lease] of lastMileLeases) {
-              if (!lease || lease.owner !== sessionId) lastMileLeases.delete(prov)
-            }
-            break
-          }
-          await new Promise((resolve) => setTimeout(resolve, 20))
-        }
+      // LM-01: the gate is renewed after every await below and re-verified before dispatch, so a
+      // slow quota refresh can never let this step outlive its gate and dispatch concurrently.
+      const isLastMileNow = () => poolSnapshot !== null && Array.isArray(poolSnapshot.keys) && poolInLastMile(poolSnapshot.keys, Date.now())
+      if (currentId !== null && currentId.startsWith('ustc-') && currentId !== PROVIDER && isLastMileNow()) {
+        await waitForLastMileGate(sessionId, currentId, isLastMileNow)
       }
       // Single-flight early lock in last-mile mode: take the current key's lease synchronously
       // before any await/refresh so two conversations cannot both decide to stay and race holds.
@@ -3601,6 +3670,7 @@ const streamRetryDepth = new WeakMap()
           const fresh = await reader.refreshProvider(currentId)
           replaceSnapshotRow(fresh)
         } catch { /* keep the cached view */ }
+        renewLastMileGate(sessionId, Date.now())
       }
       // Near-wall freshness: the cached snapshot can be up to a minute old. When the key we are on
       // is near its absolute reserve (or close to its legacy ratio wall), poll it once more (at
@@ -3621,6 +3691,7 @@ const streamRetryDepth = new WeakMap()
           const fresh = await reader.refreshProvider(currentId)
           replaceSnapshotRow(fresh)
         } catch { /* keep the cached view */ }
+        renewLastMileGate(sessionId, Date.now())
       }
       // Last-mile freshness: every call here is near the final dollars, so a stale settled/raw
       // reading is dangerous. Refresh the current key every step and the whole (tiny) pool at a bounded cadence.
@@ -3631,6 +3702,7 @@ const streamRetryDepth = new WeakMap()
           const fresh = await reader.refreshProvider(currentId)
           if (fresh && fresh.ok !== false) replaceSnapshotRow(fresh)
         } catch { /* keep the cached row */ }
+        renewLastMileGate(sessionId, Date.now())
       }
       if (snapshotInLastMile && snapshotNow - lastLastMileRefreshAt >= LAST_MILE_REFRESH_MS) {
         lastLastMileRefreshAt = snapshotNow
@@ -3641,6 +3713,7 @@ const streamRetryDepth = new WeakMap()
             if (fresh && fresh.ok !== false) replaceSnapshotRow(fresh)
           } catch { /* keep the cached row */ }
         }))
+        renewLastMileGate(sessionId, Date.now())
       }
       // A sibling's 422 can run the fail-safe microtask while this pre-step awaits the resume /
       // near-wall refresh above. Re-read the model cursor before deciding: using the captured
@@ -3706,23 +3779,52 @@ const streamRetryDepth = new WeakMap()
       if (snapshotInLastMile) {
         const deadline = Date.now() + 30_000
         let lastWaitRefresh = 0
-        while ((decision === null || Date.now() < deadline)) {
+        for (;;) {
           const nowCheck = Date.now()
+          if (!isLastMileNow()) {
+            // Last-mile ended while waiting (e.g. a window reset). Release a provisional gate we
+            // still own so the next last-mile episode starts clean.
+            if (lastMileGate !== null && lastMileGate.owner === sessionId && !lastMileGate.streaming) lastMileGate = null
+            break
+          }
+          const decisionProvider = decision ? decision.provider : null
           const currentRowNow = snapshotKeys.find((row) => row && row.provider === current.provider) || null
           const currentHead = currentRowNow ? budgetHealth(currentRowNow, nowCheck).headroom : null
           const currentNeedsOut = currentRowNow === null || !usable(currentRowNow) || currentHead === null || currentHead <= DRAINED_REMAINING_UNITS || lastMileBusy(current.provider, nowCheck, sessionId)
-          const targetRowNow = snapshotKeys.find((row) => row && row.provider === decision.provider) || null
+          const targetRowNow = decisionProvider === null ? null : (snapshotKeys.find((row) => row && row.provider === decisionProvider) || null)
           const targetHead = targetRowNow ? budgetHealth(targetRowNow, nowCheck).headroom : null
           const decisionUsable = targetRowNow !== null && usable(targetRowNow) && targetHead !== null && targetHead > DRAINED_REMAINING_UNITS
-          const targetBusy = decision.provider !== current.provider && lastMileBusy(decision.provider, nowCheck, sessionId)
-          const stuck = decision === null ? true : ((decision.provider === current.provider && currentNeedsOut)
+          const targetBusy = decisionProvider !== null && decisionProvider !== current.provider && lastMileBusy(decisionProvider, nowCheck, sessionId)
+          const stuck = decision === null ? true : ((decisionProvider === current.provider && currentNeedsOut)
             || !decisionUsable || targetBusy)
-          if (!stuck && !lastMileGateHeldByOther(sessionId, nowCheck)) {
-            lastMileGate = { owner: sessionId, provider: decision.provider, until: Date.now() + 15_000, streaming: false, streamCount: 0 }
+          const heldByOther = lastMileGateHeldByOther(sessionId, nowCheck)
+          const haveGate = ownsLastMileGate(sessionId)
+          if (!heldByOther && !stuck) {
+            if (!haveGate) {
+              // LM-01: the gate expired or was taken while we refreshed. Re-enter the FIFO queue
+              // and wait; never dispatch on a stale claim. Re-evaluate after re-acquiring.
+              await waitForLastMileGate(sessionId, current.provider, isLastMileNow)
+              continue
+            }
+            if (lastMileGate !== null && lastMileGate.owner === sessionId && !lastMileGate.streaming) {
+              lastMileGate.provider = decision.provider
+              renewLastMileGate(sessionId, nowCheck)
+            }
             break
           }
-          if (Date.now() >= deadline) break
+          if (!heldByOther && Date.now() >= deadline) {
+            // Bounded wait for a free target: all keys drained/busy can still let this step try
+            // after 30s (existing emergency behaviour), but it must hold the single-flight gate.
+            if (!haveGate) {
+              await waitForLastMileGate(sessionId, current.provider, isLastMileNow)
+              continue
+            }
+            break
+          }
+          // Gate belongs to another session, or a free target has not appeared yet: keep waiting.
+          // A deadline never lets this step bypass someone else's single-flight gate.
           await new Promise((resolve) => setTimeout(resolve, 45))
+          renewLastMileGate(sessionId, Date.now())
           const refreshNow = Date.now()
           if (poolSnapshot !== null && refreshNow - lastWaitRefresh >= 180) {
             lastWaitRefresh = refreshNow
@@ -3732,6 +3834,7 @@ const streamRetryDepth = new WeakMap()
                 if (fresh && fresh.ok !== false) replaceSnapshotRow(fresh)
               } catch { /* keep row */ }
             }))
+            renewLastMileGate(sessionId, Date.now())
           }
           snapshotKeys = (poolSnapshot === null ? [] : (poolSnapshot.keys || []))
             .filter((entry) => entry === null || typeof entry === 'undefined' || !wasRemoved(entry.provider))
@@ -3761,6 +3864,7 @@ const streamRetryDepth = new WeakMap()
         if (decision.changed && decision.provider !== current.provider && (decision.reason === 'reserve' || decision.reason === 'migrate' || decision.reason === 'last-mile' || decision.reason === 'unhealthy')) {
           try {
             const fresh = await reader.refreshProvider(decision.provider)
+            renewLastMileGate(sessionId, Date.now())
             if (fresh && fresh.ok !== false) {
               replaceSnapshotRow(fresh)
               const recheckedKeys = snapshotKeys.map((row) => (row && row.provider === decision.provider ? fresh : row))
@@ -3784,10 +3888,51 @@ const streamRetryDepth = new WeakMap()
                 finalDecision = null
               }
             }
-          } catch { /* keep original decision if the extra poll failed */ }
+          } catch { /* keep original decision if the extra poll failed */
+            renewLastMileGate(sessionId, Date.now())
+          }
+        }
+        // LM-01 final guard: immediately before commit/dispatch, verify the gate again. If it was
+        // lost while we rechecked the target (or expired during a long poll), wait to re-acquire
+        // and re-evaluate against the latest snapshot; never call next() on a stale gate claim.
+        if (poolSnapshot !== null && Array.isArray(poolSnapshot.keys) && poolInLastMile(poolSnapshot.keys, Date.now())
+          && !ownsLastMileGate(sessionId)) {
+          await waitForLastMileGate(sessionId, finalDecision ? finalDecision.provider : current.provider, isLastMileNow)
+          renewLastMileGate(sessionId, Date.now())
+          if (finalDecision !== null) {
+            let latest = current
+            try {
+              const nowSel = agent && agent.model && typeof agent.model.current === 'function' ? agent.model.current() : null
+              if (nowSel && typeof nowSel.provider === 'string') latest = nowSel
+            } catch { /* keep current */ }
+            if (latest.provider === current.provider) {
+              const rowsAfterGate = (poolSnapshot === null ? [] : (poolSnapshot.keys || []))
+                .filter((entry) => entry === null || typeof entry === 'undefined' || !wasRemoved(entry.provider))
+                .map((entry) => {
+                  if (!entry) return entry
+                  const recoveredHold = clearRecoveredBudgetHold(entry, Date.now(), poolInLastMile(poolSnapshot && poolSnapshot.keys, Date.now()) ? DRAINED_REMAINING_UNITS : null)
+                  let row = recoveredHold && entry.rateLimited === true ? { ...entry, rateLimited: false } : entry
+                  row = reviveBlockedRow(row, Date.now())
+                  if (enabledOverride.has(entry.provider) && row.enabled !== enabledOverride.get(entry.provider)) row = { ...row, enabled: enabledOverride.get(entry.provider) }
+                  row = { ...row, rpmUsed: requestsLastMinute(entry.provider, Date.now()), inflight: inFlightOf(entry.provider) }
+                  if (rateLimitedFor(entry.provider, Date.now()) <= 0) return row.rateLimited === true ? { ...row, rateLimited: false } : row
+                  return row.rateLimited === true ? row : { ...row, rateLimited: true }
+                })
+              finalDecision = nextSelectionFor(latest, rowsAfterGate, sessionId, {
+                allowed, delegated: depth > 0, fresh: firstStep,
+                previouslyPooled: previouslyPooledFn(),
+                now: Date.now(),
+              })
+            } else {
+              finalDecision = null
+            }
+          }
         }
         if (finalDecision !== null) {
-          if (lastMileGate !== null && lastMileGate.owner === sessionId) lastMileGate.provider = finalDecision.provider
+          if (lastMileGate !== null && lastMileGate.owner === sessionId && !lastMileGate.streaming) lastMileGate.provider = finalDecision.provider
+          if (lastMileGate !== null && lastMileGate.owner === sessionId && !lastMileGate.streaming && poolSnapshot !== null && !poolInLastMile(poolSnapshot.keys, Date.now())) {
+            lastMileGate = null
+          }
           if (finalDecision.changed) {
             appliedByPool.set(sessionId, finalDecision.provider)
             if (sessionId !== null && (finalDecision.reason === 'reserve' || finalDecision.reason === 'rpm')) noteVoluntaryLeave(sessionId, current.provider, Date.now())
@@ -3802,19 +3947,23 @@ const streamRetryDepth = new WeakMap()
             noteAllocation(finalDecision.provider, sessionId)
           } else if (finalDecision.reason === 'last-mile') {
             noteAllocation(finalDecision.provider, sessionId)
-          } else if (snapshotInLastMile && finalDecision.provider === current.provider) {
+          } else if (isLastMileNow() && finalDecision.provider === current.provider) {
             // Staying on a tiny-remaining key also takes the single-flight lease so another
             // conversation cannot dispatch a concurrent hold onto the same last dollars.
             noteAllocation(finalDecision.provider, sessionId)
           }
-          lastPoolMove = { sessionId, from: current.provider, to: finalDecision.provider, reason: finalDecision.reason, changed: finalDecision.changed, delegated: depth > 0, depth, step, at: Date.now() }
+          const moveAt = Date.now()
+          // STICKY-01: the decision functions are pure; persist the final affinity once, with the
+          // same timestamp as the switch record (or the retained stay).
+          if (sessionId !== null) setSticky(sessionId, finalDecision.provider, { at: moveAt })
+          lastPoolMove = { sessionId, from: current.provider, to: finalDecision.provider, reason: finalDecision.reason, changed: finalDecision.changed, delegated: depth > 0, depth, step, at: moveAt }
           noteMove(lastPoolMove)
         }
       }
     } catch (error) {
       // Never break a step, but never hide the failure either: a swallowed error here means the
       // pool silently stops balancing while the card still looks healthy.
-      if (lastMileGate !== null && lastMileGate.owner === (agent && agent.session && agent.session.id)) lastMileGate = null
+      if (lastMileGate !== null && lastMileGate.owner === (agent && agent.session && agent.session.id) && !lastMileGate.streaming) lastMileGate = null
       try { const ix = lastMileGateQueue.findIndex((q) => q.sessionId === (agent && agent.session && agent.session.id)); if (ix >= 0) lastMileGateQueue.splice(ix, 1) } catch { /* ignore */ }
       lastStepError = { error: String(error && (error.message || error)).slice(0, 160), at: Date.now() }
     }

@@ -9,6 +9,13 @@
 - 卡片里当前会话用的那把 Key 带 `*`，与模型选择器里选中的 provider 一致。
 - 2.0.0 之前由独立的 `dsh-ustc-provider-manager` 插件承担号池；该插件已归档，功能并入本插件。
 
+## 3.39.3 LM-01 last-mile 闸门竞态与 STICKY-01 亲和单次提交（2026-12-31）
+
+- **来源**：2026-12-31 每日 Key 切换路径审计（窗口 2026-12-30 00:15→2026-12-31 00:15）：22/22 切换选择合理、0 阻塞；首次真实 last-mile 负载（6 条 last-mile 切换）暴露两条非阻塞问题：LM-01（5/66 条 last-mile 流启动时 gate owner 属另一会话且 streaming=false，实际并发重叠 0）与 STICKY-01（单次决策内 sticky 反复翻转 89 条 set/66 次反向，2 次日志时钟倒退、2/5 条伪 provider-change）。
+- **LM-01 修复**：`lastMileGate` 增加单调 `generation`；非 streaming 待命 TTL 提高到 60s，pre-step 在每个 `await` 后调用 `renewLastMileGate` 续租；last-mile 等待循环不再因 30s 自由目标等待期限而绕过其他会话持有的闸门；目标复核 await 后、提交/`next()` 前再次校验所有权，若已丢失则重新排队获取并基于最新快照重算决策；`llm/stream` 在 last-mile 起流前也做一次所有权检查；stream start 日志新增 `gateOwned` 字段，gate 证据新增 `generation`。FIFO 等待者循环刷新自身时间戳，长于 2 分钟的流不会让其排队项被误清。
+- **STICKY-01 修复**：`pickPoolKey` / `nextSelectionFor` 改为纯函数不再写 sticky；`agent/inbox/claimed` 与 `agent/pre-step` 仅在最终 decision 提交时调用一次 `setSticky(sessionId, provider, { at })`，且与 switch/迁移记录使用相同 `at` 时间戳；外部变更 `provider-change` 在更新亲和后用同一时间戳记录；sticky 持久化在调度时捕获目标路径（避免临时 DSH_HOME 失效后把测试亲和写入真实 sticky 文件）。
+- **验证**：本地全量 `node --test` **274/274 pass**（新增 LM-01 闸门过期/截止时间竞态测试、STICKY-01 纯函数与单次 set/时间序测试；更新两处依赖隐式 sticky 写入的旧单测）；valentines 快照全量 **274/274 pass**；Invictus 已安装 3.39.3 并 active。
+
 ## 3.39.2 DATA-01：凭据服务未就绪宽限、unhealthy 迁移原因与 sticky 审计（2026-12-30）
 
 - **来源**：2026-12-30 每日 Key 切换路径审计（窗口 2026-12-29 00:15 → 2026-12-30 00:15）。窗内 8 条 switch：合理 7、非阻塞 1（S04）、阻塞 0；S04 为 plugin-apply 后 6ms 的全 Key 探测失败 `no-key:no-credentials-service` 被 `usable()` 立即判死，30s 后已恢复的 wmw 仍用失败旧快照被 `sticky` 迁到 lja（仅损 prompt cache，无 422）。

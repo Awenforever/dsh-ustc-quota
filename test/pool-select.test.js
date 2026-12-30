@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { pickPoolKey, nextSelectionFor, usable, mustRotateDefault, FAILURE_GRACE_MS, WALL_RATIO, isRateLimitMessage, parseRateLimitReset, rateLimitedFor, classifyUpstreamStatus, upstreamStatusOf, RESUME_REFRESH_MS, budgetHoldUntil } from '../index.js'
+import { pickPoolKey, nextSelectionFor, setSticky, usable, mustRotateDefault, FAILURE_GRACE_MS, WALL_RATIO, isRateLimitMessage, parseRateLimitReset, rateLimitedFor, classifyUpstreamStatus, upstreamStatusOf, RESUME_REFRESH_MS, budgetHoldUntil } from '../index.js'
 
 const key = (provider, ratios, blocked = false) => ({
   provider,
@@ -17,17 +17,36 @@ test('a new conversation takes the least loaded key', () => {
 
 test('a conversation stays on its key while the wall is far', () => {
   const keys = [key('ustc-a', [0.5, 0.6]), key('ustc-b', [0.1, 0.1])]
-  assert.equal(pickPoolKey(keys, 'session-2').provider, 'ustc-b')
+  const first = pickPoolKey(keys, 'session-2')
+  assert.equal(first.provider, 'ustc-b')
+  setSticky('session-2', first.provider)
   // The same session must not be moved just because another key got quieter.
   assert.equal(pickPoolKey(keys, 'session-2').reason, 'sticky')
 })
 
 test('a conversation moves once its key reaches the wall', () => {
   const keys = [key('ustc-a', [0.95, 0.95]), key('ustc-b', [0.1, 0.1])]
-  assert.equal(pickPoolKey(keys, 'session-3').provider, 'ustc-b')
+  const first = pickPoolKey(keys, 'session-3')
+  assert.equal(first.provider, 'ustc-b')
+  setSticky('session-3', first.provider)
   const heard = pickPoolKey([key('ustc-a', [0.96, 0.96]), key('ustc-b', [0.2, 0.2])], 'session-3')
   assert.equal(heard.provider, 'ustc-b')
   assert.equal(heard.reason, 'sticky', 'the quiet key is still the sticky one')
+})
+
+test('STICKY-01: pickPoolKey and nextSelectionFor are pure decisions (no sticky writes)', () => {
+  const walled = [key('ustc-a', [0.95, 0.95]), key('ustc-b', [0.1, 0.1])]
+  setSticky('sess-sticky-pure-pick', 'ustc-a')
+  const first = pickPoolKey(walled, 'sess-sticky-pure-pick')
+  assert.equal(first.provider, 'ustc-b')
+  assert.equal(first.reason, 'migrate')
+  const second = pickPoolKey(walled, 'sess-sticky-pure-pick')
+  assert.equal(second.reason, 'migrate', 'pickPoolKey must not persist its pick itself: ' + JSON.stringify(second))
+  const healthy = [key('ustc-a', [0.5, 0.6]), key('ustc-b', [0.1, 0.1])]
+  setSticky('sess-sticky-pure-next', 'ustc-b')
+  const stay = nextSelectionFor({ provider: 'ustc-a', model: 'm' }, healthy, 'sess-sticky-pure-next', { allowed: new Set(['ustc-a', 'ustc-b']) })
+  assert.equal(stay.changed, false)
+  assert.equal(pickPoolKey(healthy, 'sess-sticky-pure-next').provider, 'ustc-b', 'nextSelectionFor must not rewrite sticky to the current key; the caller commits the final decision once')
 })
 
 test('blocked keys are never chosen', () => {

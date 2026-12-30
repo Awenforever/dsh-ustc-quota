@@ -896,6 +896,80 @@ test('3.35.3 last-mile gate: a live stream longer than the 15s wait-TTL keeps th
   }
 })
 
+test('3.39.3 LM-01: a pre-step that loses its gate cannot dispatch past the wait deadline while another session owns it', async (t) => {
+  const keys = [{ id: 'lg1', credential: 'USTC_POOL_LG1_API_KEY' }, { id: 'lg2', credential: 'USTC_POOL_LG2_API_KEY' }]
+  // Both keys have >$1 and <=$5 headroom -> last-mile mode.
+  const { hooks, home } = await mount(t, { keys, ratios: { USTC_POOL_LG1_API_KEY: 0.955, USTC_POOL_LG2_API_KEY: 0.965 } })
+  const originalFetch = globalThis.fetch
+  let releaseFetch = null
+  let fetchStartedResolve = null
+  const fetchStarted = new Promise((resolve) => { fetchStartedResolve = resolve })
+  const gate = new Promise((resolve) => { releaseFetch = resolve })
+  let blockedOnce = false
+  globalThis.fetch = async (url, init) => {
+    const auth = String((init && init.headers && init.headers.authorization) || '')
+    if (!blockedOnce && auth.includes('USTC_POOL_LG1_API_KEY') && !String(url).includes('/user/info')) {
+      blockedOnce = true
+      fetchStartedResolve()
+      await gate
+    }
+    return originalFetch(url, init)
+  }
+  t.after(() => { globalThis.fetch = originalFetch })
+  const pre = preStep(hooks)[0]
+  const agentA = makeAgent('ustc-lg1', 'gate-A-lm01')
+  const agentB = makeAgent('ustc-lg2', 'gate-B-lm01')
+  const realNow = Date.now
+  let clockOffset = 0
+  let aDone = false
+  let bDone = false
+  const prev = process.env.NODE_TEST_CONTEXT
+  delete process.env.NODE_TEST_CONTEXT
+  try {
+    const aPromise = pre({ agent: agentA.agent, step: 1, turn: 1 }, () => {})
+    aPromise.then(() => { aDone = true })
+    await fetchStarted
+    // A's gate TTL expires while its refresh is still awaiting (simulated clock jump).
+    Date.now = () => realNow() + clockOffset
+    clockOffset = 70_000
+    const bPromise = pre({ agent: agentB.agent, step: 1, turn: 1 }, () => {})
+    bPromise.then(() => { bDone = true })
+    await Promise.race([bPromise, sleep(4000).then(() => { throw new Error('B did not take over the expired gate') })])
+    assert.equal(bDone, true)
+    // B owns the gate (non-streaming until its stream starts). A resumes and must wait for it.
+    releaseFetch()
+    await sleep(120)
+    assert.equal(aDone, false, 'A must not finish pre-step while B owns the gate')
+    // Even after A's 30s free-target wait deadline expires, a gate owned by B still blocks dispatch.
+    clockOffset = 110_000
+    await sleep(160)
+    assert.equal(aDone, false, 'A must never bypass another session\'s last-mile gate by deadline: ' + JSON.stringify(agentA.selects))
+    // Start and finish B's stream: stream start must record gateOwned=true, and ending it releases the gate.
+    const streamHook = (hooks.get('llm/stream') || [])[0]
+    assert.ok(streamHook, 'llm/stream hook exists')
+    const streamB = streamHook(
+      { sessionId: 'gate-B-lm01', provider: 'ustc-lg2', model: 'deepseek-flash' },
+      () => (async function* () { yield { type: 'text-delta', text: 'B' }; yield { type: 'finish', reason: { kind: 'stop' } } })(),
+    )
+    const iteratorB = streamB[Symbol.asyncIterator]()
+    const firstB = await iteratorB.next()
+    assert.equal(firstB.value.type, 'text-delta')
+    const lines = readFileSync(join(home, 'dsh-ustc-quota.switches.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    const startB = lines.find((r) => r.type === 'stream' && r.phase === 'start' && r.sessionId === 'gate-B-lm01')
+    assert.ok(startB, 'B stream start is logged')
+    assert.equal(startB.gateOwned, true, 'B must own the last-mile gate at stream start: ' + JSON.stringify(startB.gate))
+    assert.equal(startB.gate && startB.gate.owner, 'gate-B-lm01')
+    for (;;) { const nx = await iteratorB.next(); if (nx.done) break }
+    await Promise.race([aPromise, sleep(4000).then(() => { throw new Error('A did not acquire the gate after B ended') })])
+    assert.equal(aDone, true)
+    assert.equal(agentA.selects.length, 0, 'A stays on its own key after re-acquiring the gate')
+  } finally {
+    Date.now = realNow
+    releaseFetch()
+    if (prev === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = prev
+  }
+})
+
 test('LOG-01: pre-step switch records carry the host turn number, instanceId and enabled flags', async (t) => {
   const keys = [{ id: 'a', credential: 'USTC_POOL_A_API_KEY' }, { id: 'b', credential: 'USTC_POOL_B_API_KEY' }]
   const { hooks, home } = await mount(t, { keys, ratios: { USTC_POOL_A_API_KEY: 0.98, USTC_POOL_B_API_KEY: 0.1 } })
@@ -1027,6 +1101,42 @@ test('LOG-GAP-01: sticky affinity load/set/evict are audited in the durable swit
     assert.equal(oldest.limit, 512)
     const sets = readEvents().filter((r) => r.type === 'sticky' && r.action === 'set')
     assert.equal(sets.length >= 513, true, 'each changed sticky value is audited')
+  } finally {
+    if (prev === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = prev
+  }
+})
+
+test('STICKY-01: one decision commits one sticky set, aligned with its switch record and without provider-change noise', async (t) => {
+  const keys = [{ id: 's1', credential: 'USTC_POOL_S1_API_KEY' }, { id: 's2', credential: 'USTC_POOL_S2_API_KEY' }]
+  const { hooks, home } = await mount(t, { keys, ratios: { USTC_POOL_S1_API_KEY: 0.98, USTC_POOL_S2_API_KEY: 0.1 } })
+  const mod = await import('../index.js')
+  const prev = process.env.NODE_TEST_CONTEXT
+  delete process.env.NODE_TEST_CONTEXT
+  try {
+    mod.forgetStickyMemory()
+    writeFileSync(join(home, 'dsh-ustc-quota.sticky.json'), JSON.stringify({
+      version: 1,
+      sticky: { 'session-sticky-single': 'ustc-s1' },
+    }), 'utf8')
+    const { agent, selects } = makeAgent('ustc-s1', 'session-sticky-single')
+    await preStep(hooks)[0]({ agent, step: 7, turn: 3 }, () => {})
+    await sleep(20)
+    const lines = readFileSync(join(home, 'dsh-ustc-quota.switches.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    const switches = lines.filter((r) => r.type === 'switch' && r.sessionId === 'session-sticky-single')
+    assert.equal(switches.length, 1, 'one switch record: ' + JSON.stringify(switches))
+    assert.equal(switches[0].changed, true)
+    assert.equal(switches[0].reason, 'reserve')
+    const stickies = lines.filter((r) => r.type === 'sticky' && r.action === 'set' && r.sessionId === 'session-sticky-single')
+    assert.equal(stickies.length, 1, 'one final decision must produce exactly one sticky set: ' + JSON.stringify(stickies))
+    assert.equal(stickies[0].from, 'ustc-s1')
+    assert.equal(stickies[0].to, 'ustc-s2')
+    assert.ok(stickies[0].at <= switches[0].at, 'sticky set must not postdate its switch record: ' + JSON.stringify({ sticky: stickies[0].at, sw: switches[0].at }))
+    for (let i = 1; i < lines.length; i += 1) {
+      assert.ok(lines[i].at >= lines[i - 1].at, 'log timestamps must not go backwards at line ' + (i + 1))
+    }
+    assert.equal(lines.filter((r) => r.type === 'provider-change' && r.sessionId === 'session-sticky-single').length, 0, 'the real provider stayed s1 before the switch; no external change')
+    assert.equal(selects.length, 1)
+    assert.equal(selects[0].provider, 'ustc-s2')
   } finally {
     if (prev === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = prev
   }
