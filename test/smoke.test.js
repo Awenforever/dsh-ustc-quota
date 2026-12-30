@@ -154,7 +154,7 @@ test('the pre-step hook reaches its decision instead of dying inside the try blo
   // Counters must exist and be numbers: the 40-record ring is evicted by ordinary traffic, so
   // acceptance reads totals that cannot disappear.
   assert.equal(typeof body.counts, 'object', 'the route must expose move counters')
-  for (const field of ['total', 'changed', 'sticky', 'new', 'migrate', 'delegated', 'firstStep', 'sessions']) {
+  for (const field of ['total', 'changed', 'sticky', 'new', 'migrate', 'unhealthy', 'delegated', 'firstStep', 'sessions']) {
     assert.equal(typeof body.counts[field], 'number', 'counter ' + field + ' must be numeric: ' + JSON.stringify(body.counts))
   }
 })

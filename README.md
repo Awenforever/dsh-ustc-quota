@@ -9,6 +9,15 @@
 - 卡片里当前会话用的那把 Key 带 `*`，与模型选择器里选中的 provider 一致。
 - 2.0.0 之前由独立的 `dsh-ustc-provider-manager` 插件承担号池；该插件已归档，功能并入本插件。
 
+## 3.39.2 DATA-01：凭据服务未就绪宽限、unhealthy 迁移原因与 sticky 审计（2026-12-30）
+
+- **来源**：2026-12-30 每日 Key 切换路径审计（窗口 2026-12-29 00:15 → 2026-12-30 00:15）。窗内 8 条 switch：合理 7、非阻塞 1（S04）、阻塞 0；S04 为 plugin-apply 后 6ms 的全 Key 探测失败 `no-key:no-credentials-service` 被 `usable()` 立即判死，30s 后已恢复的 wmw 仍用失败旧快照被 `sticky` 迁到 lja（仅损 prompt cache，无 422）。
+- **修复**：
+  - `usable()`：`no-key:no-credentials-service`（宿主凭据服务未就绪）改按探测失败宽限处理，`failingMs` 未超过 `FAILURE_GRACE_MS`（120s）时仍可用；`unauthorized` 与真正的 `no-key:*`（如 `store-has-no-such-ref`）仍立即判不可用。
+  - `nextSelectionFor()`：已存在会话因源 Key 不可用（blocked/rate-limited/probe-failed/unauthorized/removed）被迫迁移时记录 `reason: "unhealthy"`，不再沿用 `pickPoolKey` 的 `sticky`（或 `new`）标签；`moveCounts` 新增 `unhealthy` 计数，pre-step 对 `unhealthy` 迁移同样做提交前目标刷新复核。`sticky` 现在只表示未改变源 Key 的亲和保留。
+  - **sticky 审计（LOG-GAP-01）**：`switches.jsonl` 新增 `type:"sticky"` 事件，`action` 为 `load`（重载时恢复的 sticky 映射与 count）、`set`（仅在值变化时记录，from/to/sessionId）、`evict`（超过 512 上限时的 LRU 淘汰，from/to:null/limit），与 switch 同文件持久化。
+- **验证**：本地全量 `node --test` **271/271 pass**（新增 DATA-01 宽限/不迁移/迁移原因与 sticky load/set/evict 审计测试）；valentines 全量 **271/271 pass**；Invictus 已安装 3.39.2 并 active。
+
 ## 3.39.1 挂起预算默认 15 分钟（2026-12-30）
 
 - 按用户 2026-12-30 05:28 指示，`channelRetryBudgetMs` 默认值由 180000ms（3 分钟）调整为 **900000ms（15 分钟）**，配置上限放宽到 3600000ms；设 0 仍可关闭挂起重试。其余 3.39.0 行为不变（指数退避 1s→15s、模型组 401/403/404 长期冷却 10min、预算耗尽聚合返回通道错误并标 `CHANNEL_RETRY_EXHAUSTED`）。

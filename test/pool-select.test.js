@@ -105,6 +105,55 @@ test('a persisted failure does move it', () => {
   assert.equal(move.provider, 'ustc-b')
 })
 
+test('DATA-01: credentials service not ready is a probe gap, not a dead key', () => {
+  // 2026-12-30 audit S04: for the first ~30s after plugin-apply every quota probe failed with
+  // no-key:no-credentials-service. usable() treated that as fatal and moved a healthy session
+  // away from wmw (destroying its prompt cache). It is a transient host-readiness failure.
+  const row = (failingMs, error = 'no-key:no-credentials-service') => ({
+    provider: 'ustc-wmw', enabled: true, ok: false, error, failingMs, windows: [],
+  })
+  assert.equal(usable(row(0)), true, 'initial service startup must not mark the key dead')
+  assert.equal(usable(row(30_000)), true, '30s after apply is still inside the grace')
+  assert.equal(usable(row(FAILURE_GRACE_MS + 1)), false, 'past the grace it is unusable like any failed probe')
+  assert.equal(usable(row(0, 'no-key:store-has-no-such-ref')), false, 'a genuinely missing key stays fatal at once')
+  assert.equal(usable(row(0, 'unauthorized')), false, 'an auth rejection stays fatal at once')
+})
+
+test('DATA-01: a stale sticky target cannot pull a conversation off its healthy key during the apply gap', async () => {
+  const mod = await import('../index.js')
+  const now = 9_000_000
+  const keys = [
+    {
+      provider: 'ustc-wmw', enabled: true, ok: false, error: 'no-key:no-credentials-service',
+      failingMs: 26_000, measured: false,
+      windows: [
+        { id: '3h', limit: 30, used: 0, ratio: 0 },
+        { id: '24h', limit: 100, used: 4.036, ratio: 0.04036 },
+      ],
+    },
+    {
+      provider: 'ustc-lja', enabled: true, ok: true,
+      windows: [
+        { id: '3h', limit: 30, used: 13.2, ratio: 0.44 },
+        { id: '12h', limit: 70, used: 30.8, ratio: 0.44 },
+      ],
+    },
+  ]
+  const allowed = new Set(['ustc-wmw', 'ustc-lja'])
+  mod.setSticky('sess-data01', 'ustc-lja')
+  const stay = mod.nextSelectionFor({ provider: 'ustc-wmw', model: 'm', reasoningEffort: 'high' }, keys, 'sess-data01', { allowed, now })
+  assert.equal(stay.changed, false, 'a transient probe gap must not move a healthy session: ' + JSON.stringify(stay))
+  assert.equal(stay.provider, 'ustc-wmw')
+  // Once the grace expires the source really is unusable; even when sticky points at the target,
+  // the changed record must say unhealthy, never sticky.
+  mod.setSticky('sess-data01', 'ustc-lja')
+  keys[0].failingMs = FAILURE_GRACE_MS + 1
+  const moved = mod.nextSelectionFor({ provider: 'ustc-wmw', model: 'm', reasoningEffort: 'high' }, keys, 'sess-data01', { allowed, now })
+  assert.equal(moved.changed, true, JSON.stringify(moved))
+  assert.equal(moved.provider, 'ustc-lja')
+  assert.equal(moved.reason, 'unhealthy', 'a forced move off an unusable key must not be recorded as sticky: ' + JSON.stringify(moved))
+})
+
 test('a blocked key is unusable immediately, with no grace', () => {
   const keys = [key('ustc-a', [0.1, 0.1]), key('ustc-b', [0.2, 0.2])]
   keys[0].enabled = false
@@ -406,7 +455,7 @@ test('migration margin compares only windows both keys report', async () => {
   assert.equal(later.changed, false, 'a 5-point gap on the shared windows must not move: ' + JSON.stringify(later))
 })
 
-test('S2: blocking the key the conversation is on records reason migrate (not new)', async () => {
+test('S2: blocking the key the conversation is on records reason unhealthy (not new/sticky/migrate)', async () => {
   const { nextSelectionFor } = await import('../index.js')
   const now = 4_000_000
   const keys = [
@@ -423,7 +472,7 @@ test('S2: blocking the key the conversation is on records reason migrate (not ne
   const third = nextSelectionFor({ provider: 'ustc-a', model: 'm' }, keys, 'sess-s2', { allowed, fresh: false, now: now + 9_000 })
   assert.equal(third.changed, true, 'blocking the current key must move the conversation: ' + JSON.stringify(third))
   assert.equal(third.provider, 'ustc-b')
-  assert.equal(third.reason, 'migrate', 'a moved conversation must not be recorded as a fresh allocation: ' + JSON.stringify(third))
+  assert.equal(third.reason, 'unhealthy', 'a forced move off a blocked key must say unhealthy: ' + JSON.stringify(third))
 })
 
 test('de-held usage: a reservation spike does not mark the key exhausted', async () => {

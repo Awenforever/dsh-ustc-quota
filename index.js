@@ -73,6 +73,9 @@ function ensureStickyLoaded() {
       }
     }
   } catch { /* first run or unreadable: start empty */ }
+  // LOG-GAP-01: record what a reload restored, so a later sticky decision can be traced back to
+  // the persisted snapshot or to a later change. Best effort, never part of the decision.
+  logStickyAudit('load', { count: poolSticky.size, sticky: Object.fromEntries(poolSticky) })
 }
 function persistStickySoon() {
   if (stickyPersistTimer !== null) return
@@ -114,15 +117,30 @@ function rememberOwned(providers) {
 
 /** Remember a conversation's key without letting the map grow forever. */
 export function setSticky(sessionId, provider) {
-  const unchanged = poolSticky.get(sessionId) === provider
+  const previous = poolSticky.get(sessionId)
+  const unchanged = previous === provider
   poolSticky.delete(sessionId)
   poolSticky.set(sessionId, provider)
   while (poolSticky.size > STICKY_LIMIT) {
     const oldest = poolSticky.keys().next()
     if (oldest.done === true) break
+    const evictedProvider = poolSticky.get(oldest.value)
     poolSticky.delete(oldest.value)
+    logStickyAudit('evict', {
+      sessionId: typeof oldest.value === 'string' ? oldest.value : null,
+      from: typeof evictedProvider === 'string' ? evictedProvider : null,
+      to: null,
+      limit: STICKY_LIMIT,
+    })
   }
-  if (!unchanged) persistStickySoon()
+  if (!unchanged) {
+    persistStickySoon()
+    logStickyAudit('set', {
+      sessionId: typeof sessionId === 'string' ? sessionId : null,
+      from: typeof previous === 'string' ? previous : null,
+      to: typeof provider === 'string' ? provider : null,
+    })
+  }
 }
 let poolLastCall = null
 
@@ -439,7 +457,11 @@ export function nextSelectionFor(current, keys, sessionId, options = {}) {
     model: current.model,
     ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }),
     changed: true,
-    reason: pick.reason,
+    // DATA-01: a changed move is never caused by sticky affinity. When an established
+    // conversation is forced off a key that is no longer usable (blocked, rate-limited,
+    // probe-failed, unauthorized or removed), say so instead of borrowing pickPoolKey's
+    // 'sticky' (or 'new') label. Fresh allocations and delegated children keep the pick reason.
+    reason: (!fresh && !delegated && !healthy) ? 'unhealthy' : pick.reason,
   }
 }
 
@@ -491,6 +513,17 @@ export function appendSwitchLog(record) {
     try { rotateLogBySize(file, SWITCH_ROTATE_BYTES, SWITCH_ROTATE_KEEP) } catch { /* rotation is best effort */ }
     appendJsonLineDurable(file, JSON.stringify(record))
   } catch { /* never break a turn for telemetry */ }
+}
+/** LOG-GAP-01: lightweight affinity audit (load/set/evict) in the same durable log as switches. */
+function logStickyAudit(action, detail = {}) {
+  try {
+    const at = Date.now()
+    appendSwitchLog({
+      type: 'sticky', action, logSchema: 2, pluginVersion: PLUGIN_VERSION,
+      instanceId: currentInstanceId, at, iso: new Date(at).toISOString(),
+      ...detail,
+    })
+  } catch { /* affinity audit must never break a step */ }
 }
 let deriveState = null
 
@@ -1312,6 +1345,12 @@ export function usable(entry) {
   // Only credential/auth failures are treated as fatal immediately; unknown error codes keep
   // the old grace-period behaviour for compatibility.
   const code = typeof entry.error === 'string' ? entry.error : ''
+  // DATA-01: "no-credentials-service" means the host credentials service is not ready yet
+  // (observed for ~6ms..30s right after plugin-apply), not that the key is invalid. Give it the
+  // same short failure grace as a timed-out probe instead of declaring every key dead and moving
+  // healthy conversations away from their prompt cache. Genuine missing/unresolved keys below
+  // stay fatal immediately.
+  if (code === 'no-key:no-credentials-service') return (entry.failingMs || 0) < FAILURE_GRACE_MS
   if (code === 'unauthorized' || code.startsWith('no-key') || code.startsWith('no-credentials')) return false
   if (code === 'timeout' || code === 'network' || code === 'server-error' || code === 'rate-limited'
     || code === 'invalid-response' || code === 'key-resolve-timeout' || code === 'http-error') return true
@@ -1952,7 +1991,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.39.1';
+const PLUGIN_VERSION = '3.39.2';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -2103,7 +2142,7 @@ export function apply(ctx, config) {
   const poolMoves = []
   // Lifetime-of-process totals. The ring above is evicted by ordinary traffic within minutes,
   // so acceptance has to read totals that cannot disappear.
-  const moveCounts = { total: 0, changed: 0, sticky: 0, new: 0, migrate: 0, reserve: 0, rpm: 0, deleted: 0, delegated: 0, firstStep: 0, sessions: 0 }
+  const moveCounts = { total: 0, changed: 0, sticky: 0, new: 0, migrate: 0, reserve: 0, rpm: 0, deleted: 0, unhealthy: 0, delegated: 0, firstStep: 0, sessions: 0 }
   const seenSessions = new Set()
   const noteMove = (record) => {
     moveCounts.total += 1
@@ -2114,6 +2153,7 @@ export function apply(ctx, config) {
     else if (record.reason === 'reserve') moveCounts.reserve += 1
     else if (record.reason === 'rpm') moveCounts.rpm += 1
     else if (record.reason === 'deleted') moveCounts.deleted += 1
+    else if (record.reason === 'unhealthy') moveCounts.unhealthy += 1
     if (record.delegated === true) moveCounts.delegated += 1
     if (record.step === 1) moveCounts.firstStep += 1
     if (typeof record.sessionId === 'string' && !seenSessions.has(record.sessionId)) {
@@ -3718,7 +3758,7 @@ const streamRetryDepth = new WeakMap()
         // target is no longer comfortable, or another hook changed the model cursor meanwhile,
         // do not apply the old decision.
         let finalDecision = decision
-        if (decision.changed && decision.provider !== current.provider && (decision.reason === 'reserve' || decision.reason === 'migrate' || decision.reason === 'last-mile')) {
+        if (decision.changed && decision.provider !== current.provider && (decision.reason === 'reserve' || decision.reason === 'migrate' || decision.reason === 'last-mile' || decision.reason === 'unhealthy')) {
           try {
             const fresh = await reader.refreshProvider(decision.provider)
             if (fresh && fresh.ok !== false) {

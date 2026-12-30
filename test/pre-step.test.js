@@ -984,6 +984,54 @@ test('LOG-02: external provider changes are logged as provider-change events, no
   }
 })
 
+test('LOG-GAP-01: sticky affinity load/set/evict are audited in the durable switch log', async (t) => {
+  const { hooks, home } = await mount(t, { keys: twoKeys, ratios: { USTC_POOL_A_API_KEY: 0.2, USTC_POOL_B_API_KEY: 0.1 } })
+  const mod = await import('../index.js')
+  const prev = process.env.NODE_TEST_CONTEXT
+  delete process.env.NODE_TEST_CONTEXT
+  try {
+    mod.forgetStickyMemory()
+    writeFileSync(join(home, 'dsh-ustc-quota.sticky.json'), JSON.stringify({
+      version: 1,
+      sticky: { 'session-sticky-load': 'ustc-b' },
+    }), 'utf8')
+    // The loaded affinity points at b but the conversation is on a: the external-change repair
+    // must log both the sticky set (b -> a) and the provider-change observation.
+    const { agent } = makeAgent('ustc-a', 'session-sticky-load')
+    await preStep(hooks)[0]({ agent, step: 1 }, () => {})
+    await sleep(20)
+    const file = join(home, 'dsh-ustc-quota.switches.jsonl')
+    const readEvents = () => readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    const first = readEvents().filter((r) => r.type === 'sticky')
+    const load = first.find((r) => r.action === 'load')
+    assert.ok(load, 'sticky load must be audited: ' + JSON.stringify(first))
+    assert.equal(load.count, 1)
+    assert.equal(load.sticky['session-sticky-load'], 'ustc-b', 'the loaded snapshot is recorded')
+    assert.equal(load.logSchema, 2)
+    assert.ok(typeof load.instanceId === 'string' && load.instanceId.length > 0)
+    const repair = first.find((r) => r.action === 'set' && r.sessionId === 'session-sticky-load')
+    assert.ok(repair, 'repairing a stale sticky must be audited: ' + JSON.stringify(first))
+    assert.equal(repair.from, 'ustc-b')
+    assert.equal(repair.to, 'ustc-a')
+    const observed = readEvents().find((r) => r.type === 'provider-change' && r.sessionId === 'session-sticky-load')
+    assert.ok(observed, 'the external-change observation stays alongside the sticky audit')
+    // Filling past the 512-entry cap must record which oldest conversation was evicted.
+    for (let i = 0; i < 512; i += 1) mod.setSticky('session-sticky-fill-' + i, 'ustc-a')
+    await sleep(20)
+    const evicts = readEvents().filter((r) => r.type === 'sticky' && r.action === 'evict')
+    assert.equal(evicts.length >= 1, true, 'LRU overflow must be audited')
+    const oldest = evicts.find((r) => r.sessionId === 'session-sticky-load')
+    assert.ok(oldest, 'the oldest affinity must be the one evicted: ' + JSON.stringify(evicts.slice(0, 3)))
+    assert.equal(oldest.from, 'ustc-a')
+    assert.equal(oldest.to, null)
+    assert.equal(oldest.limit, 512)
+    const sets = readEvents().filter((r) => r.type === 'sticky' && r.action === 'set')
+    assert.equal(sets.length >= 513, true, 'each changed sticky value is audited')
+  } finally {
+    if (prev === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = prev
+  }
+})
+
 test('3.37.0 channel pool: APIConnectionError falls back to a sibling model on the same key', async (t) => {
   const keys = [{ id: 'm1', credential: 'USTC_POOL_M1_API_KEY', models: ['deepseek-flash', 'deepseek-flash-2', 'deepseek-flash-3'] }]
   const errorMessage = "litellm.APIConnectionError: APIConnectionError: OpenAIException - Response payload is not completed: <TransferEncodingError: 400, message='Not enough data to satisfy transfer length header.'> INVALID_REQUEST"
