@@ -96,23 +96,69 @@ test('signal-normalize: USTC budget 422 maps to QUOTA while standard auth/rate-l
   assert.equal(run(finish({ kind: 'error', failure: { message: '403 RBAC: access denied', code: 'AUTH' } })).decision, null)
 })
 
-test('signal-normalize: invalid multimodal 400 becomes IMAGE_OFFLOAD_REQUIRED with the image count', () => {
-  const message = '400: {"message":"litellm.BadRequestError: OpenAIException - Invalid multimodal request: the request carries 17 image items but the model supports only text"}'
-  const chunk = finish({ kind: 'error', failure: { message, code: 'INVALID_REQUEST', status: 400 } })
-  const r = run(chunk)
-  assert.equal(r.decision.action, 'multimodal-400-to-image-offload')
-  assert.equal(r.decision.originalCode, 'INVALID_REQUEST')
-  assert.equal(r.chunk.reason.failure.code, 'IMAGE_OFFLOAD_REQUIRED')
-  assert.equal(r.chunk.reason.failure.offloadImages, 17)
-  assert.equal(r.chunk.reason.failure.status, 400)
-  assert.equal(r.chunk.reason.failure.message, message)
+test('signal-normalize: invalid multimodal 400 becomes IMAGE_OFFLOAD_REQUIRED with the required offload count', () => {
+  expectOffload('400: {"message":"litellm.BadRequestError: OpenAIException - Invalid multimodal request: the request carries 17 image items, above this model\'s limit of 10 (the engine\'s --limit-mm-per-prompt)\n\nLiteLLM: model group \'deepseek-flash\' failed with the error above. Fallback to deepseek-flash-2 also failed: litellm.BadRequestError: OpenAIException - Invalid multimodal request: the request carries 17 image items, above this model\'s limit of 10 (the engine\'s --limit-mm-per-prompt)","type":"invalid_request_error","param":null,"code":"400"}', 17, 7)
+  expectOffload('400: {"message":"litellm.BadRequestError: OpenAIException - Invalid multimodal request: the request carries 11 image items, above this model\'s limit of 10 (the engine\'s --limit-mm-per-prompt)"}', 11, 1)
+  expectOffload('400: {"message":"litellm.BadRequestError: OpenAIException - Invalid multimodal request: the request carries 46 image items, above this model\'s limit of 10 (the engine\'s --limit-mm-per-prompt)"}', 46, 36)
+  const textOnly = '400: {"message":"litellm.BadRequestError: OpenAIException - Invalid multimodal request: the request carries 17 image items but the model supports only text"}'
+  const only = run(finish({ kind: 'error', failure: { message: textOnly, code: 'INVALID_REQUEST', status: 400 } }))
+  assert.equal(only.decision.action, 'multimodal-400-to-image-offload')
+  assert.equal(only.chunk.reason.failure.offloadImages, 17, 'text-only wording without a limit offloads all image items')
+  assert.equal(only.chunk.reason.failure.message, textOnly)
+  const atLimit = finish({ kind: 'error', failure: { message: '400: {"message":"Invalid multimodal request: the request carries 10 image items, above this model\'s limit of 10"}', code: 'INVALID_REQUEST', status: 400 } })
+  assert.equal(run(atLimit).decision, null, 'a count not above the limit is not mapped')
   const noCount = finish({ kind: 'error', failure: { message: '400: {"message":"Invalid multimodal request"}', code: 'INVALID_REQUEST', status: 400 } })
   assert.equal(run(noCount).decision, null)
   const otherReason = finish({ kind: 'error', failure: { message: '400: {"message":"Invalid multimodal request: the request carries 3 image items but the audio format is bad"}', code: 'INVALID_REQUEST', status: 400 } })
   assert.equal(run(otherReason).decision, null)
+
+  function expectOffload(message, images, expectedOffload) {
+    const chunk = finish({ kind: 'error', failure: { message, code: 'INVALID_REQUEST', status: 400 } })
+    const r = run(chunk)
+    assert.equal(r.decision.action, 'multimodal-400-to-image-offload', 'images=' + images)
+    assert.equal(r.decision.originalCode, 'INVALID_REQUEST')
+    assert.equal(r.decision.offloadImages, expectedOffload)
+    assert.equal(r.chunk.reason.failure.code, 'IMAGE_OFFLOAD_REQUIRED')
+    assert.equal(r.chunk.reason.failure.offloadImages, expectedOffload)
+    assert.equal(r.chunk.reason.failure.status, 400)
+    assert.equal(r.chunk.reason.failure.message, message)
+  }
 })
 
-test('signal-normalize: 413 request-too-large maps to context overflow only before visible output on main requests', () => {
+test('signal-normalize: raw 404 no-available-upstream maps to retryable SERVER while final aggregates stay CHANNEL_RETRY_EXHAUSTED', () => {
+  const chunk = finish({ kind: 'error', failure: { message: '404 status code (no body)', code: 'PI_AI_ERROR' } })
+  const r = run(chunk)
+  assert.equal(r.decision.action, 'upstream-404-to-server')
+  assert.equal(r.decision.originalCode, 'PI_AI_ERROR')
+  assert.equal(r.decision.originalStatus, 404)
+  assert.equal(r.chunk.reason.failure.code, 'SERVER')
+  assert.equal(r.chunk.reason.failure.status, 404)
+  assert.equal(r.chunk.reason.failure.message, '404 status code (no body)')
+  const aggregate = finish({ kind: 'error', failure: { message: 'all model channels failed on ustc-wmw:\n- deepseek-flash: 404 status code (no body)', code: 'CHANNEL_RETRY_EXHAUSTED' } })
+  assert.equal(run(aggregate).decision, null, 'plugin channel fallback aggregate stays standard')
+})
+
+test('signal-normalize: raw USTC APIConnectionError/transfer failures map to TIMEOUT or TRANSPORT before DSH sees visible output', () => {
+  const transport = finish({ kind: 'error', failure: {
+    message: "litellm.APIConnectionError: APIConnectionError: OpenAIException - Response payload is not completed: <TransferEncodingError: 123, message='Not enough data to satisfy transfer length header.'>",
+    code: 'PI_AI_ERROR',
+  } })
+  const r = run(transport)
+  assert.equal(r.decision.action, 'connection-error-to-transport')
+  assert.equal(r.chunk.reason.failure.code, 'TRANSPORT')
+  assert.equal(r.chunk.reason.failure.message, transport.reason.failure.message)
+  assert.equal(run(transport, { sawVisibleContent: true }).decision, null)
+  const timeout = finish({ kind: 'error', failure: {
+    message: 'litellm.APIConnectionError: APIConnectionError: OpenAIException - Stream error: keep-alive timed out',
+    code: 'PI_AI_ERROR',
+  } })
+  const t = run(timeout)
+  assert.equal(t.decision.action, 'connection-error-to-timeout')
+  assert.equal(t.chunk.reason.failure.code, 'TIMEOUT')
+  assert.equal(run(finish({ kind: 'error', failure: { message: transport.reason.failure.message, code: 'TRANSPORT' } })).decision, null, 'already-standard transport is idempotent')
+})
+
+test('signal-normalize: 413 request-too-large maps to context overflow for main requests before visible output and for compaction summaries', () => {
   const message = '413 Payload Too Large'
   const chunk = finish({ kind: 'error', failure: { message, code: 'INVALID_REQUEST' } })
   const r = run(chunk)
@@ -122,7 +168,11 @@ test('signal-normalize: 413 request-too-large maps to context overflow only befo
   assert.equal(r.chunk.reason.failure.status, 413)
   assert.equal(r.chunk.reason.failure.message, message)
   assert.equal(run(chunk, { sawVisibleContent: true }).decision, null)
-  assert.equal(run(chunk, { purpose: 'compaction', maxTokens: 65536 }).decision, null)
+  const compaction = run(chunk, { purpose: 'compaction', maxTokens: 65536 })
+  assert.equal(compaction.decision.action, 'payload-413-to-context-overflow')
+  assert.equal(compaction.chunk.reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
+  assert.equal(compaction.chunk.reason.failure.status, 413)
+  assert.equal(compaction.chunk.reason.failure.message, message)
 })
 
 test('signal-normalize: non-USTC providers, DSH-generated signals, unknown signals and disabled flag pass through', () => {

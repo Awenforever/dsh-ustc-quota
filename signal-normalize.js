@@ -155,29 +155,58 @@ export function normalizeTerminalFinish(input = {}) {
     }
   }
 
+  // "404 无可用上游" is a temporary upstream-side failure. The plugin's
+  // channel fallback normally retries siblings and aggregates exhaustion as
+  // CHANNEL_RETRY_EXHAUSTED; if a raw 404 still reaches DSH (fallback disabled
+  // or single-channel path), map it to DSH's retryable SERVER rather than
+  // letting pi-ai's classifier fall through to non-retryable PI_AI_ERROR.
+  if (status === 404) {
+    const nextFailure = withRequestIds({ ...failure, message, code: 'SERVER', status: 404 }, chunk)
+    const next = errorFinish(chunk, nextFailure)
+    return {
+      chunk: next,
+      decision: decisionBase('upstream-404-to-server', chunk, next, failure, status, outputTokens, requested, lowered, message),
+    }
+  }
+
   // USTC/LiteLLM rejects image-bearing requests for text-only deployments with
   // 400 Invalid multimodal request. DSH already has a durable image offload
   // executor for IMAGE_OFFLOAD_REQUIRED; expose the same standard signal.
   const multi = /Invalid multimodal request[^\n]*?carries\s+(\d+)\s+image\s+items?/i.exec(message)
     || /carries\s+(\d+)\s+image\s+items?[^\n]*?Invalid multimodal request/i.exec(message)
   const textOnly = /supports?\s+only\s+text|does\s+not\s+support\s+(?:image|vision)|text[- ]only/i.test(message)
-  if (multi !== null && textOnly) {
+  const modelLimit = /(?:above\s+this\s+model['’]?s\s+limit\s+of|limit\s+of)\s+(\d+)/i.exec(message)
+  if (multi !== null) {
     const count = Number(multi[1])
-    if (Number.isInteger(count) && count > 0) {
+    const limit = modelLimit === null ? null : Number(modelLimit[1])
+    // DSH's offloadImages names how many more oldest occurrences must be
+    // offloaded, not how many images the rejected request carried. USTC's
+    // actual wording ("carries 17 image items, above this model's limit of
+    // 10") therefore needs 17 - 10 = 7. The older text-only wording carries
+    // no limit, so offloading all N is the only safe count.
+    const offloadImages = limit !== null
+      ? (Number.isInteger(count) && Number.isInteger(limit) && count > limit ? count - limit : null)
+      : (textOnly && Number.isInteger(count) && count > 0 ? count : null)
+    if (offloadImages !== null && offloadImages > 0) {
       const nextFailure = withRequestIds({
-        ...failure, message, code: 'IMAGE_OFFLOAD_REQUIRED', offloadImages: count, status: status ?? 400,
+        ...failure, message, code: 'IMAGE_OFFLOAD_REQUIRED', offloadImages, status: status ?? 400,
       }, chunk)
       const next = errorFinish(chunk, nextFailure)
       return {
         chunk: next,
-        decision: decisionBase('multimodal-400-to-image-offload', chunk, next, failure, status, outputTokens, requested, lowered, message),
+        decision: {
+          ...decisionBase('multimodal-400-to-image-offload', chunk, next, failure, status, outputTokens, requested, lowered, message),
+          offloadImages,
+        },
       }
     }
   }
 
   // 413 is a request-size rejection before any output; DSH can try its
   // compaction/pruning recovery on the same request instead of failing hard.
-  if (!isCompaction && !sawVisibleContent && (status === 413 || /Payload Too Large/i.test(message))) {
+  // Summary requests also benefit: a too-large summary request maps to context
+  // overflow so dsh-compaction-basic shrinks the summary range and retries.
+  if ((isCompaction || !sawVisibleContent) && (status === 413 || /Payload Too Large/i.test(message))) {
     const nextFailure = withRequestIds({
       ...failure, message, code: 'CONTEXT_WINDOW_EXCEEDED', status: status ?? 413,
     }, chunk)
@@ -185,6 +214,22 @@ export function normalizeTerminalFinish(input = {}) {
     return {
       chunk: next,
       decision: decisionBase('payload-413-to-context-overflow', chunk, next, failure, status, outputTokens, requested, lowered, message),
+    }
+  }
+
+  // Some USTC/LiteLLM streams surface connection or transfer failures whose
+  // wording escapes pi-ai's own transport classifier (notably
+  // "APIConnectionError" and "Response payload is not completed"). The plugin
+  // normally retries/suspends these before us; if a raw one reaches the DSH
+  // boundary with no visible output, expose the standard retryable code.
+  if (/APIConnectionError|TransferEncodingError|Response payload is not completed/i.test(message)) {
+    const normalizedCode = /time(?:d)?\s*out|timeout/i.test(message) ? 'TIMEOUT' : 'TRANSPORT'
+    const nextFailure = withRequestIds({ ...failure, message, code: normalizedCode }, chunk)
+    const next = errorFinish(chunk, nextFailure)
+    return {
+      chunk: next,
+      decision: decisionBase(normalizedCode === 'TIMEOUT' ? 'connection-error-to-timeout' : 'connection-error-to-transport',
+        chunk, next, failure, status, outputTokens, requested, lowered, message),
     }
   }
 

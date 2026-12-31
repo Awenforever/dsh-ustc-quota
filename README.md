@@ -9,6 +9,30 @@
 - 卡片里当前会话用的那把 Key 带 `*`，与模型选择器里选中的 provider 一致。
 - 2.0.0 之前由独立的 `dsh-ustc-provider-manager` 插件承担号池；该插件已归档，功能并入本插件。
 
+## 3.40.1 信号归一化补全：真实多模态 400、404 与 compaction 413（2026-12-31）
+
+- **来源**：复核用户 2026-12-08 提供的 USTC HTTP 状态码含义对照表（400 请求无效、401 Key 无效、403 Key 无权限、404 无可用上游、413 请求体过大、422 额度不足、429 限流、>=500 服务器错误）。该表已内置于 `UPSTREAM_CODES`；3.40.0 的多模态匹配误用了截断日志里的 `supports only text` 文案，且把图片总数当成了 `offloadImages`。
+- **修复**：
+  - `400 Invalid multimodal request ... carries N image items, above this model's limit of M` → `IMAGE_OFFLOAD_REQUIRED`，`offloadImages = N - M`（实测 17→7、11→1、46→36）；没有 limit 的 `supports only text` 变体仍卸载全部 N 张；
+  - 原始 `404 status code (no body)` / 404 无可用上游 → `SERVER`（保留 status 404 与原 message；插件通道 fallback 耗尽仍为 `CHANNEL_RETRY_EXHAUSTED`）；
+  - `413 Payload Too Large` 除主请求（尚未输出可见正文）外，**compaction 摘要请求**也 → `CONTEXT_WINDOW_EXCEEDED`；
+  - 原始 `APIConnectionError` / `TransferEncodingError` / `Response payload is not completed`（未走插件通道重试且尚无可见正文时）→ `TRANSPORT`，带 `timeout/timed out` → `TIMEOUT`；
+  - 非 USTC 池 provider、已标准码、可见正文后的错误、未知文本、插件聚合 `CHANNEL_RETRY_EXHAUSTED` 仍原样透传；`normalizeUpstreamSignals=false` 可关闭整层。
+- **状态码对照表（已内置并逐项覆盖）**：
+
+  | 状态码 | 用户给定含义 | 插件 / DSH 处理 |
+  |---|---|---|
+  | 400 | 请求无效 | DSH `INVALID_REQUEST`；多模态 400 特判为 `IMAGE_OFFLOAD_REQUIRED` |
+  | 401 | Key 无效 | DSH `AUTH`；模型组通道 fallback / 10 分钟冷却 |
+  | 403 | Key 无权限 | DSH `AUTH`；模型组通道 fallback / 10 分钟冷却 |
+  | 404 | 无可用上游 | 插件通道 fallback 重试/聚合；原始 404 归一化为 `SERVER` |
+  | 413 | 请求体过大 | 主请求及 compaction 摘要均 → `CONTEXT_WINDOW_EXCEEDED` |
+  | 422 | 额度不足 | 插件 budget hold/切 Key；最终 422 → `QUOTA` |
+  | 429 | 限流 | DSH `RATE_LIMIT`；插件限流冷却/重试 |
+  | >=500 | 服务器错误 | DSH `SERVER`；插件通道挂起/退避/聚合 |
+
+- **验证**：本地与 valentines 全量 `node --test` **284/284 pass**（新增 2 条 `signal-normalize` 单测；真实 400 文案回归在既有单测内覆盖）；Invictus 已安装 3.40.1 并 active。
+
 ## 3.40.0 USTC 上游错误信号归一化（2026-12-31）
 
 - **背景**：Flighter 会话（Agent-0040）在上下文约 85 万 tokens 时反复 `finish_reason=length`（只输出 1–474 tokens）；DSH 走 overflow compaction，但摘要请求也返回 `max-tokens`，`dsh-compaction-basic` 将其视为 `summarization truncated at the token cap (incomplete checkpoint)` 并 fail-closed；主请求的 `max-tokens` 因 DSH 未降低输出上限以外的场景也缺少恢复信号。插件只在 `llm/stream` 边界**翻译上游信号**，不改写消息内容，也不替代 DSH 的压缩/重试策略。
@@ -16,8 +40,8 @@
   - `compaction` 请求的终态 `max-tokens` → error finish `CONTEXT_WINDOW_EXCEEDED`，让 DSH 的 pruning / 缩小摘要范围 / 省略旧消息恢复路径工作；
   - 主请求：仅当 DSH 没有降低输出上限（`reason.maxTokens` 缺失）、尚未输出可见正文、usage 可用且 `outputTokens < options.maxTokens` 时，同样归一化为 `CONTEXT_WINDOW_EXCEEDED`；已有可见正文、DSH 已降低上限或真实用满上限时保持原样；
   - USTC 422 Key/User budget → `QUOTA`（保留 status 422 与原 message；插件既有 hold/切 Key 逻辑不变）；
-  - `400 Invalid multimodal request ... carries N image items ... supports only text` → `IMAGE_OFFLOAD_REQUIRED`（`offloadImages: N`，交 DSH `compaction-image-offload` 处理）；
-  - `413 Payload Too Large`（主请求、未输出可见正文）→ `CONTEXT_WINDOW_EXCEEDED`；
+  - `400 Invalid multimodal request ...` → `IMAGE_OFFLOAD_REQUIRED`（3.40.1 起按实际文案 `above this model's limit of M` 计算 `offloadImages = N - M`；3.40.0 曾误用截断日志的 `supports only text` 变体，见 3.40.1）；
+  - `413 Payload Too Large`（主请求、未输出可见正文）→ `CONTEXT_WINDOW_EXCEEDED`（3.40.1 起 compaction 413 同样映射）；
   - `403 RBAC`、`413 Payload Too Large`、`500 status code`、`503 upstream...` 等无冒号前导状态码修复解析；
   - 非 USTC 池 provider（排除 `ustc-llm`、`ustc-lb`）、DSH 生成的 `IMAGE_OFFLOAD_REQUIRED` / `INVALID_TOOL_ARGUMENTS` / `EMPTY_RESPONSE` / aborted、插件 `CHANNEL_RETRY_EXHAUSTED` 与其他未知信号全部透传。
 - **配置**：`normalizeUpstreamSignals` 默认 `true`；设为 `false` 可整层关闭信号归一化。
