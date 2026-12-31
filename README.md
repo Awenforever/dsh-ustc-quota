@@ -9,6 +9,21 @@
 - 卡片里当前会话用的那把 Key 带 `*`，与模型选择器里选中的 provider 一致。
 - 2.0.0 之前由独立的 `dsh-ustc-provider-manager` 插件承担号池；该插件已归档，功能并入本插件。
 
+## 3.40.0 USTC 上游错误信号归一化（2026-12-31）
+
+- **背景**：Flighter 会话（Agent-0040）在上下文约 85 万 tokens 时反复 `finish_reason=length`（只输出 1–474 tokens）；DSH 走 overflow compaction，但摘要请求也返回 `max-tokens`，`dsh-compaction-basic` 将其视为 `summarization truncated at the token cap (incomplete checkpoint)` 并 fail-closed；主请求的 `max-tokens` 因 DSH 未降低输出上限以外的场景也缺少恢复信号。插件只在 `llm/stream` 边界**翻译上游信号**，不改写消息内容，也不替代 DSH 的压缩/重试策略。
+- **新增 `signal-normalize.js`**（纯函数）：
+  - `compaction` 请求的终态 `max-tokens` → error finish `CONTEXT_WINDOW_EXCEEDED`，让 DSH 的 pruning / 缩小摘要范围 / 省略旧消息恢复路径工作；
+  - 主请求：仅当 DSH 没有降低输出上限（`reason.maxTokens` 缺失）、尚未输出可见正文、usage 可用且 `outputTokens < options.maxTokens` 时，同样归一化为 `CONTEXT_WINDOW_EXCEEDED`；已有可见正文、DSH 已降低上限或真实用满上限时保持原样；
+  - USTC 422 Key/User budget → `QUOTA`（保留 status 422 与原 message；插件既有 hold/切 Key 逻辑不变）；
+  - `400 Invalid multimodal request ... carries N image items ... supports only text` → `IMAGE_OFFLOAD_REQUIRED`（`offloadImages: N`，交 DSH `compaction-image-offload` 处理）；
+  - `413 Payload Too Large`（主请求、未输出可见正文）→ `CONTEXT_WINDOW_EXCEEDED`；
+  - `403 RBAC`、`413 Payload Too Large`、`500 status code`、`503 upstream...` 等无冒号前导状态码修复解析；
+  - 非 USTC 池 provider（排除 `ustc-llm`、`ustc-lb`）、DSH 生成的 `IMAGE_OFFLOAD_REQUIRED` / `INVALID_TOOL_ARGUMENTS` / `EMPTY_RESPONSE` / aborted、插件 `CHANNEL_RETRY_EXHAUSTED` 与其他未知信号全部透传。
+- **配置**：`normalizeUpstreamSignals` 默认 `true`；设为 `false` 可整层关闭信号归一化。
+- **审计**：`switches.jsonl` 新增 `type:"signal-normalize"` 事件（`logSchema:2`，字段 `action`、`originalKind/code/status`、`normalizedKind/code`、`outputTokens`、`maxTokensRequested/maxTokensLowered`、`message` 脱敏）；不是 `switch`，不计入策略切换计数。
+- **验证**：本地与 valentines 全量 `node --test` **282/282 pass**（新增 7 条 `signal-normalize` 单元测试与 1 条 `llm/stream` 集成测试）；DSH `LlmError.fromFailure` 契约验证通过；Invictus 已安装 3.40.0 并 active。
+
 ## 3.39.3 LM-01 last-mile 闸门竞态与 STICKY-01 亲和单次提交（2026-12-31）
 
 - **来源**：2026-12-31 每日 Key 切换路径审计（窗口 2026-12-30 00:15→2026-12-31 00:15）：22/22 切换选择合理、0 阻塞；首次真实 last-mile 负载（6 条 last-mile 切换）暴露两条非阻塞问题：LM-01（5/66 条 last-mile 流启动时 gate owner 属另一会话且 streaming=false，实际并发重叠 0）与 STICKY-01（单次决策内 sticky 反复翻转 89 条 set/66 次反向，2 次日志时钟倒退、2/5 条伪 provider-change）。

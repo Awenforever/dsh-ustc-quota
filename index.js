@@ -30,6 +30,7 @@ import { keysFromConfig, modelChannelOrder, removeProviderRow, syncKeyRow } from
 import { readKeys as readStoredKeys, readOwnedProviders, readRemovedIds, writeOwnedProviders } from './pool-store.js';
 import { persistKeys, registerPoolApi } from './pool-api.js';
 import { profileDirFor, retireManager } from './retire.js';
+import { normalizeTerminalFinish, parseUpstreamStatus } from './signal-normalize.js';
 
 const ROUTE_PATH = '/plugins/dsh-ustc-quota/snapshot'
 const POOL_ROWS_PATH = '/plugins/dsh-ustc-quota/pool/rows'
@@ -1020,15 +1021,7 @@ export function classifyUpstreamStatus(status) {
 
 /** The status code carried by a failure message or error object, or null. */
 export function upstreamStatusOf(failure) {
-  if (failure && typeof failure === 'object') {
-    for (const field of ['status', 'statusCode', 'code']) {
-      const value = Number(failure[field])
-      if (Number.isInteger(value) && value >= 400 && value <= 599) return value
-    }
-  }
-  const text = typeof failure === 'string' ? failure : String((failure && failure.message) || '')
-  const match = /\b(4\d{2}|5\d{2})\b\s*:/.exec(text) || /"code"\s*:\s*"?(4\d{2}|5\d{2})"?/.exec(text)
-  return match === null ? null : Number(match[1])
+  return parseUpstreamStatus(failure)
 }
 
 /** How long one key+model channel stays demoted after a channel-specific failure. */
@@ -1362,6 +1355,23 @@ function logRateLimitFailure(providerId, sessionId, errorText, now) {
     sessionId: typeof sessionId === 'string' ? sessionId : null, status,
     until: ms > 0 ? now + ms : null, message: safeLogText(errorText),
   })
+}
+
+/** Audit events emitted when an upstream terminal signal is normalized for DSH. */
+function logSignalNormalize(decision, provider, sessionId, options) {
+  try {
+    const at = Date.now();
+    appendSwitchLog({
+      type: 'signal-normalize', logSchema: 2, pluginVersion: PLUGIN_VERSION, instanceId: currentInstanceId,
+      at, iso: new Date(at).toISOString(),
+      provider: typeof provider === 'string' ? provider : null,
+      sessionId: typeof sessionId === 'string' ? sessionId : null,
+      turn: typeof sessionId === 'string' ? (sessionTurn.get(sessionId) ?? null) : null,
+      purpose: options && typeof options.purpose === 'string' ? options.purpose : null,
+      ...decision,
+      message: safeLogText(decision && decision.message ? decision.message : '').slice(0, 260),
+    });
+  } catch { /* normalization audit must never break a stream */ }
 }
 
 /** Remaining cooldown for a provider, in ms (0 when it is not limited). */
@@ -2061,7 +2071,7 @@ function rejectGuard(response, reason) {
 const UPDATE_PATH = '/plugins/dsh-ustc-quota/update';
 const UPDATE_APPLY_PATH = '/plugins/dsh-ustc-quota/update/apply';
 const UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
-const PLUGIN_VERSION = '3.39.3';
+const PLUGIN_VERSION = '3.40.0';
 const KEY_INFO_PATH = 'key/info';
 const USER_INFO_PATH = 'user/info';
 const DISCOVERY_TTL_MS = 10_000;
@@ -3014,8 +3024,15 @@ const streamRetryDepth = new WeakMap()
             noteRequestStart(trackedProvider)
           }
           let sawContent = false
+          let lastUsage = null
+          let sawVisibleContent = false
           try {
             for await (const chunk of chained) {
+              if (chunk && chunk.type === 'usage' && chunk.usage && typeof chunk.usage === 'object') lastUsage = chunk.usage
+              if (chunk && (chunk.type === 'text-delta' || chunk.type === 'tool-call-delta'
+                || (chunk.type === 'block-end' && !(chunk.block && chunk.block.type === 'reasoning')))) {
+                sawVisibleContent = true
+              }
               if (chunk && (chunk.type === 'text-delta' || chunk.type === 'block-end')) sawContent = true
               if (chunk && (chunk.type === 'text-delta' || chunk.type === 'block-end') && typeof session === 'string') {
                 probeTextSeen.add(session)
@@ -3107,7 +3124,20 @@ const streamRetryDepth = new WeakMap()
                   }
                 }
               }
-              yield chunk
+              // The plugin has finished its own pool/rate-limit decisions above.
+              // Translate only USTC terminal signals that DSH cannot otherwise
+              // recognize, immediately before the chunk reaches the host.
+              const normalized = normalizeTerminalFinish({
+                provider: callProvider,
+                options,
+                purpose: options && typeof options.purpose === 'string' ? options.purpose : null,
+                chunk,
+                outputTokens: lastUsage && typeof lastUsage.outputTokens === 'number' ? lastUsage.outputTokens : null,
+                sawVisibleContent,
+                settings,
+              })
+              if (normalized.decision !== null) logSignalNormalize(normalized.decision, callProvider, session, options)
+              yield normalized.chunk
             }
           } catch (error) {
             lastTurnError = { sessionId: session, error: String(error && (error.message || error)).slice(0, 120) }

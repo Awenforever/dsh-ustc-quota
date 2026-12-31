@@ -610,6 +610,10 @@ export function normalizeConfig(raw) {
     channelRetryBudgetMs: clampInt(source.channelRetryBudgetMs, 900000, 0, 3600000),
     channelRetryBaseMs: clampInt(source.channelRetryBaseMs, 1000, 10, 60000),
     channelRetryMaxDelayMs: clampInt(source.channelRetryMaxDelayMs, 15000, 100, 60000),
+    // 3.40.0: translate USTC terminal signals that DSH cannot recognize
+    // (compaction max-tokens, budget 422, multimodal 400, 413) into standard
+    // FinishReason / LlmFailure codes. Set false to pass all signals through raw.
+    normalizeUpstreamSignals: source.normalizeUpstreamSignals !== false,
   };
 }
 

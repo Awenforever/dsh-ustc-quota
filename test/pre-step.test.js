@@ -1142,6 +1142,45 @@ test('STICKY-01: one decision commits one sticky set, aligned with its switch re
   }
 })
 
+test('3.40.0 signal-normalize: compaction max-tokens becomes CONTEXT_WINDOW_EXCEEDED before reaching DSH', async (t) => {
+  const keys = [{ id: 'm1', credential: 'USTC_POOL_M1_API_KEY', models: ['deepseek-flash', 'deepseek-flash-2'] }]
+  const { hooks, home } = await mount(t, {
+    keys, ratios: { USTC_POOL_M1_API_KEY: 0.1 }, config: { channelRetryBudgetMs: 0 },
+  })
+  const hook = (hooks.get('llm/stream') || [])[0]
+  assert.ok(hook, 'llm/stream hook exists')
+  const prev = process.env.NODE_TEST_CONTEXT
+  delete process.env.NODE_TEST_CONTEXT
+  try {
+    const options = {
+      sessionId: 'session-signal-compaction', provider: 'ustc-m1', model: 'deepseek-flash',
+      purpose: 'compaction', maxTokens: 65536,
+    }
+    const next = () => (async function* () {
+      yield { type: 'usage', usage: { inputTokens: 10, outputTokens: 3 } }
+      yield { type: 'finish', reason: { kind: 'max-tokens', maxTokens: 65536 } }
+    })()
+    const chunks = []
+    for await (const chunk of hook(options, next)) chunks.push(chunk)
+    const finishChunk = chunks.find((chunk) => chunk.type === 'finish')
+    assert.ok(finishChunk, 'finish chunk emitted')
+    assert.equal(finishChunk.reason.kind, 'error')
+    assert.equal(finishChunk.reason.failure.code, 'CONTEXT_WINDOW_EXCEEDED')
+    await sleep(20)
+    const lines = readFileSync(join(home, 'dsh-ustc-quota.switches.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    const normalized = lines.find((r) => r.type === 'signal-normalize' && r.sessionId === 'session-signal-compaction')
+    assert.ok(normalized, 'signal-normalize audit event written')
+    assert.equal(normalized.action, 'compaction-max-tokens-to-context-overflow')
+    assert.equal(normalized.originalKind, 'max-tokens')
+    assert.equal(normalized.normalizedKind, 'error')
+    assert.equal(normalized.normalizedCode, 'CONTEXT_WINDOW_EXCEEDED')
+    assert.equal(normalized.outputTokens, 3)
+    assert.equal(lines.filter((r) => r.type === 'switch' && r.sessionId === 'session-signal-compaction').length, 0, 'normalization is not a key switch')
+  } finally {
+    if (prev === undefined) delete process.env.NODE_TEST_CONTEXT; else process.env.NODE_TEST_CONTEXT = prev
+  }
+})
+
 test('3.37.0 channel pool: APIConnectionError falls back to a sibling model on the same key', async (t) => {
   const keys = [{ id: 'm1', credential: 'USTC_POOL_M1_API_KEY', models: ['deepseek-flash', 'deepseek-flash-2', 'deepseek-flash-3'] }]
   const errorMessage = "litellm.APIConnectionError: APIConnectionError: OpenAIException - Response payload is not completed: <TransferEncodingError: 400, message='Not enough data to satisfy transfer length header.'> INVALID_REQUEST"

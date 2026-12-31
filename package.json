@@ -1,6 +1,6 @@
 {
   "name": "dsh-ustc-quota",
-  "version": "3.39.3",
+  "version": "3.40.0",
   "private": false,
   "type": "module",
   "description": "Live 3h/12h/24h USTC token quota card in the DSH sidebar (works with the USTC TokenWorks distribution). Pairs with dsh-panel-dock to dock this card beside the conversation.",
@@ -47,7 +47,8 @@
     "pool-config.js",
     "pool-api.js",
     "pool-store.js",
-    "retire.js"
+    "retire.js",
+    "signal-normalize.js"
   ],
   "dsh": {
     "bundle": {
